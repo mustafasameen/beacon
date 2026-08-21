@@ -323,6 +323,13 @@ def make_resolve_region_tool(
 # ------------------------------------------------------------------------------------------
 
 
+#: Characters that carry no width but do break `compile`: a byte-order mark or a zero-width
+#: space in front of a fence made the fence invisible to a plain `strip()`, so the guard below
+#: passed the fence through and the run failed on line 1 anyway. The agent's own diagnosis on
+#: 21 Aug was "there seems to be some invisible characters", which was exactly right.
+_INVISIBLE = "\ufeff\u200b\u200c\u200d\u2060"
+
+
 def _unfence(code: str) -> str:
     """Strip a markdown code fence the model wrapped around its own argument.
 
@@ -334,14 +341,15 @@ def _unfence(code: str) -> str:
     the map it was asked for. Tolerating the fence costs nothing -- a fence is never valid
     Python, so nothing that would otherwise have run is changed by removing it.
     """
-    text = code.strip()
-    if not text.startswith("```"):
+    text = code.strip().lstrip(_INVISIBLE).strip()
+    fence = next((f for f in ("```", "~~~") if text.startswith(f)), None)
+    if fence is None:
         return code
     lines = text.splitlines()
     lines = lines[1:]  # the opening fence, with or without a language tag
     while lines and lines[-1].strip() == "":
         lines.pop()
-    if lines and lines[-1].strip().startswith("```"):
+    if lines and lines[-1].strip().startswith(fence):
         lines.pop()
     return "\n".join(lines)
 

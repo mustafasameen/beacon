@@ -1242,3 +1242,23 @@ def test_a_fence_around_code_that_itself_contains_backticks_keeps_the_body():
     from beacon.agent.tools import _unfence
 
     assert _unfence("```python\nx = '```'\nprint(x)\n```") == "x = '```'\nprint(x)"
+
+
+def test_an_invisible_character_does_not_hide_the_fence():
+    """A BOM or zero-width space in front of ```python defeated a plain strip().
+
+    Observed live on 21 Aug, after the first fence fix had shipped: the run still died on
+    `SyntaxError` at line 1, and the agent's own reading was "there seems to be some invisible
+    characters" -- which was correct, and which the guard was not catching.
+    """
+    from beacon.agent.tools import _unfence
+
+    for prefix in ("\ufeff", "\u200b", "\u2060"):
+        assert _unfence(f"{prefix}```python\nprint(1)\n```") == "print(1)", prefix
+
+
+def test_a_tilde_fence_is_stripped_too():
+    """Markdown allows ~~~ as well as ```; both are equally invalid Python."""
+    from beacon.agent.tools import _unfence
+
+    assert _unfence("~~~python\nprint(1)\n~~~") == "print(1)"
