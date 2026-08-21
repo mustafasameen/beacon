@@ -418,3 +418,61 @@ def test_resolution_findings_tolerate_a_missing_ranking():
     from beacon.agent.verify import resolution_findings
 
     assert resolution_findings(None, k=20) == []
+
+
+# --------------------------------------------------------------------------------------
+# A value choice that decides nothing on this data
+# --------------------------------------------------------------------------------------
+
+
+def test_a_value_choice_whose_alternatives_all_select_the_same_units_is_not_asked():
+    """Asking spends the attention needed for the choices that do move the answer.
+
+    The panel beside such a question would show 0 entering and 0 leaving on every row, which
+    tells a person their answer cannot matter here. It is settled instead, with the basis saying
+    so and recommending it be revisited on data where it does move.
+    """
+    choice = _choice("weighting", "equal", ["loss-first", "vulnerability-first"])
+    sweep = _sweep(
+        ["weighting"],
+        [["equal"], ["loss-first"], ["vulnerability-first"]],
+        [["a", "b"], ["a", "b"], ["a", "b"]],
+    )
+
+    run = verify(sweep=sweep, manifest=_manifest(choice), k=2, ranking=_ranking([2, 1]))
+
+    assert "weighting" not in run.consequences
+    routed = {d.choice: d for d in run.decisions}["weighting"]
+    assert routed.route == "settle"
+    assert "changes nothing" in routed.basis
+
+
+def test_a_value_choice_that_does_move_the_answer_is_still_asked():
+    """Check the checker: the same path must escalate when the alternatives disagree."""
+    choice = _choice("weighting", "equal", ["loss-first", "vulnerability-first"])
+    sweep = _sweep(
+        ["weighting"],
+        [["equal"], ["loss-first"], ["vulnerability-first"]],
+        [["a", "b"], ["a", "c"], ["b", "c"]],
+    )
+
+    run = verify(sweep=sweep, manifest=_manifest(choice), k=2, ranking=_ranking([2, 1]))
+
+    routed = {d.choice: d for d in run.decisions}["weighting"]
+    assert routed.route == "ask"
+
+
+def test_an_uncomputable_alternative_is_never_silently_settled():
+    """"This option cannot be produced" is something a person should hear."""
+    choice = _choice("weighting", "equal", ["loss-first", "vulnerability-first"])
+    sweep = _sweep(
+        ["weighting"],
+        [["equal"], ["loss-first"], ["vulnerability-first"]],
+        [["a", "b"], ["a", "b"], []],
+        ok=[True, True, False],
+    )
+
+    run = verify(sweep=sweep, manifest=_manifest(choice), k=2, ranking=_ranking([2, 1]))
+
+    routed = {d.choice: d for d in run.decisions}["weighting"]
+    assert routed.route == "ask"

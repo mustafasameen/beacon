@@ -119,8 +119,9 @@ as it goes.
 
 Add `-w` to reload on save while developing, and `--headless` to stop it opening a browser tab
 by itself. Each browser session gets its own working directory under the system temp directory
-(`beacon-chat-*`) holding every layer, the ranking, the maps, the sweep and the manifest; nothing
-is written into the repository. See [docs/ui.md](docs/ui.md) for more.
+(`beacon-chat-*`) holding every layer, the ranking, the maps, the sweep, the manifest and a
+machine-readable record of the run; nothing is written into the repository. See
+[docs/ui.md](docs/ui.md) for more.
 
 There is also a Streamlit viewer that renders a finished run's output directory as a page:
 
@@ -132,9 +133,9 @@ PYTHONPATH=src streamlit run src/beacon/ui/app.py
 
 [`examples/run/`](examples/run/) holds one real run end to end, with the figures inline — the
 question, the three things it stopped to ask a person, the four figures it chose to draw, the
-full sweep, and the manifest.
-Worth opening for what the sweep found: across 72 configurations of the agent's own choices, no
-census tract appears in every one and only twelve appear in at least half.
+full sweep, and the manifest. Worth opening for what the sweep found: across 72 configurations
+of the agent's own choices, no census tract appears in every one and only twelve appear in at
+least half.
 
 ## How it runs
 

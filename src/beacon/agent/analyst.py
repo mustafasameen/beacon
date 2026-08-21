@@ -463,19 +463,14 @@ def build_tools(
             )
             raise ToolError(
                 f"the analysis saved a result without reading {named}. Each was recorded with "
-                "alternatives -- a claim that it could have gone differently -- and the code "
-                "hard-codes it instead of binding it, so the run cannot show what the other "
-                "options would have done and the choice drops out of the reported uncertainty "
-                "as though it never mattered.\n\nBind each one and re-run:\n"
-                f"{lines}\n\nUse the variable everywhere the value is used. The result you "
-                "just saved is kept, so this costs a rewrite and not the analysis.\n\n"
-                "Bind them under the names above. Do not re-record them under different names "
-                "and do not stop recording them: a decision you made and then withdrew is one "
-                "the run can no longer show you made, and dropping it shrinks the very "
-                "uncertainty this analysis exists to report. If you believe one is not really "
-                "a discretionary choice, bind it anyway and say so in its rationale -- a "
-                "choice with one plausible value costs a single extra run and stays on the "
-                "record."
+                "alternatives, so the code must read it rather than hard-code it -- otherwise "
+                "the run cannot show what the other options would have done.\n\n"
+                f"Bind each one and re-run:\n{lines}\n\n"
+                "Use the variable everywhere that value appears. The result you just saved is "
+                "kept, so this costs a rewrite and not the analysis. Keep these names, and keep "
+                "the choices: withdrawing one removes a decision the run should report. If you "
+                "think one is not really discretionary, bind it anyway and say so in its "
+                "rationale."
             )
         return result
 

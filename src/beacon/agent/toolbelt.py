@@ -484,6 +484,10 @@ def make_ask_person_tool(
     and says plainly that it was never asked.
     """
 
+    # What has already been put to a person on this run, so the same decision is not asked
+    # twice. A person who is asked a question they have answered stops reading the next one.
+    answered: list[dict[str, Any]] = []
+
     def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
         question = tool_input.get("question")
         if not isinstance(question, str) or not question.strip():
@@ -504,6 +508,28 @@ def make_ask_person_tool(
                 f"is not among {options!r}. Say which one you would pick and why -- what a "
                 "person is told you would have done is part of the record."
             )
+
+        # Same question, same options: the same decision, and it already has an answer. Both
+        # halves are required. A reworded question with different options is a different
+        # decision, and suppressing it would silently deny a person a say -- worse than a
+        # duplicate. So a rephrasing is caught and a genuine second question is not.
+        for previous in answered:
+            if set(previous["options"]) != set(options):
+                continue
+            if not _looks_like(previous["question"], question):
+                continue
+            manifest.note(
+                f"ask_person: {question!r} repeats a decision already answered "
+                f"({previous['question']!r} -> {previous['result']['answer']!r}); "
+                "the earlier answer stands and nobody was asked again."
+            )
+            repeat = dict(previous["result"])
+            repeat["note"] = (
+                f"You already asked this and it was answered {repeat['answer']!r}. Nobody was "
+                f"asked again. Bind the existing choice: {repeat['bind_with']}"
+            )
+            repeat["asked_again"] = False
+            return repeat
 
         gap_kind = tool_input.get("gap_kind")
         if gap_kind not in GAP_KINDS:
@@ -596,25 +622,22 @@ def make_ask_person_tool(
             if settled_by is Settlement.HUMAN
             else "No person was reachable, so your own recommendation stands and the run says so."
         )
-        return {
+        result = {
             "answer": taken,
             "answered_by": "human" if settled_by is Settlement.HUMAN else "nobody",
             "choice_name": choice_name,
             "bind_with": f"{choice_name} = beacon_ws.choice({choice_name!r}, {taken!r})",
             "note": (
-                f"Recorded as choice {choice_name!r}. {who} In your analysis code read it with "
-                f"{choice_name} = beacon_ws.choice({choice_name!r}, {taken!r}) and use that "
-                f"variable. Do not hard-code {taken!r}: a hard-coded answer cannot be varied, so "
-                "the run cannot show what the other options would have done, and the question "
-                "that was asked drops out of the reported uncertainty as though it never "
-                "mattered.\n\nBranch on the whole value, not a word inside it. `if x == "
-                "OPTION_A:` is safe; `if 'frequency' in x.lower():` is not -- one run's two "
-                "options were 'annual frequency' and 'expected annual dollar loss, which "
-                "combines hazard frequency, exposure and vulnerability'. Both contain "
-                "'frequency', so both took the same branch, the other arm was unreachable, and "
-                "an effect that would have moved 6 of the top 20 was reported as zero."
+                f"Recorded as choice {choice_name!r}. {who} Read it in your code with the line "
+                f"in 'bind_with' and use that variable. Do not hard-code {taken!r} -- a "
+                "hard-coded answer cannot be varied, so the run cannot show what the other "
+                "options would have done.\n\nCompare the whole value, never a substring: "
+                "`if x == OPTION_A:`, not `if 'frequency' in x.lower():`. Options often share "
+                "words, and a substring test can send both down the same branch."
             ),
         }
+        answered.append({"question": question, "options": list(options), "result": result})
+        return result
 
     kinds = "; ".join(f"{k}: {v}" for k, v in GAP_KINDS.items())
     return ToolSpec(

@@ -638,3 +638,108 @@ def test_a_source_that_arrives_after_a_failure_is_marked_recovered(tmp_path):
     failed = [f for f in manifest.fetches if not f.ok]
     assert len(failed) == 1, "the failed attempt must stay in the record"
     assert failed[0].recovered is True, "and must be marked recovered once the source arrived"
+
+
+# --------------------------------------------------------------------------------------
+# Asking the same decision twice
+# --------------------------------------------------------------------------------------
+
+
+def _counting_answerer(picks):
+    """An answerer that records how many times a person was actually reached."""
+    seen = []
+
+    def answer(payload):
+        seen.append(payload["question"])
+        return picks[min(len(seen) - 1, len(picks) - 1)]
+
+    return answer, seen
+
+
+def test_a_rephrased_repeat_reuses_the_answer_and_does_not_ask_again():
+    """A person asked something they have already answered stops reading the next question."""
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    answerer, seen = _counting_answerer(["weight loss and vulnerability equally"])
+    manifest = _manifest()
+    tool = make_ask_person_tool(manifest, answerer=answerer)
+
+    first = tool.handler({
+        "question": "How should economic loss be weighed against social vulnerability?",
+        "options": ["weight loss and vulnerability equally", "favour economic loss"],
+        "recommended": "favour economic loss", "gap_kind": "ambiguous",
+    })
+    second = tool.handler({
+        "question": "What balance should social vulnerability and economic loss be given?",
+        "options": ["favour economic loss", "weight loss and vulnerability equally"],
+        "recommended": "favour economic loss", "gap_kind": "ambiguous",
+    })
+
+    assert len(seen) == 1, "a person was asked the same decision twice"
+    assert second["answer"] == first["answer"] == "weight loss and vulnerability equally"
+    assert second["asked_again"] is False
+    assert any("repeats a decision already answered" in n for n in manifest.notes)
+
+
+def test_a_different_decision_sharing_words_is_still_asked():
+    """Suppressing a genuine second question silently denies a person a say.
+
+    That is worse than a duplicate, so both the wording and the options must match before an
+    answer is reused. Here the options differ, so it is a different decision.
+    """
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    answerer, seen = _counting_answerer(["yes", "by bed capacity"])
+    tool = make_ask_person_tool(_manifest(), answerer=answerer)
+
+    tool.handler({
+        "question": "Should hospital capacity affect the ranking?",
+        "options": ["yes", "no"], "recommended": "yes", "gap_kind": "ambiguous",
+    })
+    second = tool.handler({
+        "question": "How should hospital capacity affect the ranking?",
+        "options": ["by bed capacity", "by staffed beds"],
+        "recommended": "by bed capacity", "gap_kind": "ambiguous",
+    })
+
+    assert len(seen) == 2, "a genuinely different decision must still reach a person"
+    assert second["answer"] == "by bed capacity"
+
+
+def test_the_same_options_under_an_unrelated_question_is_still_asked():
+    """Matching options alone is not enough -- yes/no fits almost any question."""
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    answerer, seen = _counting_answerer(["yes"])
+    tool = make_ask_person_tool(_manifest(), answerer=answerer)
+
+    tool.handler({
+        "question": "Should mobile homes be counted as residential structures?",
+        "options": ["yes", "no"], "recommended": "yes", "gap_kind": "ambiguous",
+    })
+    tool.handler({
+        "question": "Should tracts with no population be dropped entirely?",
+        "options": ["yes", "no"], "recommended": "yes", "gap_kind": "ambiguous",
+    })
+
+    assert len(seen) == 2
+
+
+def test_a_repeat_still_names_the_binding_the_agent_has_to_write():
+    """The agent asked again because it lost track; it needs the binding line, not a scolding."""
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    answerer, _ = _counting_answerer(["equally"])
+    tool = make_ask_person_tool(_manifest(), answerer=answerer)
+
+    payload = {
+        "question": "How should loss be weighed against vulnerability?",
+        "options": ["equally", "favour loss"], "recommended": "equally",
+        "gap_kind": "ambiguous",
+    }
+    first = tool.handler(dict(payload))
+    repeat = tool.handler(dict(payload, question="Weigh vulnerability against loss how?"))
+
+    assert repeat["bind_with"] == first["bind_with"]
+    assert repeat["choice_name"] == first["choice_name"]
+    assert "beacon_ws.choice" in repeat["note"]
