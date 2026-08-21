@@ -85,6 +85,33 @@ beacon check            # probe every source for liveness
 beacon run "assess flood risk to hospitals in Harris County, Texas"
 ```
 
+## Running the chat UI
+
+This is the one to start with, and the one to demo. It is a conversation: the agent narrates
+while it works, stops to ask when the request leaves something genuinely open, delivers the
+ranking with its maps and files, and then stays available for follow-up questions against the
+data it already has.
+
+```bash
+PYTHONPATH=src chainlit run src/beacon/ui/chat.py --port 8000
+```
+
+Then open http://localhost:8000. Four starter questions are offered on the greeting; clicking one
+is the shortest path to a full run. A run takes a few minutes -- most of it is the sweep, which
+re-executes the analysis once per combination of the agent's own choices and reports its progress
+as it goes.
+
+Add `-w` to reload on save while developing, and `--headless` to stop it opening a browser tab
+by itself. Each browser session gets its own working directory under the system temp directory
+(`beacon-chat-*`) holding every layer, the ranking, the maps, the sweep and the manifest; nothing
+is written into the repository. See [docs/ui.md](docs/ui.md) for more.
+
+There is also a Streamlit viewer that renders a finished run's output directory as a page:
+
+```bash
+PYTHONPATH=src streamlit run src/beacon/ui/app.py
+```
+
 ## How it runs
 
 ![BEACON architecture](docs/figure1-architecture.svg)
