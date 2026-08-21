@@ -19,7 +19,7 @@ import json
 import platform
 import sys
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -201,6 +201,20 @@ class Manifest:
                         f"choice: {choice.name!r} is the same decision as {existing.name!r} "
                         f"(same value and alternatives) -- kept as {choice.name!r}, "
                         "counted once"
+                    )
+                # Keep the name the code binds, but never lose that a person decided it.
+                # The later record is the agent's own, which says nobody was asked; taking it
+                # wholesale erased the answer a planner had just given and left the run
+                # reporting its own default. That is the one thing this record exists to show.
+                if (
+                    existing.settled_by is Settlement.HUMAN
+                    and choice.settled_by is not Settlement.HUMAN
+                ):
+                    choice = replace(
+                        choice,
+                        settled_by=existing.settled_by,
+                        question=existing.question or choice.question,
+                        rationale=existing.rationale or choice.rationale,
                     )
                 self.choices[index] = choice
                 return choice

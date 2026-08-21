@@ -185,3 +185,44 @@ def test_re_recording_the_same_name_replaces_rather_than_duplicates():
 
     assert len(manifest.choices) == 1
     assert set(manifest.choices[0].alternatives) == {"0.2", "0.8"}, "the later record wins"
+
+
+def test_merging_never_loses_that_a_person_decided_it():
+    """The agent re-records what a person answered; the answer must survive the merge.
+
+    Caught on a live run 21 Aug: both choices came back `settled_by=default` -- "nobody was
+    asked" -- on a run where a person had answered both questions. The merge kept the later
+    record wholesale, and the later record is the agent's own. A run that cannot show a person
+    decided something has lost the one thing the human-in-the-loop record exists for.
+    """
+    from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(Choice(
+        stage="analyst", name="asked_which_measure_of_earthquake", taken="ERQK_EALT",
+        alternatives=["ERQK_EALB"], kind=ChoiceKind.VALUE, settled_by=Settlement.HUMAN,
+        rationale="a planner chose this", question="Which measure of earthquake risk?"))
+    manifest.record_choice(Choice(
+        stage="analyst", name="risk_metric", taken="ERQK_EALT", alternatives=["ERQK_EALB"],
+        kind=ChoiceKind.VALUE, settled_by=Settlement.DEFAULT, rationale="my own pick"))
+
+    only = manifest.choices[0]
+    assert len(manifest.choices) == 1
+    assert only.name == "risk_metric", "the name the code binds is kept"
+    assert only.settled_by is Settlement.HUMAN, "a person decided this and the record must say so"
+    assert only.question == "Which measure of earthquake risk?", "the words they saw survive"
+
+
+def test_an_agent_default_does_not_get_promoted_to_human():
+    """The guard runs one way only: it preserves a human answer, never invents one."""
+    from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(Choice(
+        stage="analyst", name="asked_something", taken="a", alternatives=["b"],
+        kind=ChoiceKind.VALUE, settled_by=Settlement.DEFAULT, rationale="nobody answered"))
+    manifest.record_choice(Choice(
+        stage="analyst", name="metric", taken="a", alternatives=["b"],
+        kind=ChoiceKind.VALUE, settled_by=Settlement.DEFAULT, rationale="my own pick"))
+
+    assert manifest.choices[0].settled_by is Settlement.DEFAULT
