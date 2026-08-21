@@ -743,3 +743,119 @@ def test_a_repeat_still_names_the_binding_the_agent_has_to_write():
     assert repeat["bind_with"] == first["bind_with"]
     assert repeat["choice_name"] == first["choice_name"]
     assert "beacon_ws.choice" in repeat["note"]
+
+
+# --------------------------------------------------------------------------------------
+# Answering in your own words
+# --------------------------------------------------------------------------------------
+
+OPTIONS = ["weight them equally", "favour economic loss", "favour social vulnerability"]
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ("favour economic loss", "favour economic loss"),       # exact
+        ("  Favour Economic Loss  ", "favour economic loss"),   # case and padding
+        ("2", "favour economic loss"),                          # the number beside it
+        ("option 3", "favour social vulnerability"),            # the number, spelled out
+        ("economic loss", "favour economic loss"),              # their words inside one option
+    ],
+)
+def test_what_a_person_types_is_mapped_onto_the_option_they_meant(typed, expected):
+    """An answer dropped for not matching a string exactly is the system failing the person."""
+    from beacon.agent.toolbelt import resolve_answer
+
+    assert resolve_answer(typed, OPTIONS) == expected
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "favour",                       # fits two options; identifies neither
+        "weight it toward the coast",   # a requirement, not one of these options
+        "",
+        None,
+        "9",                            # no such option
+    ],
+)
+def test_an_answer_that_identifies_no_single_option_resolves_to_none(typed):
+    """Guessing between two candidates would decide the thing we stopped to ask about."""
+    from beacon.agent.toolbelt import resolve_answer
+
+    assert resolve_answer(typed, OPTIONS) is None
+
+
+def test_a_typed_answer_that_names_an_option_is_recorded_as_the_person_s():
+    from beacon.agent.toolbelt import make_ask_person_tool
+    from beacon.manifest import Settlement
+
+    manifest = _manifest()
+    tool = make_ask_person_tool(manifest, answerer=lambda payload: "2")
+    result = tool.handler({
+        "question": "How should the two be balanced?", "options": OPTIONS,
+        "recommended": "weight them equally", "gap_kind": "ambiguous",
+    })
+
+    assert result["answer"] == "favour economic loss"
+    assert result["answered_by"] == "human"
+    assert manifest.choices[-1].settled_by is Settlement.HUMAN
+    assert manifest.choices[-1].said == ""
+
+
+def test_words_that_match_no_option_are_kept_rather_than_discarded():
+    """A person answered. Dropping what they said would leave the run with no record of it.
+
+    The value falls back to the recommendation because a sentence is not something the analysis
+    can bind or the sweep can vary -- but the sentence is kept on the choice, and the agent is
+    told what it was so it can offer options that cover it.
+    """
+    from beacon.agent.toolbelt import make_ask_person_tool
+    from beacon.manifest import Settlement
+
+    manifest = _manifest()
+    tool = make_ask_person_tool(
+        manifest, answerer=lambda payload: "whatever protects the hospitals nearest the coast"
+    )
+    result = tool.handler({
+        "question": "How should the two be balanced?", "options": OPTIONS,
+        "recommended": "weight them equally", "gap_kind": "ambiguous",
+    })
+
+    assert result["answer"] == "weight them equally"
+    assert result["answered_by"] == "unmatched"
+    assert result["said"] == "whatever protects the hospitals nearest the coast"
+
+    recorded = manifest.choices[-1]
+    assert recorded.said == "whatever protects the hospitals nearest the coast"
+    # Not HUMAN: their view has not been applied, so the gate is right to raise this again.
+    assert recorded.settled_by is Settlement.DEFAULT
+    assert any("not one of the options" in n for n in manifest.notes)
+
+
+def test_the_agent_is_told_to_re_ask_with_options_that_cover_what_was_said():
+    """The person's words are the requirement; the original list is what needs to change."""
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    tool = make_ask_person_tool(_manifest(), answerer=lambda payload: "only the coastal ones")
+    result = tool.handler({
+        "question": "How should the two be balanced?", "options": OPTIONS,
+        "recommended": "weight them equally", "gap_kind": "ambiguous",
+    })
+
+    assert "only the coastal ones" in result["note"]
+    assert "ask again with options that cover it" in result["note"]
+
+
+def test_nobody_answering_is_still_distinct_from_answering_something_unmatched():
+    """Two different facts about a run, and a report that conflates them is wrong about one."""
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    silent = make_ask_person_tool(_manifest(), answerer=lambda payload: None)
+    result = silent.handler({
+        "question": "How should the two be balanced?", "options": OPTIONS,
+        "recommended": "weight them equally", "gap_kind": "ambiguous",
+    })
+
+    assert result["answered_by"] == "nobody"
+    assert result["said"] == ""

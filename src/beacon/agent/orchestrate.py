@@ -711,7 +711,28 @@ def _report(run: FullRun) -> str:
             others = [a for a in choice.alternatives if a != choice.taken]
             if others:
                 lines.append(f"  - over: {', '.join(str(o) for o in others)}")
-    else:
+
+    # Said, but not usable as a value. Reported separately and not folded in with the answered
+    # ones: a person did answer these, and the run did not act on what they said. Leaving that
+    # out of the section titled "what they said" would be the one omission this section exists
+    # to prevent.
+    unmatched = [c for c in run.manifest.choices if getattr(c, "said", "")]
+    if unmatched:
+        lines.append("")
+        lines.append(
+            f"{len(unmatched)} answer(s) were given in a person's own words and could not be "
+            "used as a value, so the analysis ran on the recommendation instead:"
+        )
+        lines.append("")
+        for choice in unmatched:
+            asked = choice.question or choice.name.replace("_", " ")
+            lines.append(f"- **{asked}**")
+            lines.append(f'  - they said: "{choice.said}"')
+            lines.append(f"  - the analysis used **{choice.taken}**")
+
+    # Only when a person appears nowhere in the record. Saying "nobody was asked" directly
+    # beneath a quotation of what somebody said contradicts the section it is in.
+    if not answered and not unmatched:
         lines.append(
             "Nobody was asked anything in this run. Either the request left nothing open that "
             "a measurement could not settle, or nobody was reachable when the agent stopped to "

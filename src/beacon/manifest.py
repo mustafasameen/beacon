@@ -110,6 +110,12 @@ class Choice:
     #: when nobody wrote one, in which case a reader falls back to the identifier and sees
     #: something like "loss_weight", which is nobody's idea of a question.
     question: str = ""
+    #: What a person actually said, when what they said was not one of the options offered.
+    #: The options exist so the answer is a value the analysis can bind and the sweep can vary,
+    #: and a sentence is not that -- but discarding the sentence would mean a person answered
+    #: and the run has no record of it. So the value taken falls back to the recommendation and
+    #: their words are kept here, where the report and the agent can both read them.
+    said: str = ""
     #: Populated by the measurement stage: how far the priority set moves when this
     #: choice alone is varied, and how far it moves including its interactions.
     first_order: float | None = None

@@ -122,6 +122,9 @@ def events_for(run: Any, model: str | None = None) -> list[dict[str, Any]]:
                 "alternatives": _clip(list(getattr(choice, "alternatives", []) or [])),
                 "kind": str(getattr(choice, "kind", "")),
                 "settled_by": str(getattr(choice, "settled_by", "")),
+                # Present only when a person answered in words the run could not bind. A sweep
+                # over many runs counting these is counting the times the options were wrong.
+                "said": _clip(getattr(choice, "said", "")),
             }
         )
 

@@ -496,6 +496,18 @@ async def _ask_person(payload: dict[str, Any]) -> Any:
         )
         for i, option in enumerate(options)
     ]
+    # The options are offered because a comparison is easier to answer than an open question,
+    # and because the answer has to be a value the analysis can bind. Neither is a reason to
+    # refuse an answer that is not on the list: a person who wants to say something else is
+    # telling us the list was wrong, which is worth more than the list.
+    actions.append(
+        cl.Action(
+            name="ask_person_choice",
+            payload={"i": -1},
+            label="Something else...",
+            tooltip="Answer in your own words",
+        )
+    )
     response = await _ask(cl.AskActionMessage(content=content, actions=actions, timeout=1800))
 
     if response is None:
@@ -505,6 +517,24 @@ async def _ask_person(payload: dict[str, Any]) -> Any:
             author="BEACON",
         ).send()
         return None
+
+    if response["payload"]["i"] == -1:
+        typed = await _ask(
+            cl.AskUserMessage(
+                content="Go ahead -- what should it be? If it matches one of the options I'll "
+                "use that; if it does not, I'll record exactly what you said and work out what "
+                "to do with it.",
+                timeout=1800,
+            )
+        )
+        if typed is None:
+            await cl.Message(
+                content="Nothing came through, so I'll go with my own read and record that "
+                "nobody answered.",
+                author="BEACON",
+            ).send()
+            return None
+        return (typed.get("output") or "").strip() or None
 
     chosen = options[response["payload"]["i"]]
     recommended = payload.get("recommended")

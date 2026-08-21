@@ -589,8 +589,25 @@ def make_ask_person_tool(
             except Exception as exc:  # noqa: BLE001 -- an unreachable person is not a crash
                 manifest.note(f"ask_person: could not reach a person: {exc}"[:300])
 
-        settled_by = Settlement.HUMAN if answer in options else Settlement.DEFAULT
-        taken = answer if answer in options else recommended
+        # What they typed, mapped onto an option where it plainly is one. Before this, an answer
+        # that was not a byte-for-byte match was dropped and the recommendation stood, so a
+        # person who typed "2" was recorded as never having answered.
+        resolved = resolve_answer(answer, options)
+        said = ""
+        if resolved is not None:
+            settled_by, taken = Settlement.HUMAN, resolved
+        else:
+            settled_by, taken = Settlement.DEFAULT, recommended
+            if answer is not None and str(answer).strip():
+                # They answered something the run cannot bind. Their words are kept and handed
+                # back to the agent, which is the party that can turn a sentence into a value;
+                # the settlement stays DEFAULT because their view has not been applied yet, so
+                # the gate is right to raise this again.
+                said = str(answer).strip()
+                manifest.note(
+                    f"ask_person: a person answered {said!r}, which is not one of the options "
+                    f"offered, so it could not be used as a value. {taken!r} stands for now."
+                )
         # The agent's own name if it gave one. It has to bind this value in code, and left to
         # derive the name from the question the two drifted apart: the answer was recorded as
         # `asked_which_measure_of_earthquake_risk`, the code bound `risk_metric`, and the
@@ -611,20 +628,32 @@ def make_ask_person_tool(
                 # the rationale. Without this a report can only render the slugged name --
                 # "asked_how_should_earthquake_risk_be" -- to describe a decision a person made.
                 question=question,
+                said=said,
             )
         )
         manifest.note(
             f"ask_person [{gap_kind}]: {question} -> {taken!r} "
             f"({'a person chose this' if settled_by is Settlement.HUMAN else 'nobody was asked; the agent proposed it'})"
         )
-        who = (
-            "A person chose this."
-            if settled_by is Settlement.HUMAN
-            else "No person was reachable, so your own recommendation stands and the run says so."
-        )
+        if settled_by is Settlement.HUMAN:
+            who = "A person chose this."
+        elif said:
+            who = (
+                f"A person answered {said!r}, which is not one of the options you offered, so it "
+                "is not a value the analysis can bind. Your recommendation stands for now. If "
+                "their answer changes what should be computed, ask again with options that "
+                "cover it -- their words are the requirement, not your original list."
+            )
+        else:
+            who = (
+                "No person was reachable, so your own recommendation stands and the run says so."
+            )
         result = {
             "answer": taken,
-            "answered_by": "human" if settled_by is Settlement.HUMAN else "nobody",
+            "answered_by": (
+                "human" if settled_by is Settlement.HUMAN else ("unmatched" if said else "nobody")
+            ),
+            "said": said,
             "choice_name": choice_name,
             "bind_with": f"{choice_name} = beacon_ws.choice({choice_name!r}, {taken!r})",
             "note": (
@@ -703,6 +732,51 @@ def make_ask_person_tool(
         },
         handler=handler,
     )
+
+
+def resolve_answer(given: Any, options: list[Any]) -> Any | None:
+    """Map what a person typed onto one of the options, or ``None`` if it maps onto none.
+
+    A person answering in their own words is answering, and throwing that away because it did
+    not match a string exactly is the system failing them rather than the reverse. Most of what
+    they type is one of the options in different clothes: the number beside it, different case,
+    a few words of it.
+
+    Every rule here has to be unambiguous. A partial match that fits two options resolves to
+    neither, because guessing which one they meant is worse than saying the answer was not
+    recognised -- the whole point of asking was to stop the system deciding this on its own.
+    """
+    if given is None:
+        return None
+    if given in options:
+        return given
+
+    text = str(given).strip()
+    if not text:
+        return None
+
+    lowered = text.casefold()
+    exact = [o for o in options if str(o).strip().casefold() == lowered]
+    if len(exact) == 1:
+        return exact[0]
+
+    # "2", or "option 2" -- the number beside the option as it was rendered.
+    number = re.fullmatch(r"(?:option\s*)?(\d{1,2})\.?", lowered)
+    if number:
+        index = int(number.group(1)) - 1
+        if 0 <= index < len(options):
+            return options[index]
+
+    # Their words inside one option, or one option inside their words. Only when exactly one
+    # option fits: two candidates means the answer does not identify a choice.
+    contained = [o for o in options if lowered in str(o).casefold()]
+    if len(contained) == 1:
+        return contained[0]
+    containing = [o for o in options if str(o).strip().casefold() in lowered]
+    if len(containing) == 1:
+        return containing[0]
+
+    return None
 
 
 def _looks_like(declared: str, asked: str) -> bool:

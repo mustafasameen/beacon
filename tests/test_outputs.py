@@ -755,3 +755,22 @@ def test_the_report_puts_the_weighting_before_the_statistical_stability(tmp_path
     assert source.index("## What the weighting decides") < source.index(
         "## How stable the answer is"
     )
+
+
+def test_the_report_never_says_nobody_was_asked_beside_what_somebody_said():
+    """A person answering in their own words is a person being asked.
+
+    The fallback line exists for a run where nobody appears in the record at all. Printed under
+    a quotation of what somebody said, it contradicts the section it sits in.
+    """
+    import inspect
+
+    from beacon.agent import orchestrate
+
+    source = inspect.getsource(orchestrate._report)
+    assert "if not answered and not unmatched:" in source, (
+        "the no-person fallback must consider unmatched answers too"
+    )
+    quoted = source.index("they said:")
+    fallback = source.index("Nobody was asked anything in this run")
+    assert quoted < fallback, "what a person said must be listed before any claim that none was"
