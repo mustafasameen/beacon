@@ -146,19 +146,49 @@ def test_every_attached_output_declares_a_mime_type():
     assert _mime_for(Path("something.unknown")) == "application/octet-stream"
 
 
-def test_the_alternatives_maps_are_attached():
-    """`write_outputs` keys them "alternatives:<choice>", built with an f-string.
+def test_every_figure_the_run_produced_is_attached(monkeypatch, tmp_path):
+    """Whatever the run drew has to reach the screen, under whichever key it arrived.
 
-    Worth pinning: a grep for the literal `written["alternatives` finds nothing, so this loop
-    reads as dead code and is one careless cleanup away from being deleted.
+    This used to assert that chat.py contained `key.startswith("alternatives:")` -- a check on
+    how the attaching was written rather than on what it attached. It passed while the agent's
+    own second and third figures were being dropped, because those arrived under keys the list
+    did not name. Asserting the outcome catches that; asserting the source did not.
     """
+    from beacon.ui import chat
+
+    class _Img:
+        def __init__(self, name, path, display):
+            self.name = name
+
+    monkeypatch.setattr(chat.cl, "Image", _Img)
+    monkeypatch.setattr(chat.cl, "File", lambda name, path, mime: None)
+
+    written = {
+        "map": tmp_path / "hospital_earthquake_map.png",
+        "figure 2": tmp_path / "hospital_capacity_vs_risk.png",
+        "frequency_map": tmp_path / "selection_frequency_map.png",
+        "alternatives:weight": tmp_path / "alternatives_weight.png",
+        "ranking": tmp_path / "ranking.csv",
+    }
+    attached = {e.name for e in chat._attach_outputs(written) if isinstance(e, _Img)}
+
+    assert attached == {
+        "hospital_earthquake_map.png",
+        "hospital_capacity_vs_risk.png",
+        "selection_frequency_map.png",
+        "alternatives_weight.png",
+    }, f"a figure was dropped: {attached}"
+
+
+def test_the_named_primary_figure_is_attached_first():
+    """The agent's lead figure should not be reordered behind the sweep diagnostic."""
+    from beacon.ui import chat
     import pathlib as _pathlib
 
-    source = _pathlib.Path("src/beacon/agent/orchestrate.py").read_text()
-    consumer = _pathlib.Path("src/beacon/ui/chat.py").read_text()
-
-    assert 'written[f"alternatives:{decision.choice}"]' in source
-    assert 'key.startswith("alternatives:")' in consumer
+    source = _pathlib.Path("src/beacon/ui/chat.py").read_text()
+    body = source[source.index("def _attach_outputs"):]
+    body = body[: body.index("\ndef ")]
+    assert 'add_image(written.get("map"))' in body, "the primary figure must be added first"
 
 
 def test_a_follow_up_does_not_have_to_declare_open_questions():

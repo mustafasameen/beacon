@@ -162,8 +162,9 @@ the geometry (``to_crs``) rather than plotting degrees, so the shape of the coun
 stretched; draw the area the units sit in underneath them -- whatever polygon layer you \
 already staged, or the outline of the region itself -- so a reader can see where they are; \
 drop the degree ticks and the axis labels; and mark what the question asked about, with a legend saying \
-what the marking means. Colour carries the score, position carries the geography, and the \
-reader should be able to point at a corner of the county and say what is there.
+what the marking means. Colour carries the score, position carries the geography. Label \
+sparingly: a few names at most, placed so they overlap neither each other nor the legend -- an \
+unreadable label costs more than the name is worth.
 
 Answer the way you did before: second person, plain language, no section headings or tables \
 unless a table is genuinely the clearest way to show something. Say what you found, not what you \
@@ -627,14 +628,29 @@ def _figures_in(workdir: Path) -> set[Path]:
 
 
 def _attach_outputs(written: dict[str, Path]) -> list[Any]:
+    """Every figure the run produced, then the files.
+
+    Attached by looking at what the paths *are* rather than by naming the keys they arrived
+    under. The agent draws its own figures now and there can be any number of them under any
+    key; a fixed list of keys silently dropped everything it made beyond the first, so a run
+    that drew three figures showed one -- and, because the keys were sorted, not the one it
+    would have led with.
+    """
     elements: list[Any] = []
-    for key in ("map", "frequency_map"):
+    seen: set[str] = set()
+
+    def add_image(path: Any) -> None:
+        if not path or str(path) in seen:
+            return
+        seen.add(str(path))
+        elements.append(cl.Image(name=Path(path).name, path=str(path), display="inline"))
+
+    # The primary figure first when one is named, then everything else in a stable order.
+    add_image(written.get("map"))
+    for key in sorted(written):
         path = written.get(key)
-        if path:
-            elements.append(cl.Image(name=Path(path).name, path=str(path), display="inline"))
-    for key, path in written.items():
-        if key.startswith("alternatives:") and path:
-            elements.append(cl.Image(name=Path(path).name, path=str(path), display="inline"))
+        if path and str(path).lower().endswith(".png"):
+            add_image(path)
     for key in ("ranking", "geojson", "priority", "sweep", "manifest", "report"):
         path = written.get(key)
         if path:

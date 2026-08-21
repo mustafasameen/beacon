@@ -132,7 +132,9 @@ positions. A map means: project the geometry (``to_crs``) rather than plotting d
 the area the units sit in underneath them, using a polygon layer you already staged or the \
 outline of the region itself, so a reader can see where they are; drop the degree ticks and the \
 axis labels; and mark what the question asked about, with a legend saying what the mark means. \
-Colour carries the score, position carries the geography.
+Colour carries the score, position carries the geography. Label sparingly: a few names at \
+most, placed so they overlap neither each other nor the legend -- an unreadable label costs \
+more than the name is worth.
 
 Rules that matter:
 
