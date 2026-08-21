@@ -84,14 +84,15 @@ SANDBOX_TIMEOUT = 300.0
 #: anything -- what it ranks, that it stops to ask, that assumptions can be changed afterwards.
 #: All true, all better demonstrated than announced: it does stop and ask, and the what-if
 #: control appears beside the answer. The starters below carry the capability instead.
-#: Enough to know what it is, and nothing about how it works. The name alone means nothing to
-#: someone meeting it cold, but a planner does not need the mechanism before they have asked
-#: anything -- and naming a task here ("which places are most at risk") teaches them the system
-#: only ranks, which is the assumption the rest of the design is trying to drop.
+#: Matches the README's own words -- "a geospatial agent for natural-hazard risk analysis" --
+#: rather than a smaller claim. Short is right; small is not. Naming a task here ("which places
+#: are most at risk") would teach a reader the system only ranks, which is the assumption the
+#: rest of the design is working to drop.
 GREETING = (
-    "**I'm BEACON.** I answer questions about natural-hazard risk, using live data from open "
-    "government sources, and I'll tell you how much of the answer is solid.\n\n"
-    "What hazard are you looking at, and where?"
+    "**I'm BEACON**, a geospatial agent for natural-hazard risk analysis. Ask me about a "
+    "hazard and a place, and I'll find the open data, write and run the analysis myself, and "
+    "show you how much of the answer is the evidence and how much is my own judgement.\n\n"
+    "What are you looking at, and where?"
 )
 
 #: Sent once the outputs are on screen, not in the greeting. Inviting follow-up before there is
@@ -627,7 +628,7 @@ def _figures_in(workdir: Path) -> set[Path]:
     return {p for p in Path(workdir).glob("*.png") if p.is_file()}
 
 
-def _attach_outputs(written: dict[str, Path]) -> list[Any]:
+def _attach_outputs(written: dict[str, Path], delivered: set[str] | None = None) -> list[Any]:
     """Every figure the run produced, then the files.
 
     Attached by looking at what the paths *are* rather than by naming the keys they arrived
@@ -637,7 +638,10 @@ def _attach_outputs(written: dict[str, Path]) -> list[Any]:
     would have led with.
     """
     elements: list[Any] = []
-    seen: set[str] = set()
+    # Anything already handed over with the answer. The second message carries what the sweep
+    # added -- the selection-frequency map, the per-choice alternatives -- and the data files,
+    # not a repeat of the figures the reader has just scrolled past.
+    seen: set[str] = set(delivered or ())
 
     def add_image(path: Any) -> None:
         if not path or str(path) in seen:
@@ -697,7 +701,7 @@ def _sweep_narrator() -> Any:
     return report
 
 
-def _deliver_answer(workdir: Path, flush: Any) -> Any:
+def _deliver_answer(workdir: Path, flush: Any, delivered: set[str]) -> Any:
     """Hand over the answer and its figures the moment they exist, before the sweep.
 
     The sweep is minutes of work that can fail -- a design above the configuration cap makes
@@ -710,6 +714,7 @@ def _deliver_answer(workdir: Path, flush: Any) -> Any:
     def deliver(_analyst: Any) -> None:
         flush()
         figures = sorted(_figures_in(workdir))
+        delivered.update(str(p) for p in figures)
         if figures:
             _send(
                 "Here is what I found, with the figures I drew for it. I'll follow with how "
@@ -744,6 +749,7 @@ def _run_initial(prompt: str) -> None:
     on_say, on_tool_call, flush = _make_callbacks()
     stop_flag = threading.Event()
     cl.user_session.set("stop_flag", stop_flag)
+    delivered: set[str] = set()
     runtime = AgentRuntime(
         model=MODEL, max_steps=MAX_STEPS, manifest=manifest, on_say=on_say,
         on_tool_call=on_tool_call, should_stop=stop_flag.is_set,
@@ -760,7 +766,7 @@ def _run_initial(prompt: str) -> None:
                 manifest=manifest,
                 answerer=_make_answerer(),
                 on_sweep_progress=_sweep_narrator(),
-                on_analysis_ready=_deliver_answer(workdir, flush),
+                on_analysis_ready=_deliver_answer(workdir, flush, delivered),
             )
     except AnalysisFailed as exc:
         _send_error(str(exc))
@@ -809,7 +815,7 @@ def _run_initial(prompt: str) -> None:
         traceback.print_exc()
         _send_error(f"I finished the analysis but could not write the output files: {exc}")
 
-    _send(_narrative(full_run), elements=_attach_outputs(written))
+    _send(_narrative(full_run), elements=_attach_outputs(written, delivered))
     cl.user_session.set("full_run", full_run)
     cl.run_sync(
         cl.Message(

@@ -639,6 +639,12 @@ def _report(run: FullRun) -> str:
     # absence. The map notes are recorded when a geometry lookup fails; without this they sat in
     # the manifest while the report listed the files that *were* written and implied that was all
     # there was.
+    figure_notes = [n for n in run.manifest.notes if n.startswith("figures:")]
+    if figure_notes:
+        lines += ["", "## Figures", ""]
+        for note in figure_notes:
+            lines.append(f"- {note[len('figures:'):].strip()}")
+
     map_notes = [n for n in run.manifest.notes if n.startswith("map:")]
     if map_notes:
         lines += ["", "## Outputs that could not be produced", ""]
@@ -751,10 +757,12 @@ def write_outputs(run: FullRun, out_dir: str | Path) -> dict[str, Path]:
         written["map"] = drawn_by_agent[0]
         for extra, path in enumerate(drawn_by_agent[1:], start=2):
             written[f"figure {extra}"] = path
+        # Deliberately NOT a "map:" note. The report renders those under "Outputs that could
+        # not be produced", and the agent drawing its own figures is the intended path, not a
+        # failure -- filing it there reads as though something went wrong on every good run.
         run.manifest.notes.append(
-            "map: the agent drew "
+            "figures: drawn by the agent for this question -- "
             + ", ".join(p.name for p in drawn_by_agent)
-            + "; the default priority map was not drawn"
         )
 
     geometry = _geometry_for(run)

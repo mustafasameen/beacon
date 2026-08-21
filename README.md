@@ -2,10 +2,15 @@
 
 A geospatial agent for natural-hazard risk analysis.
 
-BEACON takes a plain-language question about disaster risk, fetches the data it needs live from
-open government APIs, and returns a **priority set**: which places or assets should be acted on
-first. Alongside that set it reports something most analyses leave implicit, which is **how much of
-the answer was decided by the evidence and how much by a choice the system made**.
+BEACON takes a plain-language question about disaster risk, finds and fetches the open
+government data it needs, and writes and runs the analysis itself — the maps and figures it
+returns are the ones it decided the question called for, not a fixed set chosen in advance.
+Alongside the answer it reports something most analyses leave implicit: **how much of it was
+decided by the evidence and how much by a judgement the system made.**
+
+Ask it *"which neighbourhoods in Miami-Dade are most exposed to hurricane flooding, and which
+of those have the least capacity to recover?"* and it will stop to ask you what "capacity to
+recover" should mean before it computes anything, because no measurement settles that.
 
 ## The idea
 
@@ -35,8 +40,13 @@ immediate life safety against long-term recovery, and no amount of measurement r
 system routes each choice accordingly: settle it, report a range across the alternatives, or put it
 to a person.
 
-The deliverable is therefore not a single ranked map. It is a result under each competing
-definition, the core that survives all of them, and a plain statement of what was decided by whom.
+The deliverable is therefore not a single map. It is a result under each competing definition,
+the core that survives all of them, and a plain statement of what was decided by whom.
+
+Today an answer is an ordered set of places or assets — tracts, hospitals, road segments — because
+that is what the sweep compares between configurations. Widening that to other answer shapes is
+work in progress, not a property of the agent: asked for one, it will happily propose separate
+maps of two dimensions rather than a single ranking.
 
 ## Install
 
