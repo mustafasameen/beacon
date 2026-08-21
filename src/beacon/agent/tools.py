@@ -323,6 +323,29 @@ def make_resolve_region_tool(
 # ------------------------------------------------------------------------------------------
 
 
+def _unfence(code: str) -> str:
+    """Strip a markdown code fence the model wrapped around its own argument.
+
+    Models routinely emit ```python ... ``` inside a string argument, because that is how code
+    is written everywhere else in their training. Compiling it raises ``SyntaxError: invalid
+    syntax`` pointing at line 1, which reads to the agent as the sandbox being broken rather
+    than as its own formatting: one live follow-up spent eight consecutive run_code calls on
+    it, concluded "there seems to be an issue with the code being submitted", and never drew
+    the map it was asked for. Tolerating the fence costs nothing -- a fence is never valid
+    Python, so nothing that would otherwise have run is changed by removing it.
+    """
+    text = code.strip()
+    if not text.startswith("```"):
+        return code
+    lines = text.splitlines()
+    lines = lines[1:]  # the opening fence, with or without a language tag
+    while lines and lines[-1].strip() == "":
+        lines.pop()
+    if lines and lines[-1].strip().startswith("```"):
+        lines.pop()
+    return "\n".join(lines)
+
+
 def make_run_code_tool(
     *,
     sandbox: ExecutionSandbox,
@@ -347,6 +370,7 @@ def make_run_code_tool(
         code = tool_input.get("code")
         if not isinstance(code, str) or not code.strip():
             raise ToolError("run_code requires a non-empty 'code' string of Python source.")
+        code = _unfence(code)
         result = run_with_repair(
             sandbox,
             code,

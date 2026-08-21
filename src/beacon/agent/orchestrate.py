@@ -356,12 +356,42 @@ def _write_map(joined: Any, out: Path, title: str, top_k: int) -> Path | None:
         top.plot(ax=ax, facecolor="none", edgecolor="#c1121f", linewidth=1.4, markersize=110)
     else:
         top.boundary.plot(ax=ax, color="#c1121f", linewidth=1.1)
-    ax.set_title(f"{title}\ntop {len(top)} outlined", fontsize=11)
+    # Wrapped, not cut. The title was sliced at 70 characters, which ended it mid-sentence --
+    # "...California are most exposed" -- and read as a rendering fault rather than a question.
+    import textwrap
+
+    heading = "\n".join(textwrap.wrap(title.strip(), width=64)[:3])
+    ax.set_title(f"{heading}\ntop {len(top)} outlined", fontsize=11)
     ax.set_axis_off()
+    ax.margins(0.08)
+
+    # Expected annual loss runs to billions, and matplotlib renders that as a bare "1e10"
+    # offset that a reader has to decode. Label the bar and write the numbers out.
+    if fig.axes and len(fig.axes) > 1:
+        bar = fig.axes[-1]
+        try:
+            finite = [v for v in joined["score"].tolist() if v == v]
+            if finite and max(finite) >= 1_000:
+                bar.yaxis.set_major_formatter(
+                    plt.matplotlib.ticker.FuncFormatter(_compact_number)
+                )
+            bar.set_ylabel("score", fontsize=9)
+            bar.tick_params(labelsize=8)
+        except Exception:  # noqa: BLE001 -- cosmetic only; never lose the figure over a tick
+            pass
+
     fig.tight_layout()
     fig.savefig(out, dpi=150)
     plt.close(fig)
     return out
+
+
+def _compact_number(value: float, _pos: int = 0) -> str:
+    """1_700_000_000 -> "1.7B". A colourbar a planner can read without decoding an exponent."""
+    for cut, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if abs(value) >= cut:
+            return f"{value / cut:.1f}{suffix}"
+    return f"{value:.0f}"
 
 
 def _write_frequency_map(
@@ -660,7 +690,7 @@ def write_outputs(run: FullRun, out_dir: str | Path) -> dict[str, Path]:
 
         try:
             png = _write_map(
-                joined, directory / "priority_map.png", run.manifest.prompt[:70], run.verified.k
+                joined, directory / "priority_map.png", run.manifest.prompt, run.verified.k
             )
             if png:
                 written["map"] = png

@@ -1215,3 +1215,30 @@ def test_a_technical_choice_does_not_need_one():
         }
     )
     assert result["recorded"] is True
+
+
+def test_a_fenced_code_argument_still_runs():
+    """Models wrap code in ```python; compiling that fails on line 1 and reads as a broken sandbox.
+
+    Observed live on 21 Aug: a follow-up asked for a map, sent ```python ... ```, and spent
+    eight consecutive run_code calls on `SyntaxError: invalid syntax` before concluding
+    "there seems to be an issue with the code being submitted". It never drew the map.
+    """
+    from beacon.agent.tools import _unfence
+
+    assert _unfence("```python\nprint(1)\n```") == "print(1)"
+    assert _unfence("```\nprint(1)\n```") == "print(1)"
+
+
+def test_unfencing_leaves_ordinary_code_exactly_as_it_was():
+    """A fence is never valid Python, so stripping one can never change working code."""
+    from beacon.agent.tools import _unfence
+
+    source = "x = 1\nif x:\n    print('```')\n"
+    assert _unfence(source) == source
+
+
+def test_a_fence_around_code_that_itself_contains_backticks_keeps_the_body():
+    from beacon.agent.tools import _unfence
+
+    assert _unfence("```python\nx = '```'\nprint(x)\n```") == "x = '```'\nprint(x)"

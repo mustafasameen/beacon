@@ -17,6 +17,7 @@ Design lineage: Realises the Data Acquisition roster (stage 3) and the Spatial P
 
 from __future__ import annotations
 
+import keyword
 import re
 from typing import Any
 
@@ -564,7 +565,13 @@ def make_ask_person_tool(
 
         settled_by = Settlement.HUMAN if answer in options else Settlement.DEFAULT
         taken = answer if answer in options else recommended
-        choice_name = _slug_question(question)
+        # The agent's own name if it gave one. It has to bind this value in code, and left to
+        # derive the name from the question the two drifted apart: the answer was recorded as
+        # `asked_which_measure_of_earthquake_risk`, the code bound `risk_metric`, and the
+        # binding gate then refused a recorded choice nothing had read. The agent's recovery
+        # was to delete choices to satisfy the gate, which is the opposite of the point.
+        requested = str(tool_input.get("name") or "").strip()
+        choice_name = _clean_name(requested) or _slug_question(question)
         manifest.record_choice(
             Choice(
                 stage=STAGE_ASK,
@@ -630,6 +637,16 @@ def make_ask_person_tool(
                     "type": "string",
                     "description": "The question, in plain language a non-specialist reads.",
                 },
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "The variable name your analysis code will bind this answer to, e.g. "
+                        "'risk_metric'. Pass the name you actually intend to write, because "
+                        "the answer is recorded under it and that is the name the code must "
+                        "read with beacon_ws.choice(). Omitted, a name is derived from the "
+                        "question and you must bind that one instead."
+                    ),
+                },
                 "options": {
                     "type": "array",
                     "description": "At least two concrete options to choose between.",
@@ -682,6 +699,14 @@ def _looks_like(declared: str, asked: str) -> bool:
     if not left or not right:
         return False
     return len(left & right) >= max(2, min(len(left), len(right)) // 3)
+
+
+def _clean_name(name: str) -> str:
+    """A python identifier, or empty if the agent's suggestion cannot be one."""
+    cleaned = re.sub(r"\W+", "_", name.strip().lower()).strip("_")
+    if not cleaned or cleaned[0].isdigit() or keyword.iskeyword(cleaned):
+        return ""
+    return cleaned[:60]
 
 
 def _slug_question(question: str) -> str:
