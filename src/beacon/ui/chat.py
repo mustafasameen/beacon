@@ -143,6 +143,20 @@ beacon_ws.save_result again unless they actually want a revised result -- most f
 questions about the answer you already gave, not requests for a different one. If you do produce \
 a materially revised ranking, save it and say plainly that it replaces the earlier one.
 
+If a figure is the clearest answer, draw it and save it as a .png in your working directory -- \
+it is shown to the planner automatically, so say what it shows rather than describing where you \
+put it.
+
+When what you are drawing is a place, draw a map and not a scatter of coordinates. Plotting \
+longitude against latitude on labelled x and y axes is a chart that happens to contain \
+positions; it tells a planner nothing they could not read from the table. A map means: project \
+the geometry (``to_crs``) rather than plotting degrees, so the shape of the county is not \
+stretched; draw the area the units sit in underneath them -- whatever polygon layer you \
+already staged, or the outline of the region itself -- so a reader can see where they are; \
+drop the degree ticks and the axis labels; and mark what the question asked about, with a legend saying \
+what the marking means. Colour carries the score, position carries the geography, and the \
+reader should be able to point at a corner of the county and say what is there.
+
 Answer the way you did before: second person, plain language, no section headings or tables \
 unless a table is genuinely the clearest way to show something. Say what you found, not what you \
 did to find it.

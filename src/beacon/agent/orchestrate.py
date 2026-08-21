@@ -18,6 +18,7 @@ Design lineage: The entry point. Runs the agent, then stages 7-10 around it.
 from __future__ import annotations
 
 import json
+import os
 import re
 from urllib.parse import unquote
 from dataclasses import dataclass
@@ -123,6 +124,26 @@ def measure_floor_for(
     return float(detail["floor"]), detail
 
 
+DEFAULT_MAX_CONFIGURATIONS = 400
+
+
+def _configuration_cap(explicit: int | None) -> int:
+    """How many configurations this sweep may execute.
+
+    ``BEACON_MAX_CONFIGURATIONS`` lowers it without editing code. A live demonstration is the
+    reason: one run built a 288-configuration design, which is right for the measurement and is
+    also ten minutes of a panel watching a progress line. Lowering the cap makes the screening
+    pass trim the design to what actually moves the ranking instead, and the run reports which
+    choices were pinned -- so a shorter sweep stays an honest one rather than a quiet one.
+    """
+    if explicit is not None:
+        return explicit
+    raw = os.environ.get("BEACON_MAX_CONFIGURATIONS", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return DEFAULT_MAX_CONFIGURATIONS
+
+
 def run_everything(
     *,
     prompt: str,
@@ -132,7 +153,7 @@ def run_everything(
     manifest: Manifest | None = None,
     k: int = 20,
     floor_draws: int = 400,
-    max_configurations: int = 400,
+    max_configurations: int | None = None,
     measure_noise_floor: bool = True,
     answerer: Any = None,
     on_sweep_progress: Any = None,
@@ -165,11 +186,11 @@ def run_everything(
     code = _last_successful_code(analyst)
     choices = choices_from(manifest, stage="analyst")
     sweep = run_sweep(
+        max_configurations=_configuration_cap(max_configurations),
         sandbox=sandbox,
         workspace=workspace,
         code=code,
         choices=choices,
-        max_configurations=max_configurations,
         on_progress=on_sweep_progress,
     )
 
