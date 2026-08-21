@@ -697,6 +697,10 @@ def write_outputs(run: FullRun, out_dir: str | Path) -> dict[str, Path]:
     # shipping a ranking, a map and a report, teaches a reader to ignore the field.
     run.manifest.delivered = True
 
+    # Anything already on disk was drawn by the agent: this runs after its loop, and every
+    # figure of ours is written below.
+    drawn_by_agent = sorted(p for p in directory.glob("*.png") if p.is_file())
+
     geometry = _geometry_for(run)
     if geometry is not None:
         joined = geometry.merge(ranking, on="unit", how="left")
@@ -710,11 +714,25 @@ def write_outputs(run: FullRun, out_dir: str | Path) -> dict[str, Path]:
         written["priority"] = tj
 
         try:
-            png = _write_map(
-                joined, directory / "priority_map.png", run.manifest.prompt, run.verified.k
-            )
-            if png:
-                written["map"] = png
+            # Only when the agent drew nothing itself. It was asked to draw what answers the
+            # question; a fixed choropleth produced regardless is the harness deciding the
+            # output, which is the thing this run is supposed to demonstrate the agent doing.
+            # The fallback stays because a run must never end with no figure at all.
+            if drawn_by_agent:
+                written["map"] = drawn_by_agent[0]
+                for extra, path in enumerate(drawn_by_agent[1:], start=2):
+                    written[f"figure {extra}"] = path
+                run.manifest.notes.append(
+                    "map: the agent drew "
+                    + ", ".join(p.name for p in drawn_by_agent)
+                    + "; the default priority map was not drawn"
+                )
+            else:
+                png = _write_map(
+                    joined, directory / "priority_map.png", run.manifest.prompt, run.verified.k
+                )
+                if png:
+                    written["map"] = png
         except Exception as exc:  # noqa: BLE001 -- a missing figure must not lose the run's data
             # Recorded, not swallowed. Silently, this left the run shipping the sweep's
             # frequency map as its only figure, which reads as though the diagnostic were the

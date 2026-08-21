@@ -122,6 +122,18 @@ belongs in the rationale, where it is read rather than executed. This is not pap
 is what gets varied afterwards to find out how much your choices moved the answer, and a choice \
 recorded without alternatives cannot be varied and drops out of that analysis entirely.
 
+7. Draw the figures that answer the question, and save each as a .png in your working \
+directory -- they are shown to the person automatically. What to draw follows from what was \
+asked; a figure that only restates the ranking table is not worth the space.
+
+When what you are drawing is a place, draw a map and not a scatter of coordinates. Plotting \
+longitude against latitude on labelled x and y axes is a chart that happens to contain \
+positions. A map means: project the geometry (``to_crs``) rather than plotting degrees; draw \
+the area the units sit in underneath them, using a polygon layer you already staged or the \
+outline of the region itself, so a reader can see where they are; drop the degree ticks and the \
+axis labels; and mark what the question asked about, with a legend saying what the mark means. \
+Colour carries the score, position carries the geography.
+
 Rules that matter:
 
 - Never invent a column name, a source name or a county name. Look each one up.

@@ -611,3 +611,34 @@ def test_the_report_says_when_an_output_could_not_be_produced():
 
     assert "Outputs that could not be produced" in source
     assert 'n.startswith("map:")' in source
+
+
+def test_the_agent_s_own_figure_is_used_instead_of_the_default_map(tmp_path):
+    """Asked to draw what answers the question, the agent's figure is the answer.
+
+    A fixed choropleth written regardless is the harness deciding the output, which is exactly
+    what "why does it make the same plots every time" was pointing at. The default still exists
+    so a run never ends with no figure -- it is a fallback, not the deliverable.
+    """
+    import inspect
+
+    from beacon.agent import orchestrate
+
+    source = inspect.getsource(orchestrate.write_outputs)
+    assert "drawn_by_agent" in source, "agent figures must be collected before ours are written"
+    # the default map is drawn only in the else branch
+    before, _, after = source.partition("if drawn_by_agent:")
+    assert "_write_map(" not in before, "the default map must not be drawn unconditionally"
+    assert "_write_map(" in after, "the default map must remain as a fallback"
+
+
+def test_agent_figures_are_collected_before_any_of_ours_are_written(tmp_path):
+    """Ordering matters: collect first, or our own figures are counted as the agent's."""
+    import inspect
+
+    from beacon.agent import orchestrate
+
+    source = inspect.getsource(orchestrate.write_outputs)
+    assert source.index("drawn_by_agent = ") < source.index("_write_frequency_map("), (
+        "the glob must run before we write any figure of our own"
+    )
