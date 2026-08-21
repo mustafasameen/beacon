@@ -195,3 +195,157 @@ def test_a_tool_step_is_closed_by_its_context_manager():
     assert "async with cl.Step" in block
     source_all = pathlib.Path("src/beacon/ui/chat.py").read_text()
     assert "_reband" not in source_all, "no step may be edited after it closes"
+
+
+class _Rec:
+    """The fields ``on_tool_call`` reads off a tool record."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.input: dict = {}
+        self.output = "ok"
+        self.is_error = False
+
+
+def _drive(monkeypatch, names: list[str]) -> list[str]:
+    """Run a sequence of tool calls through the real callbacks; return the step labels drawn."""
+    from beacon.ui import chat
+
+    drawn: list[str] = []
+
+    class _Msg:
+        id = "parent"
+
+        def __init__(self, *a, **k) -> None:
+            pass
+
+        def send(self):
+            return self
+
+    monkeypatch.setattr(chat.cl, "Message", _Msg)
+    monkeypatch.setattr(chat.cl, "run_sync", lambda x: x)
+    monkeypatch.setattr(chat, "_tool_step", lambda _p, label, _r: drawn.append(label))
+
+    _on_say, on_tool_call, flush = chat._make_callbacks()
+    for name in names:
+        on_tool_call(_Rec(name))
+    flush()
+    return drawn
+
+
+def test_an_unbroken_run_of_the_same_call_draws_exactly_one_row(monkeypatch):
+    """Four identical calls are one row saying it happened four times -- not four rows.
+
+    Both previous shapes failed here: editing the step after it closed left the client
+    believing the task was still running, and creating a fresh step per repeat drew
+    "Reading what a source contains", then "(2x)", then "(3x)", then "(4x)" as four rows.
+    """
+    drawn = _drive(monkeypatch, ["describe_source"] * 4)
+
+    assert len(drawn) == 1, f"expected one banded row, drew {len(drawn)}: {drawn}"
+    assert drawn[0].endswith("(4x)")
+
+
+def test_a_different_call_ends_the_band_and_the_count_never_spans_it(monkeypatch):
+    """A count must not run across an unrelated call that happened in between."""
+    drawn = _drive(monkeypatch, ["fetch", "fetch", "run_code", "fetch"])
+
+    assert len(drawn) == 3, f"expected three rows, drew {drawn}"
+    assert drawn[0].endswith("(2x)")
+    assert not drawn[1].endswith("x)")
+    assert not drawn[2].endswith("x)")
+
+
+def test_the_last_band_is_drawn_even_though_nothing_follows_it(monkeypatch):
+    """Held steps are emitted when the run ends; without the flush the last call vanishes."""
+    drawn = _drive(monkeypatch, ["record_choice"])
+
+    assert drawn, "the final tool call was never drawn"
+
+
+def test_every_ask_balances_the_task_start_chainlit_leaves_behind(monkeypatch):
+    """An ask must end the task it re-arms, or the composer stays a stop button.
+
+    ``chainlit.emitter.send_ask_user`` ends with ``finally: await self.task_start()``. Reached
+    from an action callback there is no ``on_message`` wrapper to balance it, so the client kept
+    showing Stop after the run had finished -- and the next message then *stopped the task*
+    instead of asking, which is why a follow-up never appeared as the person's text at all.
+    """
+    import asyncio
+
+    from beacon.ui import chat
+
+    ended: list[str] = []
+
+    class _Emitter:
+        async def task_end(self):
+            ended.append("end")
+
+    class _Ctx:
+        emitter = _Emitter()
+
+    monkeypatch.setattr(chat.cl, "context", _Ctx)
+
+    class _Ask:
+        async def send(self):
+            return {"payload": {"i": 0}}
+
+    assert asyncio.run(chat._ask(_Ask())) == {"payload": {"i": 0}}
+    assert ended == ["end"], "the ask did not end the task it re-armed"
+
+
+def test_an_ask_that_raises_still_ends_the_task(monkeypatch):
+    """A timeout or disconnect must not leave the composer stuck as a stop button."""
+    import asyncio
+
+    import pytest
+
+    from beacon.ui import chat
+
+    ended: list[str] = []
+
+    class _Emitter:
+        async def task_end(self):
+            ended.append("end")
+
+    class _Ctx:
+        emitter = _Emitter()
+
+    monkeypatch.setattr(chat.cl, "context", _Ctx)
+
+    class _Boom:
+        async def send(self):
+            raise TimeoutError("no answer")
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(chat._ask(_Boom()))
+    assert ended == ["end"]
+
+
+def test_no_ask_bypasses_the_balancing_helper():
+    """A new ask added later must go through ``_ask`` too, or it reintroduces the defect."""
+    import pathlib
+
+    source = pathlib.Path("src/beacon/ui/chat.py").read_text()
+    assert source.count("cl.AskActionMessage(") == source.count("_ask(cl.AskActionMessage("), (
+        "every AskActionMessage must be wrapped in _ask() so it ends the task it re-arms"
+    )
+
+
+def test_an_error_never_puts_a_key_on_screen(monkeypatch):
+    """A gateway's 401 quotes the key it rejected; that text goes on screen and into the log."""
+    from beacon.ui import chat
+
+    said: list[str] = []
+    monkeypatch.setattr(chat, "_send", lambda text, **_k: said.append(text))
+
+    chat._send_error(
+        "API request failed (status 401): Received API Key = sk-hPdTabc123XYZmgiQ, Key Hash "
+        "(Token) =44897cdef7b9f4e759a8378d38afedac6f0d494fcdf3fe2773b00a91cb0422f8."
+    )
+
+    body = said[0]
+    assert "sk-hPdTabc123XYZmgiQ" not in body
+    assert "44897cdef7b9f4e759a8378d38afedac6f0d494fcdf3fe2773b00a91cb0422f8" not in body
+    assert "sk-hPdT..." in body, "enough of the key to identify which one, and no more"
+    assert "ANTHROPIC_API_KEY" in body, "a 401 should say what to check"

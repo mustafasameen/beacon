@@ -78,6 +78,32 @@ def load_or_raise(name):
     raise KeyError(name)
 
 
+def load_result():
+    """The result already saved by this workspace: one row per unit, with its score.
+
+    A convenience over ``load("result")``, and the name an agent reaches for unprompted. It
+    existed as a guess before it existed as a function: a follow-up asked why one hospital
+    ranked where it did, called this, got a bare AttributeError, tried twice more and then
+    told the planner it was "encountering a technical issue with code execution". Answering
+    the obvious guess costs three lines and saves the whole exchange.
+    """
+    return load("result")
+
+
+def __getattr__(name):
+    """Anything else, answered with what this module does have.
+
+    Python's own message for a missing module attribute names only what was asked for, so a
+    wrong guess reads to the agent as a broken sandbox rather than a wrong call, and it retries
+    the same thing instead of correcting it.
+    """
+    offered = "choice, layers, load, load_result, load_or_raise, path, save_result"
+    raise AttributeError(
+        "beacon_ws has no %r. It offers: %s. The saved ranking is load_result(); "
+        "staged layers are layers(), and load(name) opens one." % (name, offered)
+    )
+
+
 def choice(name, default=None):
     """The current value of one discretionary choice.
 

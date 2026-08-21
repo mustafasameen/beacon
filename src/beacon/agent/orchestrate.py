@@ -339,11 +339,23 @@ def _write_map(joined: Any, out: Path, title: str, top_k: int) -> Path | None:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    # Points carry no boundary: ``.boundary`` of a point is an empty geometry, and plotting a
+    # frame of them raises. A facility ranking is exactly that case, so the top set is marked
+    # with a ring rather than an outline. Without this the whole figure was lost and the run
+    # shipped only the sweep's frequency map -- the diagnostic, with the answer missing.
+    points = bool(joined.geom_type.isin(["Point", "MultiPoint"]).all())
+
     fig, ax = plt.subplots(figsize=(8, 8))
-    joined.plot(ax=ax, column="score", cmap="viridis", linewidth=0.1, edgecolor="#ffffff",
+    joined.plot(ax=ax, column="score", cmap="viridis",
+                linewidth=0 if points else 0.1,
+                edgecolor="none" if points else "#ffffff",
+                markersize=34 if points else None,
                 missing_kwds={"color": "#e6e6e6", "label": "no ranking"}, legend=True)
     top = joined.nlargest(top_k, "score")
-    top.boundary.plot(ax=ax, color="#c1121f", linewidth=1.1)
+    if points:
+        top.plot(ax=ax, facecolor="none", edgecolor="#c1121f", linewidth=1.4, markersize=110)
+    else:
+        top.boundary.plot(ax=ax, color="#c1121f", linewidth=1.1)
     ax.set_title(f"{title}\ntop {len(top)} outlined", fontsize=11)
     ax.set_axis_off()
     fig.tight_layout()
@@ -652,8 +664,13 @@ def write_outputs(run: FullRun, out_dir: str | Path) -> dict[str, Path]:
             )
             if png:
                 written["map"] = png
-        except Exception:  # noqa: BLE001 -- a missing figure must not lose the run's data
-            pass
+        except Exception as exc:  # noqa: BLE001 -- a missing figure must not lose the run's data
+            # Recorded, not swallowed. Silently, this left the run shipping the sweep's
+            # frequency map as its only figure, which reads as though the diagnostic were the
+            # finding. The report's "Outputs that could not be produced" section reads this.
+            run.manifest.notes.append(
+                f"map: the priority map could not be drawn ({type(exc).__name__}: {exc})"
+            )
 
         try:
             frequency = geometry.copy()

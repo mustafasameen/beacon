@@ -109,6 +109,9 @@ class AgentResult:
     refused: bool
     refusal_category: str | None
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
+    #: A person asked for the run to stop and the loop honoured it between steps. Distinct
+    #: from ``hit_step_cap``: the budget was not spent, the answer was abandoned.
+    stopped: bool = False
 
 
 class AgentRuntime:
@@ -132,6 +135,7 @@ class AgentRuntime:
         max_tokens: int = DEFAULT_MAX_TOKENS,
         on_tool_call: Callable[[Any], None] | None = None,
         on_say: Callable[[str], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
     ) -> None:
@@ -157,6 +161,11 @@ class AgentRuntime:
         self.max_tokens = max_tokens
         self.on_tool_call = on_tool_call
         self.on_say = on_say
+        # Checked between steps. This loop is synchronous and usually driven from a worker
+        # thread, and a Python thread cannot be cancelled from outside: cancelling the task
+        # that awaits it makes the client say the run stopped while the loop keeps calling the
+        # model and running code. Asking is the only way to actually stop it.
+        self.should_stop = should_stop
         self.base_url = base_url or os.environ.get("ANTHROPIC_BASE_URL") or None
         self._api_key = api_key
         self._client = client
@@ -202,6 +211,11 @@ class AgentRuntime:
 
         steps_used = 0
         while steps_used < self.max_steps:
+            if self.should_stop is not None and self.should_stop():
+                return AgentResult(
+                    text="", messages=messages, steps=steps_used, hit_step_cap=False,
+                    refused=False, refusal_category=None, tool_calls=tool_calls, stopped=True,
+                )
             steps_used += 1
             response = self._send(system=system, messages=messages, api_tools=api_tools)
 

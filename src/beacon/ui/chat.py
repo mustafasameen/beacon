@@ -40,6 +40,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -259,8 +260,25 @@ def _send(content: str, elements: list | None = None) -> None:
     cl.run_sync(cl.Message(content=content, author="BEACON", elements=elements or []).send())
 
 
+_SECRETISH = re.compile(r"(sk-[A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]+|\b[0-9a-f]{32,}\b")
+
+
 def _send_error(reason: str) -> None:
-    """A run failed. Say so, in the conversation, with the reason -- never a blank screen."""
+    """A run failed. Say so, in the conversation, with the reason -- never a blank screen.
+
+    Upstream bodies are quoted verbatim because they are usually the only useful detail, but a
+    gateway's 401 quotes the key it rejected and the hash it looked up, and this text goes on
+    screen and into the transcript. Truncate anything key-shaped first, and answer the one
+    error a person can actually act on with what to do about it.
+    """
+    reason = _SECRETISH.sub(lambda m: (m.group(1) + "..." if m.group(1) else "..."), reason)
+    if "401" in reason or "authentication" in reason.lower():
+        reason += (
+            "\n\nThat is an authentication failure, not a problem with your question. Check "
+            "`ANTHROPIC_API_KEY` in `.env` -- and if you are going through a gateway, that "
+            "`ANTHROPIC_BASE_URL` and `BEACON_MODEL` match what it expects. `.env.example` "
+            "shows both setups."
+        )
     _send(f"That didn't work: {reason}")
 
 
@@ -289,8 +307,8 @@ async def _tool_step(parent_id: str, headline: str, record: Any) -> Any:
     return step
 
 
-def _make_callbacks() -> tuple[Callable[[str], None], Callable[[Any], None]]:
-    """Build a fresh ``(on_say, on_tool_call)`` pair for one agent run.
+def _make_callbacks() -> tuple[Callable[[str], None], Callable[[Any], None], Callable[[], None]]:
+    """Build a fresh ``(on_say, on_tool_call, flush)`` triple for one agent run.
 
     Every tool call nests as a Step under the most recent thing the agent said -- the message
     ``on_say`` most recently sent. Most real runs open with a tool call before they say
@@ -301,14 +319,28 @@ def _make_callbacks() -> tuple[Callable[[str], None], Callable[[Any], None]]:
         "parent_id": None,
         "index": 0,
         "started": time.monotonic(),
-        "last_headline": None,
-        "repeat": 1,
+        "pending": None,
     }
 
+    def flush() -> None:
+        """Emit the held run of repeats as one step, then forget it.
+
+        A band is only known to be finished once something else happens, so the step is
+        built at that point rather than on the first call of the run. Nothing is ever
+        created that will later need changing, which is what keeps a closed step closed.
+        """
+        held = state["pending"]
+        if held is None:
+            return
+        state["pending"] = None
+        count = held["count"]
+        label = held["headline"] if count == 1 else f"{held['headline']} ({count}x)"
+        cl.run_sync(_tool_step(held["parent_id"], label, held["record"]))
+
     def on_say(text: str) -> None:
+        flush()
         message = cl.run_sync(cl.Message(content=text, author="BEACON").send())
         state["parent_id"] = message.id
-        state["last_headline"] = None
 
     def on_tool_call(record: Any) -> None:
         state["index"] += 1
@@ -323,26 +355,29 @@ def _make_callbacks() -> tuple[Callable[[str], None], Callable[[Any], None]]:
             index=state["index"], seconds=elapsed, tool=record.name,
             ok=not record.is_error, detail="",
         ).headline
-        # Band a run of the same call into one line. Four consecutive "Noting a judgement call"
-        # rows carry less than one row saying it happened four times, and they push everything
-        # a person actually wants to read off the screen. Only an unbroken run bands: anything
-        # said or done in between starts a new row, so the count never spans a gap it would
+        # Band an unbroken run of the same call into one line. Four consecutive "Noting a
+        # judgement call" rows carry less than one row saying it happened four times, and they
+        # push what a person actually wants to read off the screen. Only an unbroken run bands:
+        # anything said in between flushes first, so a count never spans a gap it would
         # misrepresent.
-        # Band an unbroken run of the same call, without touching a step that is already closed.
-        # `cl.Step`'s context manager closes it on exit, and updating it afterwards left the
-        # client believing a task was still running: after the run finished the send button
-        # stayed a stop button, and the next question stopped the task instead of asking it.
-        # So the count goes on the step at the moment it is created -- a repeat replaces the
-        # previous line rather than editing it.
-        if headline == state.get("last_headline"):
-            state["repeat"] += 1
-        else:
-            state["last_headline"] = headline
-            state["repeat"] = 1
-        label = headline if state["repeat"] == 1 else f"{headline} ({state['repeat']}x)"
-        cl.run_sync(_tool_step(state["parent_id"], label, record))
+        #
+        # The step is held rather than sent, and only built once the run is known to be over.
+        # Editing a step after `cl.Step`'s context manager closed it left the client believing
+        # a task was still running -- the send button stayed a stop button and the next question
+        # stopped the task instead of asking it. Creating a fresh step per repeat avoided the
+        # edit but printed a new row for every call, counting up, which is what it replaced.
+        # Holding one and emitting it once does neither.
+        held = state["pending"]
+        if held is not None and held["headline"] == headline:
+            held["count"] += 1
+            held["record"] = record
+            return
+        flush()
+        state["pending"] = {
+            "headline": headline, "record": record, "count": 1, "parent_id": state["parent_id"],
+        }
 
-    return on_say, on_tool_call
+    return on_say, on_tool_call, flush
 
 
 def _button_label(index: int, option: object, limit: int = 44) -> str:
@@ -385,6 +420,23 @@ def _numbered_options(options: list) -> str:
     return "\n".join(f"{i}. {option}" for i, option in enumerate(options, start=1))
 
 
+async def _ask(message: Any) -> Any:
+    """Send an ask, wait for the click, and undo the task-start it leaves behind.
+
+    ``chainlit.emitter.send_ask_user`` ends with ``finally: await self.task_start()`` -- it
+    re-arms the client's running indicator on the assumption that an ``on_message`` wrapper
+    will balance it with ``task_end`` when the handler returns. Work reached from an action
+    callback has no such wrapper, so the indicator was never cleared: after the run finished
+    the send button stayed a stop button, and the next question stopped the task instead of
+    asking it. Balancing it here keeps every ask self-contained, whichever entry point it
+    was reached from.
+    """
+    try:
+        return await message.send()
+    finally:
+        await cl.context.emitter.task_end()
+
+
 async def _ask_person(payload: dict[str, Any]) -> Any:
     """Put an ask_person question to whoever is looking at the page, and wait for an answer.
 
@@ -415,7 +467,7 @@ async def _ask_person(payload: dict[str, Any]) -> Any:
         )
         for i, option in enumerate(options)
     ]
-    response = await cl.AskActionMessage(content=content, actions=actions, timeout=1800).send()
+    response = await _ask(cl.AskActionMessage(content=content, actions=actions, timeout=1800))
 
     if response is None:
         await cl.Message(
@@ -621,9 +673,12 @@ def _run_initial(prompt: str) -> None:
         "see how much of the answer is actually solid."
     )
 
-    on_say, on_tool_call = _make_callbacks()
+    on_say, on_tool_call, flush = _make_callbacks()
+    stop_flag = threading.Event()
+    cl.user_session.set("stop_flag", stop_flag)
     runtime = AgentRuntime(
-        model=MODEL, max_steps=MAX_STEPS, manifest=manifest, on_say=on_say, on_tool_call=on_tool_call,
+        model=MODEL, max_steps=MAX_STEPS, manifest=manifest, on_say=on_say,
+        on_tool_call=on_tool_call, should_stop=stop_flag.is_set,
     )
 
     try:
@@ -646,8 +701,19 @@ def _run_initial(prompt: str) -> None:
         return
     except Exception as exc:  # noqa: BLE001 -- report every failure, never a blank screen
         traceback.print_exc()
-        _send_error(f"{type(exc).__name__}: {exc}")
+        flush()
+        if stop_flag.is_set():
+            # Stopping mid-analysis leaves the later stages nothing to work from, so they
+            # fail. That is the stop working, not a defect, and it should not be reported
+            # as one.
+            _send("Stopped. Nothing was written for this run -- ask again when you're ready.")
+        else:
+            _send_error(f"{type(exc).__name__}: {exc}")
         return
+    finally:
+        # The last run of tool calls is still held when the loop ends; without this it is
+        # never drawn at all.
+        flush()
 
     cl.user_session.set("manifest", full_run.manifest)
 
@@ -804,11 +870,11 @@ def _offer_what_if(full_run: Any) -> None:
     listing = "\n".join(f"{i}. {_pretty(c.name)} — currently `{c.taken}`"
                          for i, c in enumerate(choices, start=1))
     response = cl.run_sync(
-        cl.AskActionMessage(
+        _ask(cl.AskActionMessage(
             content="**Which assumption do you want to change?**\n\n" + listing,
             actions=actions,
             timeout=1800,
-        ).send()
+        ))
     )
     if response is None:
         return
@@ -822,14 +888,14 @@ def _offer_what_if(full_run: Any) -> None:
     ]
     value_listing = "\n".join(f"{i}. {o}" for i, o in enumerate(options, start=1))
     answer = cl.run_sync(
-        cl.AskActionMessage(
+        _ask(cl.AskActionMessage(
             content=(
                 f"**{_pretty(choice.name)}** is currently `{choice.taken}`. "
                 f"What should it be instead?\n\n{value_listing}"
             ),
             actions=value_actions,
             timeout=1800,
-        ).send()
+        ))
     )
     if answer is None:
         return
@@ -845,9 +911,12 @@ def _run_followup(prompt: str) -> None:
     workdir = Path(cl.user_session.get("workdir"))
     manifest: Manifest = cl.user_session.get("manifest")
 
-    on_say, on_tool_call = _make_callbacks()
+    on_say, on_tool_call, flush = _make_callbacks()
+    stop_flag = threading.Event()
+    cl.user_session.set("stop_flag", stop_flag)
     runtime = AgentRuntime(
-        model=MODEL, max_steps=MAX_STEPS, manifest=manifest, on_say=on_say, on_tool_call=on_tool_call,
+        model=MODEL, max_steps=MAX_STEPS, manifest=manifest, on_say=on_say,
+        on_tool_call=on_tool_call, should_stop=stop_flag.is_set,
     )
 
     try:
@@ -871,7 +940,17 @@ def _run_followup(prompt: str) -> None:
         return
     except Exception as exc:  # noqa: BLE001
         traceback.print_exc()
-        _send_error(f"{type(exc).__name__}: {exc}")
+        flush()
+        if stop_flag.is_set():
+            _send("Stopped. The run so far is untouched -- ask again when you're ready.")
+        else:
+            _send_error(f"{type(exc).__name__}: {exc}")
+        return
+    finally:
+        flush()
+
+    if result.stopped:
+        _send("Stopped there. Ask again whenever you want to pick it back up.")
         return
 
     if result.refused:
@@ -923,6 +1002,23 @@ async def _dispatch(prompt: str) -> None:
             await cl.make_async(_run_initial)(prompt)
     finally:
         cl.user_session.set("busy", False)
+
+
+@cl.on_stop
+async def on_stop() -> None:
+    """Chainlit's stop button, made to actually stop the run.
+
+    The agent loop is synchronous and runs in a worker thread, and a Python thread cannot be
+    cancelled from outside. Chainlit cancels the task awaiting it and says "Task manually
+    stopped", but the loop underneath carried on calling the model, fetching, and running
+    code. Setting the flag the loop checks between steps is what makes the button honest.
+    """
+    flag = cl.user_session.get("stop_flag")
+    if flag is not None:
+        flag.set()
+    await cl.Message(
+        content="Stopping -- I'll finish the step I'm on and then stop.", author="BEACON"
+    ).send()
 
 
 @cl.on_chat_start
