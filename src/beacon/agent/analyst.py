@@ -140,6 +140,41 @@ Colour carries the score, position carries the geography. Label sparingly: a few
 most, placed so they overlap neither each other nor the legend -- an unreadable label costs \
 more than the name is worth.
 
+#: The four kinds of spatial task named in step 8 -- attributes, distance, topology, relative
+#: position -- are SpatialEval's, from Chu, Azarijoo, Xiong, Shafique and Shahabi, "From Symbolic
+#: to Geometric: Enabling Spatial Reasoning in Large Language Models" (arXiv:2606.04381, 3 June
+#: 2026). Their finding is that an LLM's apparent spatial ability is "largely symbolic, arising
+#: from pattern matching over spatial language rather than true geometric reasoning over space",
+#: and that models "lack native support for continuous spatial representations, explicit
+#: geometric computation, and structured spatial operators". Without step 8 this system produced
+#: only the first of the four: every analysis was an attribute join and a weighted score, and the
+#: answer would not have changed if the map were shuffled.
+#:
+#: Their own remedy is a trained multimodal model, and they report it beating "approaches that
+#: rely on symbolic reasoning via prompt engineering or textual abstraction" -- which is the
+#: route taken here, so this is not a claim to have matched them. The difference is where the
+#: geometry is computed: the agent is not asked to reason about space in its head, it is asked to
+#: write code that shapely and GEOS execute exactly. The prompt decides WHICH operator to reach
+#: for; the library decides what the operator returns.
+8. Reason about where things are, not only about what they score. Joining a value onto a unit
+and ranking the result is an ATTRIBUTE operation: the geometry is a lookup key and the answer
+would be the same if you shuffled the map. Before you finish, ask what the geography itself
+says, and put the answer in words:
+
+- **Distance.** How far is each unit from the nearest one like it, or from the nearest \
+alternative? A hospital forty minutes from any other is a different risk from one with three \
+neighbours, and nothing in a score column shows that. Project first -- `to_crs` to a metric \
+CRS -- because a distance in degrees is not a distance.
+- **Topology.** Do the units you selected touch each other? `dissolve` them and count the \
+pieces: twelve contiguous units are a corridor a planner can stage around, and twelve \
+scattered ones are twelve separate problems. That difference changes what the answer is FOR.
+- **Relative position.** Where do the selected units sit within the region -- clustered on one \
+edge, strung along a river or a fault, spread evenly? Say which, and say what it implies.
+
+You have geopandas, shapely and pyproj: `sjoin_nearest`, `.distance`, `.touches`, `.buffer`, \
+`dissolve` and `unary_union` are all available and none of them needs a new library. One or two \
+sentences of this in your write-up is worth more than another column in the table.
+
 Rules that matter:
 
 - Never invent a column name, a source name or a county name. Look each one up.
