@@ -89,8 +89,8 @@ beacon run "assess flood risk to hospitals in Harris County, Texas"
 
 This is the one to start with, and the one to demo. It is a conversation: the agent narrates
 while it works, stops to ask when the request leaves something genuinely open, delivers the
-ranking with its maps and files, and then stays available for follow-up questions against the
-data it already has.
+answer with the figures it drew for it, and then stays available for follow-up questions
+against the data it already has.
 
 ```bash
 PYTHONPATH=src chainlit run src/beacon/ui/chat.py --port 8000
@@ -118,8 +118,8 @@ PYTHONPATH=src streamlit run src/beacon/ui/app.py
 
 The agent holds nine tools; the five that define how it works are drawn above. It reads a source's
 handbook before spending a call on it, records each judgement call with the alternatives it
-rejected, and runs its own code in a sandbox that the fetched data enters and the model's context
-does not. Nothing it holds can reach the check: the replay, the variance decomposition and the
+rejected, runs its own code in a sandbox that the fetched data enters and the model's context
+does not, and draws the figures that answer the question rather than a fixed set chosen for it. Nothing it holds can reach the check: the replay, the variance decomposition and the
 gate run outside the loop, on the record the agent leaves behind.
 
 BEACON is an agent with a tool belt, not a fixed sequence. Given a request it resolves the region,
