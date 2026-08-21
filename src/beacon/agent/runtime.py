@@ -50,25 +50,51 @@ DEFAULT_MAX_STEPS = 12
 DEFAULT_MAX_TOKENS = 64_000
 
 
-#: Model families that accept adaptive thinking. Older tiers reject it outright with a 400,
-#: and the fixed budget_tokens form they do accept is rejected by the newer ones, so the
-#: parameter has to follow the model rather than be set once.
-_ADAPTIVE_THINKING_PREFIXES = ("claude-opus-5", "claude-opus-4-6", "claude-opus-4-7",
-                               "claude-opus-4-8", "claude-sonnet-5", "claude-sonnet-4-6",
-                               "claude-fable-5")
+#: Models observed to reject adaptive thinking, filled in as the endpoint says so. Asking is
+#: how a model gets on this list; nothing is assumed in advance. Keyed by the model string
+#: exactly as it was sent, because that is the only name the endpoint agreed to.
+_REJECTS_THINKING: set[str] = set()
+
+#: Fragments that identify a 400 as being about these parameters rather than about anything
+#: else in the request. Matched case-insensitively against the endpoint's own message.
+_THINKING_COMPLAINTS = ("thinking", "output_config", "effort")
 
 
 def _model_extras(model: str, effort: str) -> dict[str, object]:
-    """Request parameters this model will accept.
+    """Request parameters to try, unless this model has already refused them.
 
-    Adaptive thinking and output_config.effort are both rejected with a 400 by older tiers.
-    Haiku 4.5 rejects both, and it is the cheap model to develop against, so the parameters
-    follow the model rather than being set once. An unrecognised model gets neither, which
-    fails safe: a missing thinking block costs quality, a rejected one costs the whole request.
+    Adaptive thinking is what makes multi-step work -- read a handbook, compute a distance,
+    check the result -- come out as computation rather than as plausible prose about
+    computation, so losing it silently is expensive in exactly the way that is hardest to see
+    in the output.
+
+    An earlier version kept an allowlist of model prefixes. That cannot work through a
+    gateway, which publishes its own names: UF Navigator calls a model ``claude-4.5-sonnet``,
+    which matches no prefix written in the vendor's word order, so every run through it lost
+    thinking without one line anywhere saying so. Any allowlist has this failure mode, because
+    the set of names is not ours to enumerate.
+
+    So the policy is inverted. Ask for the parameters, and let the endpoint be the authority
+    on whether it takes them -- it is the only party that actually knows. :meth:`_send`
+    records a refusal here and retries without them, which costs one round trip, once, per
+    model. The reverse mistake -- assuming refusal -- costs the thinking on every request and
+    reports nothing.
     """
-    if model.startswith(_ADAPTIVE_THINKING_PREFIXES):
-        return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
-    return {}
+    if model in _REJECTS_THINKING:
+        return {}
+    return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
+
+
+def _is_thinking_refusal(exc: Exception) -> bool:
+    """Whether this 400 is the endpoint declining the thinking parameters specifically.
+
+    A 400 naming something else -- a malformed tool schema, an over-long request -- is a real
+    error and must surface as one. Retrying those without thinking would swallow the message
+    that says what is actually wrong, which is the failure this system keeps meeting from the
+    other side.
+    """
+    message = str(exc).lower()
+    return any(fragment in message for fragment in _THINKING_COMPLAINTS)
 
 
 class AgentRuntimeError(Exception):
@@ -372,18 +398,33 @@ class AgentRuntime:
         regardless of which SDK failure occurred, while the original stays attached as
         ``__cause__`` for anyone who needs the detail.
         """
-        kwargs: dict[str, Any] = {
-            "model": self.model,
-            "max_tokens": self.max_tokens,
-            "system": system,
-            **_model_extras(self.model, self.effort),
-            "messages": messages,
-        }
-        if api_tools:
-            kwargs["tools"] = api_tools
+        def build() -> dict[str, Any]:
+            kwargs: dict[str, Any] = {
+                "model": self.model,
+                "max_tokens": self.max_tokens,
+                "system": system,
+                **_model_extras(self.model, self.effort),
+                "messages": messages,
+            }
+            if api_tools:
+                kwargs["tools"] = api_tools
+            return kwargs
+
+        kwargs = build()
         try:
-            with self.client.messages.stream(**kwargs) as stream:
-                return stream.get_final_message()
+            try:
+                with self.client.messages.stream(**kwargs) as stream:
+                    return stream.get_final_message()
+            except anthropic.BadRequestError as exc:
+                # The endpoint declining adaptive thinking is not a failed run, it is this
+                # endpoint telling us what it accepts. Record it so the rest of the session
+                # stops asking, and send the same request again without those parameters.
+                # Any other 400 falls through to be reported as itself.
+                if "thinking" not in kwargs or not _is_thinking_refusal(exc):
+                    raise
+                _REJECTS_THINKING.add(self.model)
+                with self.client.messages.stream(**build()) as stream:
+                    return stream.get_final_message()
         except anthropic.NotFoundError as exc:
             raise AgentRuntimeError(f"model {self.model!r} or endpoint not found: {exc}") from exc
         except anthropic.RateLimitError as exc:

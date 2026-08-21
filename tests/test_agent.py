@@ -18,6 +18,7 @@ import pytest
 
 import anthropic
 from beacon import config
+from beacon.agent import runtime as runtime_module
 from beacon.agent.runtime import AgentResult, AgentRuntime, AgentRuntimeError
 from beacon.agent.tools import (
     ToolError,
@@ -144,6 +145,72 @@ def test_send_uses_model_id_adaptive_thinking_and_effort_output_config() -> None
     assert call["thinking"] == {"type": "adaptive"}
     assert "budget_tokens" not in call["thinking"]
     assert call["output_config"] == {"effort": "high"}
+
+
+def bad_request(message: str) -> anthropic.BadRequestError:
+    return anthropic.BadRequestError(
+        message,
+        response=httpx.Response(
+            400, request=httpx.Request("POST", "https://gateway.example.edu/v1/messages")
+        ),
+        body=None,
+    )
+
+
+def test_thinking_is_asked_for_under_a_gateways_own_model_name() -> None:
+    """A gateway names models its own way -- UF Navigator publishes 'claude-4.5-sonnet',
+    the vendor's words in a different order. An allowlist of vendor prefixes silently
+    dropped thinking for every such name, which is why nothing is matched in advance."""
+    runtime_module._REJECTS_THINKING.discard("claude-4.5-sonnet")
+    client = FakeClient([message(stop_reason="end_turn", content=[text_block("hi")])])
+    runtime = AgentRuntime(client=client, model="claude-4.5-sonnet", max_steps=1)
+
+    runtime.run(system="sys", prompt="hello", tools=[])
+
+    assert client.messages.calls[0]["thinking"] == {"type": "adaptive"}
+
+
+def test_a_refusal_of_thinking_is_learned_and_the_request_retried_without_it() -> None:
+    """The endpoint is the authority on what it accepts. Being told no costs one retry,
+    and the answer is remembered so the rest of the session stops asking."""
+    runtime_module._REJECTS_THINKING.discard("old-model")
+    client = FakeClient(
+        [
+            bad_request("thinking: unsupported parameter for this model"),
+            message(stop_reason="end_turn", content=[text_block("hi")]),
+        ]
+    )
+    runtime = AgentRuntime(client=client, model="old-model", max_steps=1)
+
+    result = runtime.run(system="sys", prompt="hello", tools=[])
+
+    assert result.text == "hi"
+    assert "thinking" in client.messages.calls[0]
+    assert "thinking" not in client.messages.calls[1]
+    assert "output_config" not in client.messages.calls[1]
+    assert "old-model" in runtime_module._REJECTS_THINKING
+
+    # Learned, so a later runtime on the same model does not spend the round trip again.
+    again = FakeClient([message(stop_reason="end_turn", content=[text_block("hi")])])
+    AgentRuntime(client=again, model="old-model", max_steps=1).run(
+        system="sys", prompt="hello", tools=[]
+    )
+    assert "thinking" not in again.messages.calls[0]
+    runtime_module._REJECTS_THINKING.discard("old-model")
+
+
+def test_a_400_about_anything_else_is_reported_not_retried() -> None:
+    """Retrying every 400 without thinking would swallow the message that says what is
+    actually wrong -- the exact failure this system keeps meeting from the other side."""
+    runtime_module._REJECTS_THINKING.discard("some-model")
+    client = FakeClient([bad_request("tools.0.input_schema: not a valid JSON schema")])
+    runtime = AgentRuntime(client=client, model="some-model", max_steps=1)
+
+    with pytest.raises(AgentRuntimeError, match="input_schema"):
+        runtime.run(system="sys", prompt="hello", tools=[])
+
+    assert len(client.messages.calls) == 1
+    assert "some-model" not in runtime_module._REJECTS_THINKING
 
 
 def test_single_tool_call_round_trip() -> None:
