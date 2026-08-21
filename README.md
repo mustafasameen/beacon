@@ -68,21 +68,23 @@ Copy the template and fill in your own values:
 cp .env.example .env
 ```
 
-The agent speaks the **Anthropic Messages API**, so it runs two ways.
+BEACON talks to any endpoint serving the **Anthropic Messages API**. That is a protocol, not a
+vendor: Anthropic's own API, a LiteLLM proxy, a university or company gateway such as UF
+Navigator, or a local server all qualify — and a gateway fronting OpenAI or other vendors'
+models works too, because what matters is that `/v1/messages` answers, not who made the model
+behind it.
 
-**Against Anthropic directly.** Set `ANTHROPIC_API_KEY` and nothing else.
-
-**Against a gateway that serves the same API** -- a LiteLLM proxy, a university or company
-gateway, a local server. Set `ANTHROPIC_API_KEY` to the key that gateway issues, `ANTHROPIC_BASE_URL`
-to its address, and `BEACON_MODEL` to whatever the gateway calls the model. A gateway fronting
-OpenAI or other vendors' models works here too: what matters is that it answers `/v1/messages`,
-not who made the model behind it.
+Set the key your provider issued, the endpoint if it is not Anthropic's own, and the model
+named the way your endpoint names it:
 
 ```bash
-ANTHROPIC_API_KEY=sk-your-gateway-key
-ANTHROPIC_BASE_URL=https://your-gateway.example.edu
-BEACON_MODEL=claude-sonnet-5
+BEACON_API_KEY=...                              # no expected prefix
+BEACON_BASE_URL=https://your-gateway.example.edu  # omit for Anthropic directly
+BEACON_MODEL=claude-4.5-sonnet                   # whatever YOUR endpoint calls it
 ```
+
+Model names are passed through unchanged, never rewritten. `ANTHROPIC_API_KEY` and
+`ANTHROPIC_BASE_URL` also work, so an environment that already exports them needs no change.
 
 `BEACON_MODEL` exists so a gateway with its own model names can be used without editing source.
 Left unset, the default is a current Anthropic model id.

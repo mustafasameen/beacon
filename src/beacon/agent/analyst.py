@@ -23,6 +23,8 @@ Design lineage: Realises designed stages 2 (Mission/Policy), 3 (Data Acquisition
 
 from __future__ import annotations
 
+import ast
+
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -311,7 +313,24 @@ def _saves_the_answer(code: str) -> bool:
     ``None`` when no result exists, so testing it for ``None`` gates every cell in the run. That
     was the first version of this check, and a live run spent two steps rediscovering it.
     """
-    return "save_result" in code
+    # Parse rather than search. A substring match counts a mention in a comment or a string
+    # ("remember to call save_result") as a call, and misses nothing only by luck. This decides
+    # which cell the sweep replays, and picking the wrong one is not a small error: a run in
+    # which every one of 729 configurations failed traced back to selecting a cell that had not
+    # produced the answer.
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "save_result":
+            return True
+        if isinstance(func, ast.Name) and func.id == "save_result":
+            return True
+    return False
 
 
 def _unbound_choices(manifest: Manifest, code: str) -> list[Choice]:
