@@ -1,0 +1,15 @@
+/* Chainlit's composer reserves room for a long message before one is typed: the textarea
+   opens at 250px and the box around it at 311px, so an empty input takes a third of the
+   window and pushes the conversation up out of view. Nothing here changes behaviour -- the
+   box still grows as you type, up to a limit, and scrolls after that. */
+
+#message-composer {
+  min-height: 0;
+  padding-top: 0.5rem;
+  padding-bottom: 0.5rem;
+}
+
+#chat-input {
+  min-height: 2.25rem;
+  max-height: 9rem;
+}

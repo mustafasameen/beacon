@@ -29,8 +29,10 @@ literature/
 *.key
 .beacon_env
 
-# Chainlit writes a local config and translation cache here.
-.chainlit/
+# Chainlit writes a translation cache here; the config is ours and ships, because it carries
+# the UI settings (the stylesheet below, among them) that the app is meant to run with.
+.chainlit/*
+!.chainlit/config.toml
 .files/
 
 # local editor and tooling config

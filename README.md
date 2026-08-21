@@ -12,6 +12,8 @@ Ask it *"which neighbourhoods in Miami-Dade are most exposed to hurricane floodi
 of those have the least capacity to recover?"* and it will stop to ask you what "capacity to
 recover" should mean before it computes anything, because no measurement settles that.
 
+![The chat UI at the start of a session](docs/screenshots/chat-greeting.png)
+
 ## The idea
 
 Building a risk assessment involves dozens of small decisions that nobody writes down. Which flood
@@ -124,8 +126,9 @@ PYTHONPATH=src streamlit run src/beacon/ui/app.py
 
 ## A worked example
 
-[`examples/run/`](examples/run/) holds one real run end to end — the question, the three things
-it stopped to ask a person, the four figures it chose to draw, the full sweep, and the manifest.
+[`examples/run/`](examples/run/) holds one real run end to end, with the figures inline — the
+question, the three things it stopped to ask a person, the four figures it chose to draw, the
+full sweep, and the manifest.
 Worth opening for what the sweep found: across 72 configurations of the agent's own choices, no
 census tract appears in every one and only twelve appear in at least half.
 

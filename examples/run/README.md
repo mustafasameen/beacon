@@ -16,6 +16,24 @@ of it survives the analysis being set up differently.
 needed a map of the priority set, the two dimensions mapped separately, a scatter showing how the
 thresholds divide the county, and a labelled top-10 — and drew all four itself.
 
+The priority set: tracts high on both exposure and vulnerability.
+
+![The priority neighbourhoods](priority_neighborhoods_map.png)
+
+Each dimension on its own, because the question asked about both. Nothing in the system can
+return "two maps" as its answer — it returns a ranking — so the agent delivered this as a figure
+instead.
+
+![Exposure and recovery capacity, mapped separately](separate_dimensions_maps.png)
+
+Where the thresholds fall, and how much of the county sits near them.
+
+![Exposure against recovery capacity](exposure_vs_capacity_scatter.png)
+
+And the top ten, named.
+
+![The ten highest-priority tracts](top_10_priority_tracts.png)
+
 **It stopped and asked three times**, before computing anything, and only about things no
 measurement settles: whether hurricane exposure should include coastal flooding, what "capacity
 to recover" should mean, and whether to combine the two dimensions or intersect them. The
@@ -30,6 +48,11 @@ published margins of error does to the same ranking.
 only 12 appear in at least half. For this question, in this county, the priority set is not
 robust to how you define it — which is the kind of result that stays invisible when a system
 reports one ranking and stops.
+
+This map is that result: how often each tract was selected across all 72 runs. It is the
+sweep's own output, not the agent's, and the only figure here the system produces on every run.
+
+![How often each tract is selected across 72 configurations](selection_frequency_map.png)
 
 | file | what it is |
 |---|---|
