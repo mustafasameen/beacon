@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "BEACON: a geospatial agent that measures how much of its answer it decided"
+message: "If you use this software, please cite it."
+type: software
+license: MIT
+version: 0.1.0
+repository-code: "https://github.com/mustafasameen/beacon"
+abstract: >-
+  BEACON turns a natural-language disaster-risk request into a priority set of
+  places or assets, and reports how much of that set was decided by the evidence
+  and how much by choices the system made. Every discretionary choice is recorded
+  with the alternatives it did not take and bound into the analysis so it can be
+  varied; the analysis is then re-executed across those alternatives and the
+  resulting movement is compared against a noise floor measured by resampling the
+  input data within its own published margins of error.
+keywords:
+  - geospatial
+  - disaster risk
+  - LLM agent
+  - uncertainty quantification
+  - multiverse analysis

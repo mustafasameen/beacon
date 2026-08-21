@@ -1,0 +1,445 @@
+"""The filesystem the agent's generated code actually works in.
+
+Generated analysis code does not receive data through tool arguments. Passing a
+1,115-row layer into a tool call and back out again would put the whole dataset through the
+model's context twice, and there is no version of that which scales to a raster. Instead every
+fetched layer is written into the sandbox's working directory as a file, and the code the model
+writes opens those files the way an analyst would.
+
+This module owns that directory's contents: what is staged into it, the small helper module the
+generated code imports to find things, and what is read back out afterwards. It deliberately does
+not own the sandbox itself -- :class:`beacon.sandbox.ExecutionSandbox` does, including every
+limit and guard -- so that the question "what can generated code reach" has exactly one answer,
+in one place, and this module cannot quietly widen it.
+
+The helper module written into the workspace is plain Python with no beacon import. Generated
+code runs inside the sandbox, where ``beacon`` is not importable and should not be: a program
+that could import this package could call the network layer directly and skip every guard the
+sandbox exists to apply.
+
+Design lineage: Realises designed stage 5 (Shared Disaster State): the layer store the analysis
+reads from, here as files rather than an in-memory knowledge graph.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import geopandas as gpd
+import pandas as pd
+
+#: Written into the workspace as ``beacon_ws.py`` for generated code to import. Kept small and
+#: dependency-free on purpose: every symbol here is one the model has to be told about in a tool
+#: description, and an API the model has to guess at is an API it will guess wrong.
+_HELPER = '''\
+"""Find the layers this run staged, and hand results back. Import this; do not read paths."""
+
+import json
+import os
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_INDEX = os.path.join(_HERE, "layers.json")
+
+
+def layers():
+    """Every staged layer: name -> {path, format, rows, fields, epsg, role, source}."""
+    with open(_INDEX) as handle:
+        return json.load(handle)
+
+
+def path(name):
+    """The absolute path of one staged layer, or raise KeyError naming what is available."""
+    index = layers()
+    if name not in index:
+        raise KeyError(
+            "no layer named %r. Staged layers are: %s" % (name, ", ".join(sorted(index)))
+        )
+    return index[name]["path"]
+
+
+def load(name):
+    """Open one staged layer. Vector returns a GeoDataFrame, tabular a DataFrame."""
+    import geopandas
+    import pandas
+
+    entry = layers()[name] if name in layers() else None
+    if entry is None:
+        return load_or_raise(name)
+    if entry["format"] == "parquet":
+        return pandas.read_parquet(entry["path"])
+    return geopandas.read_parquet(entry["path"])
+
+
+def load_or_raise(name):
+    path(name)  # raises with the available names
+    raise KeyError(name)
+
+
+def choice(name, default=None):
+    """The current value of one discretionary choice.
+
+    Read every value a reasonable analyst could have set differently through this, rather than
+    writing it as a literal. The pipeline re-executes this same code afterwards with different
+    values here to find out how much each choice actually moved the ranking; a value written as
+    a literal cannot be varied, so it silently drops out of that analysis and is reported as
+    having no effect.
+
+    Compare the returned value for equality, never by searching for a word inside it. Options are
+    written for a person to read, so one option's prose routinely contains another's keyword:
+    "annual frequency" and "expected annual dollar loss, which combines hazard frequency,
+    exposure and vulnerability" both contain "frequency", and a branch on
+    ``if "frequency" in value.lower()`` sends both down the same path. The unreachable arm then
+    reports an effect of zero -- one run hid a difference of 6 places in its top 20 that way.
+    """
+    with open(os.path.join(_HERE, "choices.json")) as handle:
+        current = json.load(handle)
+    return current.get(name, default)
+
+
+def save_result(frame, unit_column, score_column, what, units, geometry_from="__unset__",
+                headline="__unset__"):
+    """Hand back the result this run produced, whatever its unit of analysis is.
+
+    ``unit_column`` names the column identifying each thing being scored -- a census tract's
+    GEOID, a hospital's facility id, a road segment, a hex cell. ``score_column`` names the
+    quantity to order by, descending. ``what`` says in a few words what that quantity IS
+    ("annual expected loss in dollars", "hours until egress"), because a bare number called
+    "score" tells a reader nothing about what a high one means.
+
+    ``headline`` is your own account of the answer, in two or three sentences, and it is the
+    first thing anyone reads. Everything else on the page is generated from the numbers; this is
+    the part where you say what they mean. A good one does three things: **names the specific
+    units at the top and what separates them from the rest**, **says what someone could do about
+    it**, and **states the one caveat that would change the reading**. Write it for the person
+    who asked, not for a reviewer of the method.
+
+    Not this: "25 hospitals were ranked by earthquake expected annual loss weighted by bed
+    capacity." That is the column header restated, and the reader can see it.
+
+    This: "Loma Linda University Medical Center and its East Campus top the list, and between
+    them they hold 1,665 of the county's hospital beds in tracts with the highest modelled
+    earthquake loss in San Bernardino -- so a single event affecting that campus reaches more
+    inpatients than the next eight hospitals combined. Both sit on the San Andreas corridor.
+    Worth noting: the ranking uses tract-level loss, so hospitals in the same tract score
+    identically and the order within a tract is not meaningful."
+
+    ``geometry_from`` names the staged layer whose rows carry these units' geometry, so the map
+    can be drawn from the data you already fetched. Give it whenever the units have a location.
+    Without it the output stage has to *search* every staged layer for one whose column name
+    matches ``unit_column`` and hope it holds geometry, and when that search comes up empty the
+    run produces no map and says nothing about why -- a hospitals run shipped with only the
+    sweep-frequency plot for exactly this reason. You know which layer the units came from; say
+    so rather than leaving it to be guessed.
+
+    ``units`` names what the things are, in plain plural words -- "hospitals", "census tracts",
+    "road segments", "hex cells". Required, with no default, because every default here is a
+    guess about the task. Deriving it from the column gave "3 facility ids ranked"; special-casing
+    GEOID back to "census tracts" put the assumption this function exists to remove into its own
+    fallback. You know what you scored; say so.
+
+    The unit is a parameter and not a constant on purpose. This function used to be
+    ``save_ranking`` and required a GEOID, which meant the only answer the system could give was
+    a ranking of census tracts -- so a request about hospitals, road segments or shelters had
+    nowhere to put its answer, no matter what the prompt said.
+    """
+    if unit_column not in frame.columns:
+        raise ValueError(
+            "no column %r to identify the units; got: %s" % (unit_column, list(frame.columns))
+        )
+    if score_column not in frame.columns:
+        raise ValueError(
+            "no column %r to score by; got: %s" % (score_column, list(frame.columns))
+        )
+    if not str(what).strip():
+        raise ValueError(
+            "say what the score is: a number called 'score' tells a reader nothing about what a "
+            "high one means"
+        )
+    if not str(units).strip():
+        raise ValueError(
+            "say what you scored, in plain plural words -- 'hospitals', 'census tracts', "
+            "'road segments'. The column name is for the join; this is for the reader."
+        )
+    # Wanted, not required. Neither makes an answer wrong -- a run without them is thinner, and
+    # the report says which was missing. Refusing on them cost the agent its step budget: it
+    # cannot tell an omitted argument from corrupted code, and one run concluded "the system is
+    # adding markdown code fences that I'm not typing" and rewrote its formatting eight times.
+    if headline == "__unset__":
+        headline = ""
+    if geometry_from == "__unset__":
+        geometry_from = None
+    if geometry_from is not None and not str(geometry_from).strip():
+        raise ValueError(
+            "geometry_from was given but empty. Name the staged layer the units came from, or "
+            "leave it out entirely if these units genuinely have no location."
+        )
+
+    out = frame[[unit_column, score_column]].rename(
+        columns={unit_column: "unit", score_column: "score"}
+    )
+    out = out.dropna(subset=["score"]).sort_values("score", ascending=False)
+    out.to_csv(os.path.join(_HERE, "result.csv"), index=False)
+    with open(os.path.join(_HERE, "result_meta.json"), "w") as handle:
+        json.dump(
+            {
+                "unit_column": unit_column,
+                "score_column": score_column,
+                "what": what,
+                "units": str(units).strip(),
+                "geometry_from": str(geometry_from).strip() if geometry_from else None,
+                "headline": str(headline).strip(),
+            },
+            handle,
+        )
+    return len(out)
+
+'''
+
+
+@dataclass
+class StagedLayer:
+    """One layer written into the workspace, and what the agent needs to know to use it."""
+
+    name: str
+    path: Path
+    format: str
+    rows: int
+    fields: list[str]
+    epsg: int | None
+    role: str
+    source: str
+
+    def as_index_entry(self) -> dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "format": self.format,
+            "rows": self.rows,
+            "fields": self.fields,
+            "epsg": self.epsg,
+            "role": self.role,
+            "source": self.source,
+        }
+
+
+class Workspace:
+    """The sandbox working directory, and everything staged into or read out of it.
+
+    Constructed around a directory the caller owns -- normally the one an
+    :class:`~beacon.sandbox.ExecutionSandbox` was given via ``workdir``, so that staging and
+    execution see the same files. This class creates the directory if it is missing and never
+    removes it: its lifetime belongs to whoever opened the sandbox.
+    """
+
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self._layers: dict[str, StagedLayer] = {}
+        self._adopt_existing()
+        self._write_helper()
+
+    def _adopt_existing(self) -> None:
+        """Take over a directory a previous run staged into, rather than blanking it.
+
+        Constructing a Workspace on an existing directory used to rewrite ``layers.json`` from
+        an empty in-memory index, silently discarding every layer already on disk. Reopening a
+        finished run to re-execute its analysis -- exactly what a what-if does -- therefore
+        destroyed the data it was about to read, and the generated code failed with "no layer
+        named ...". The files were never touched; only the index that points at them was.
+        """
+        index = self.directory / "layers.json"
+        recorded: dict[str, Any] = {}
+        if index.exists():
+            try:
+                recorded = json.loads(index.read_text())
+            except (OSError, json.JSONDecodeError):
+                recorded = {}
+        if not recorded:
+            self._rebuild_from_files()
+            return
+        for name, entry in recorded.items():
+            path = Path(entry.get("path", ""))
+            if not path.exists():
+                continue
+            self._layers[name] = StagedLayer(
+                name=name,
+                path=path,
+                format=entry.get("format", "parquet"),
+                rows=int(entry.get("rows", 0)),
+                fields=list(entry.get("fields", [])),
+                epsg=entry.get("epsg"),
+                role=entry.get("role", "unknown"),
+                source=entry.get("source", ""),
+            )
+
+    def _rebuild_from_files(self) -> None:
+        """Recover the index from the staged files themselves.
+
+        The files are the data; the index only points at them. A directory holding three
+        parquet layers and an empty ``layers.json`` has lost a pointer, not a dataset, and
+        reporting no layers in that state would be a worse answer than reading them.
+
+        This is not hypothetical: an earlier version of this class blanked the index of any
+        directory it was constructed on, so a workspace could be left exactly this way by
+        nothing more than being reopened.
+        """
+        import geopandas as gpd
+
+        for path in sorted(self.directory.glob("*.parquet")):
+            name = path.stem
+            try:
+                frame: Any = gpd.read_parquet(path)
+                fmt = "geoparquet"
+                epsg = frame.crs.to_epsg() if getattr(frame, "crs", None) is not None else None
+            except Exception:  # noqa: BLE001 -- not a spatial layer, try it as a plain table
+                try:
+                    frame = pd.read_parquet(path)
+                except Exception:  # noqa: BLE001 -- unreadable is not recoverable
+                    continue
+                fmt, epsg = "parquet", None
+            self._layers[name] = StagedLayer(
+                name=name,
+                path=path,
+                format=fmt,
+                rows=int(len(frame)),
+                fields=[str(c) for c in frame.columns],
+                epsg=epsg,
+                role="unknown",
+                source="recovered from the staged file",
+            )
+
+    def _write_helper(self) -> None:
+        (self.directory / "beacon_ws.py").write_text(_HELPER)
+        self._write_index()
+        if not (self.directory / "choices.json").exists():
+            self.write_choices({})
+
+    def write_choices(self, choices: dict[str, Any]) -> None:
+        """Set the values ``beacon_ws.choice`` will return on the next execution.
+
+        Called once with the agent's own recorded values, and then again per configuration by
+        the sensitivity sweep. Rewriting a file rather than passing arguments is what lets the
+        sweep re-execute the agent's code unchanged: the code asks for a choice by name and gets
+        whatever this run of it is meant to see.
+        """
+        (self.directory / "choices.json").write_text(json.dumps(choices, indent=2, default=str))
+
+    def read_choices(self) -> dict[str, Any]:
+        path = self.directory / "choices.json"
+        if not path.exists():
+            return {}
+        return dict(json.loads(path.read_text()))
+
+    def _write_index(self) -> None:
+        index = {name: layer.as_index_entry() for name, layer in self._layers.items()}
+        (self.directory / "layers.json").write_text(json.dumps(index, indent=2))
+
+    @property
+    def layers(self) -> dict[str, StagedLayer]:
+        return dict(self._layers)
+
+    def stage(
+        self,
+        name: str,
+        data: gpd.GeoDataFrame | pd.DataFrame,
+        *,
+        role: str = "unknown",
+        source: str = "",
+    ) -> StagedLayer:
+        """Write one layer into the workspace and index it under ``name``.
+
+        A GeoDataFrame is written as GeoParquet and a plain DataFrame as parquet.
+
+        This was GeoJSON, for legibility, on the reasoning that this pipeline works at the scale
+        of a county's tracts rather than a continent's. The first live agent-driven run fetched
+        the whole national tract table -- 85,154 rows of the National Risk Index and its 470
+        columns -- and GeoJSON turned that into a 3.3 GB file before anything had been analysed.
+        The legibility argument was real but it was priced against a scale the agent was never
+        obliged to respect, and an agent is exactly the component that will hand this function an
+        input its author did not picture. GeoParquet is read by the same ``geopandas.read_file``
+        the generated code already calls, so nothing downstream changes.
+
+        Re-staging a name replaces it, so a caller correcting a layer does not leave the previous
+        version behind for generated code to find.
+        """
+        if not name or not name.strip():
+            raise ValueError("a staged layer needs a non-empty name")
+
+        if isinstance(data, gpd.GeoDataFrame):
+            path = self.directory / f"{name}.parquet"
+            data.to_parquet(path, index=False)
+            fmt = "geoparquet"
+            epsg = data.crs.to_epsg() if data.crs is not None else None
+        else:
+            path = self.directory / f"{name}.parquet"
+            data.to_parquet(path, index=False)
+            fmt = "parquet"
+            epsg = None
+
+        layer = StagedLayer(
+            name=name,
+            path=path,
+            format=fmt,
+            rows=int(len(data)),
+            fields=[str(c) for c in data.columns],
+            epsg=epsg,
+            role=role,
+            source=source,
+        )
+        self._layers[name] = layer
+        self._write_index()
+        return layer
+
+    def clear_ranking(self) -> None:
+        """Delete any ranking left by a previous execution.
+
+        The sensitivity sweep re-executes the same code many times in the same directory. Without
+        this, a configuration whose code failed would be scored against the *previous*
+        configuration's ranking, still sitting on disk -- a failure would read as a result
+        identical to its predecessor, which is the most misleading possible answer.
+        """
+        path = self.directory / "ranking.csv"
+        if path.exists():
+            path.unlink()
+
+    def read_result(self) -> pd.DataFrame:
+        """Read back what the analysis produced, whatever it was scoring.
+
+        Returns a frame with a ``unit`` column and a ``score`` column. ``unit`` holds whatever
+        the analysis was about -- a tract, a hospital, a road segment -- and
+        :meth:`result_meta` says which, so a reader is never left guessing what a row is.
+        """
+        path = self.directory / "result.csv"
+        if not path.exists():
+            raise FileNotFoundError(
+                "the analysis produced no result.csv. Generated code must finish by calling "
+                "beacon_ws.save_result(frame, unit_column, score_column, what) naming the column "
+                "that identifies each thing scored and the column to order by; computing a "
+                "result and not saving it leaves nothing for the rest of the pipeline to verify."
+            )
+        result = pd.read_csv(path, dtype={"unit": str})
+        if "unit" not in result.columns or "score" not in result.columns:
+            raise ValueError(
+                f"result.csv must carry unit and score columns; got {list(result.columns)}"
+            )
+        return result
+
+    def result_meta(self) -> dict[str, Any]:
+        """What the units are and what the score means, as the analysis declared them."""
+        path = self.directory / "result_meta.json"
+        if not path.exists():
+            return {"unit_column": "unit", "score_column": "score", "what": "score"}
+        try:
+            return dict(json.loads(path.read_text()))
+        except (OSError, json.JSONDecodeError):
+            return {"unit_column": "unit", "score_column": "score", "what": "score"}
+
+    def clear_result(self) -> None:
+        """Delete any result left by a previous execution. See :meth:`clear_ranking`."""
+        for name in ("result.csv", "ranking.csv"):
+            path = self.directory / name
+            if path.exists():
+                path.unlink()
+

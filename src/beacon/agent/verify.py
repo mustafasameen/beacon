@@ -1,0 +1,494 @@
+"""Grade what the agent produced, using machinery the agent cannot reach.
+
+The analyst loop generates; this verifies. Keeping the two apart is the whole reason an agent
+writing its own analysis code is defensible here: a generator that scores its own work is not an
+independent check, and none of the functions below are exposed as tools.
+
+What verification means, precisely, is not "is the ranking correct". There is no ground truth for
+which census tracts most deserve flood mitigation, which is exactly why the challenge sets no
+accuracy leaderboard. It means: **how much of this ranking is a consequence of decisions that
+could reasonably have gone the other way, and which of those decisions is a person, not a
+measurement, obliged to settle.**
+
+Three numbers come out of that. The **noise floor** is how far the priority set moves when the
+input data is resampled within its own published margins and no decision is changed at all; an
+effect smaller than that has not been shown to be an effect. The **variance decomposition** is
+how much each recorded choice moved the set, computed exactly over the complete product of its
+alternatives rather than estimated. The **robust core** is the units that stay in the priority
+set under every configuration, which is the part of the answer no contested decision is holding
+up.
+
+Design lineage: Realises designed stages 7 (Measure), 8 (Critic) and 9 (Decision Gate), run together
+and deliberately out of the agent's reach.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from beacon.agent.replay import Sweep
+from beacon.hitl.model import Consequence
+from beacon.manifest import Choice, Manifest
+from beacon.stages.contracts import Finding
+from beacon.stages import s07_measure, s08_critic, s09_gate
+from beacon.stages.contracts import Decision, Sensitivity
+
+#: Used when no measured floor is supplied. Zero means every non-zero effect clears it, which
+#: overstates what has been shown; callers that can measure a floor should. It is not silently
+#: substituted -- :attr:`VerifiedRun.floor_measured` records which was used, so a report cannot
+#: present an assumed threshold as a measured one.
+ASSUMED_FLOOR = 0.0
+
+
+@dataclass
+class VerifiedRun:
+    """Everything the deterministic layer concluded about one agent-produced ranking."""
+
+    sensitivity: Sensitivity
+    decisions: list[Decision]
+    consequences: dict[str, Consequence]
+    robust_core: list[str]
+    contested: list[str]
+    k: int
+    floor_measured: bool
+    failed_configurations: int = 0
+    units_seen: list[str] = field(default_factory=list)
+    findings: list[Any] = field(default_factory=list)
+    #: Choices a screening pass pinned to the agent's own value because varying them
+    #: alone did not move the ranking. Their reported effect of zero is what the
+    #: screen measured, not a decomposition over the complete product.
+    screened_out: list[str] = field(default_factory=list)
+    #: Unit identifier to the share of successful configurations that selected it, descending.
+    selection_frequency: dict[str, float] = field(default_factory=dict)
+    configurations: int = 0
+
+    def selected_at_least(self, share: float) -> list[str]:
+        """Units selected in at least ``share`` of configurations.
+
+        The honest replacement for a binary robust core once a sweep has many configurations.
+        An intersection over a hundred-odd configurations is close to certain to be empty even
+        when the answer is stable, because it takes one configuration excluding a unit to drop
+        it; reporting that emptiness as "nothing is robust" would be a statement about the size
+        of the design rather than about the analysis. A frequency threshold says what a planner
+        actually wants to know: how often does this tract come up whatever we assume.
+        """
+        return [u for u, f in self.selection_frequency.items() if f >= share]
+
+    @property
+    def escalations(self) -> list[Decision]:
+        return [d for d in self.decisions if d.route == "ask"]
+
+
+def _key(value: Any) -> Any:
+    """A hashable stand-in for one level of a choice.
+
+    A choice's value is whatever the analysis bound to it: a float, a string, or a mapping like
+    ``{"VE": 5, "AE": 4, "A": 4}`` for a severity ranking. A mapping is unhashable, so using the
+    level directly as a dict key raises ``TypeError`` and takes the consequence panel down with
+    it. Observed on a live hospital run: the severity ranking was a dict, and the run only
+    survived because the gate routed that choice to ``settle``, so the panel was never built for
+    it. Routed to ``ask`` it would have crashed after the analysis had already succeeded.
+
+    Hashable values pass through unchanged, so the ordinary case is unaffected and existing
+    keys keep comparing equal. Unhashable ones become a canonical JSON string, which is stable
+    across replays and reads correctly in a rendered panel.
+    """
+    try:
+        hash(value)
+    except TypeError:
+        return json.dumps(value, sort_keys=True, default=str)
+    return value
+
+
+def one_at_a_time_slice(
+    sweep: Sweep, factor: str, k: int
+) -> tuple[dict[Any, list[str]], list[Any]]:
+    """The priority set under each level of ``factor``, with every other factor held put.
+
+    Held at the agent's own value, which :func:`beacon.agent.replay.levels_for` places first in
+    each factor's levels. This is the slice a person is actually being asked about: "if you
+    change this one thing, what happens", not "what happens across every combination at once".
+    The full product still drives the variance decomposition, where interactions are the point;
+    here they would make the answer unreadable.
+
+    Returns the computable slice and, separately, the levels whose configuration failed. A
+    failed replay has no priority set, and returning it as an empty one would render a crash
+    as the option that removes everything -- the most dramatic entry in the panel, describing
+    something that never happened.
+    """
+    if factor not in sweep.factor_names:
+        return {}, []
+    position = sweep.factor_names.index(factor)
+    baseline = [levels[0] for levels in _levels_by_factor(sweep)]
+
+    out: dict[Any, list[str]] = {}
+    failed: list[Any] = []
+    for combo, result in zip(sweep.design, sweep.results):
+        others_at_baseline = all(
+            value == baseline[i] for i, value in enumerate(combo) if i != position
+        )
+        if not others_at_baseline:
+            continue
+        if result.ok:
+            out[_key(combo[position])] = result.top_k(k)
+        else:
+            failed.append(_key(combo[position]))
+    return out, failed
+
+
+def _levels_by_factor(sweep: Sweep) -> list[list[Any]]:
+    """Recover each factor's level list, in order, from the enumerated design."""
+    levels: list[list[Any]] = [[] for _ in sweep.factor_names]
+    for combo in sweep.design:
+        for i, value in enumerate(combo):
+            if value not in levels[i]:
+                levels[i].append(value)
+    return levels
+
+
+
+_BOUND_CHOICE = re.compile(r"""choice\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']""")
+
+
+def inert_choices(
+    sweep: Sweep,
+    manifest: Manifest,
+    analysis_code: str | None,
+    k: int = 20,
+) -> list[Finding]:
+    """Findings for recorded choices that could not have changed the answer.
+
+    A decomposition reporting 0.0000 for every factor reads as an unusually robust result. It is
+    more often a disconnected one, and the numbers alone cannot tell the two apart: "20 units in
+    every one of 243 configurations" is exactly what both look like.
+
+    Two distinct ways it happens, both observed on one live run:
+
+    *Never bound.* A choice is recorded in the manifest -- by ``record_choice``, or by
+    ``ask_person`` when a person settles it -- but the analysis code never reads it through
+    ``beacon_ws.choice``. The sweep varies a manifest entry no code consults. Three of five
+    choices on that run were in this state, including both answers a person had given: the agent
+    honoured those by hard-coding them, which keeps the answer right and makes the alternative
+    unreplayable, so the consequence panel can no longer say what a different answer would have
+    done. This is decidable from the code alone, so it is reported as ``blocking``.
+
+    *Bound but inert.* The choice is read and every branch does the same thing -- on that run one
+    ``if/elif/else`` had three identical bodies, one commented "not implemented". Reported as a
+    ``warning`` against the one-at-a-time slice, because a choice that genuinely does not move
+    the answer is a legitimate finding and cannot be told from a degenerate branch without
+    reading what the branches do. The slice holds every other factor at the agent's own value,
+    so a choice that is inert there but active in combination is not caught; that is the same
+    scope the consequence panel already has, and widening it would flag interactions as defects.
+    """
+    findings: list[Finding] = []
+    bound = set(_BOUND_CHOICE.findall(analysis_code)) if analysis_code else set()
+
+    for name in sweep.factor_names:
+        levels = levels_for_name(sweep, name)
+        if len(levels) < 2:
+            continue
+
+        if analysis_code is not None and name not in bound:
+            findings.append(
+                Finding(
+                    severity="blocking",
+                    stage="verify",
+                    message=(
+                        f"choice {name!r} was recorded and varied across {len(levels)} values, "
+                        f"and the analysis code never reads it -- there is no "
+                        f"beacon_ws.choice({name!r}, ...) binding it. Its reported effect of "
+                        f"zero measures nothing."
+                    ),
+                    remedy=(
+                        f"Bind it in the analysis: {name} = beacon_ws.choice({name!r}, "
+                        "<default>), and use the value. A choice the code does not read cannot "
+                        "be varied, so it drops out of the reported uncertainty silently."
+                    ),
+                )
+            )
+            continue
+
+        slice_, _failed = one_at_a_time_slice(sweep, name, k)
+        outcomes = {tuple(units) for units in slice_.values()}
+        if len(slice_) > 1 and len(outcomes) == 1:
+            findings.append(
+                Finding(
+                    severity="warning",
+                    stage="verify",
+                    message=(
+                        f"choice {name!r} was varied across {len(slice_)} values and every one "
+                        "produced an identical answer."
+                    ),
+                    remedy=(
+                        "Check that the branches on this choice actually differ. If they do, "
+                        "this is a real robustness finding and worth saying so explicitly."
+                    ),
+                )
+            )
+    return findings
+
+
+def levels_for_name(sweep: Sweep, name: str) -> list[Any]:
+    """Every distinct value ``name`` took across the executed design."""
+    if name not in sweep.factor_names:
+        return []
+    position = sweep.factor_names.index(name)
+    seen: list[Any] = []
+    for combo in sweep.design:
+        value = combo[position]
+        if value not in seen:
+            seen.append(value)
+    return seen
+
+
+def resolution_findings(ranking: Any, k: int, unit_word: str = "units") -> list[Finding]:
+    """Findings about how much the score actually distinguishes the things it ranks.
+
+    A ranking can be arithmetically correct and still carry far less information than its length
+    implies. Scoring facilities against a hazard surface published per tract gives every facility
+    in a tract the same value, so the result is a tract ranking with duplicates wearing facility
+    names. On a Butte County schools run, 115 schools carried **36 distinct scores**.
+
+    Two things are reported, and the second is the one that changes an answer:
+
+    *Resolution.* How many distinct scores there are against how many units. Low resolution is
+    not automatically wrong -- it is the honest consequence of the data available -- but a reader
+    comparing rank 40 with rank 41 deserves to know they may be the same number.
+
+    *A tie across the cut.* When the unit at rank ``k`` and the unit at rank ``k+1`` hold the same
+    score, membership of the priority set was decided by sort order rather than by anything about
+    the units. On that same run, ranks 19 to 22 were four schools tied to the sixteenth decimal
+    place in one tract; two were inside the top twenty and two were not. Everything downstream --
+    the robust core, every selection frequency, the maps -- inherits that arbitrariness.
+    """
+    if ranking is None or len(ranking) == 0 or "score" not in getattr(ranking, "columns", []):
+        return []
+
+    findings: list[Finding] = []
+    scores = ranking["score"].dropna()
+    distinct, total = int(scores.nunique()), int(len(scores))
+
+    if total > distinct > 0 and distinct < total / 2:
+        findings.append(
+            Finding(
+                severity="warning",
+                stage="verify",
+                message=(
+                    f"{total} {unit_word} share only {distinct} distinct scores, so the ranking "
+                    f"separates them into {distinct} groups rather than {total} places."
+                ),
+                remedy=(
+                    "Usually this means the score comes from a coarser geography than the thing "
+                    "being ranked -- a per-tract hazard value inherited by every facility in the "
+                    "tract. Either say so beside the ranking, or add a discriminator measured on "
+                    "the units themselves."
+                ),
+            )
+        )
+
+    if total > k:
+        ordered = scores.sort_values(ascending=False).tolist()
+        if ordered[k - 1] == ordered[k]:
+            tied = sum(1 for value in ordered if value == ordered[k - 1])
+            findings.append(
+                Finding(
+                    severity="blocking",
+                    stage="verify",
+                    message=(
+                        f"the top-{k} cut falls inside a tie: {tied} {unit_word} share the score "
+                        f"at rank {k}, so which of them are in the priority set was decided by "
+                        "sort order, not by the data."
+                    ),
+                    remedy=(
+                        f"Report all {tied} tied {unit_word} together, or widen k past the tie, "
+                        "or rank them on something that actually differs. The robust core and "
+                        "every selection frequency inherit this."
+                    ),
+                )
+            )
+    return findings
+
+
+def verify(
+    *,
+    sweep: Sweep,
+    manifest: Manifest,
+    k: int = 20,
+    noise_floor: float | None = None,
+    analysis_code: str | None = None,
+    ranking: Any = None,
+    unit_word: str = "units",
+) -> VerifiedRun:
+    """Decompose the sweep, route every choice, and build the consequence of each question.
+
+    ``noise_floor`` should be a measured value (see :mod:`beacon.measure.noise_floor`). When it
+    is ``None`` the decomposition still runs and the routing still happens, but every effect is
+    compared against zero, and :attr:`VerifiedRun.floor_measured` is ``False`` so a report can
+    say which threshold it used rather than implying one it does not have.
+
+    Failed configurations are counted and excluded rather than silently treated as empty
+    priority sets. An empty set is a real answer -- it means the analysis selected nothing --
+    and scoring a crashed replay as one would make a broken alternative look like a dramatic
+    effect, which is the opposite of what happened.
+    """
+    usable = [(combo, r) for combo, r in zip(sweep.design, sweep.results) if r.ok]
+    failed = len(sweep.results) - len(usable)
+    if not usable:
+        # Carry the actual failure, not a pointer to it. Saying "the stderr is the place to
+        # start" leaves whoever reads this to go and find a temporary directory that may already
+        # have been cleaned up, which is exactly what happened the first time this fired.
+        first = sweep.results[0] if sweep.results else None
+        detail = (first.stderr or "no output").strip()[-1200:] if first else "no results at all"
+        assignment = dict(first.assignment) if first else {}
+        raise ValueError(
+            f"every one of the {len(sweep.results)} configurations failed, so there is nothing "
+            f"to decompose. The first was {assignment} and it failed with:\n\n{detail}"
+        )
+
+    design = [combo for combo, _ in usable]
+    selections = [r.top_k(k) for _, r in usable]
+    matrix, units = s07_measure.membership_matrix(selections)
+    effects = s07_measure.exact_sobol_indices(design, matrix, sweep.factor_names)
+
+    floor = ASSUMED_FLOOR if noise_floor is None else noise_floor
+    sensitivity = Sensitivity(noise_floor=floor, effects=effects, converged=True)
+    decisions = s09_gate.run(manifest, sensitivity)
+
+    by_name: dict[str, Choice] = {c.name: c for c in manifest.choices}
+    consequences: dict[str, Consequence] = {}
+    for decision in decisions:
+        if decision.route != "ask":
+            continue
+        choice = by_name.get(decision.choice)
+        if choice is None:
+            continue
+        per_alternative, uncomputable = one_at_a_time_slice(sweep, decision.choice, k)
+        if _changes_nothing(per_alternative, uncomputable):
+            # Every alternative selects the same units, so there is nothing here for a person to
+            # decide about *this* run. Asking anyway spends the attention we need for the choices
+            # that do move the answer -- and the panel would print its own table showing 0 new
+            # and 0 dropped on every row, directly beside the question. Observed live.
+            decision.route = "settle"
+            decision.basis = (
+                f"value-laden, and on this data it changes nothing: every alternative selects "
+                f"the same {len(next(iter(per_alternative.values())))} units. Taken as "
+                f"{choice.taken!r}. Worth revisiting on data where it does move the answer"
+            )
+            continue
+        if _covers_every_option(choice, per_alternative, uncomputable):
+            consequences[decision.choice] = Consequence(
+                per_alternative=per_alternative, uncomputable=uncomputable
+            )
+
+    findings = s08_critic.run(manifest, sensitivity=sensitivity)
+    findings = findings + inert_choices(sweep, manifest, analysis_code, k)
+    findings = findings + resolution_findings(ranking, k, unit_word)
+
+    sets = [set(s) for s in selections]
+    core = sorted(set.intersection(*sets)) if sets else []
+    seen = sorted(set.union(*sets)) if sets else []
+    contested = sorted(u for u in seen if u not in set(core))
+
+    counts: dict[str, int] = {}
+    for selection in sets:
+        for unit in selection:
+            counts[unit] = counts.get(unit, 0) + 1
+    total = len(sets) or 1
+    frequency = {
+        unit: count / total
+        for unit, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    }
+
+    return VerifiedRun(
+        sensitivity=sensitivity,
+        decisions=decisions,
+        consequences=consequences,
+        robust_core=core,
+        contested=contested,
+        findings=findings,
+        k=k,
+        floor_measured=noise_floor is not None,
+        failed_configurations=failed,
+        screened_out=list(getattr(sweep, "screened_out", [])),
+        units_seen=seen,
+        selection_frequency=frequency,
+        configurations=len(sets),
+    )
+
+
+def _changes_nothing(per_alternative: dict[Any, list[str]], uncomputable: list[Any]) -> bool:
+    """Whether every computable alternative selects exactly the same units.
+
+    An alternative that could not be computed is a real difference -- "this option cannot be
+    produced" is something a person should hear -- so a choice with any uncomputable level is
+    never silently settled by this.
+    """
+    if uncomputable or len(per_alternative) < 2:
+        return False
+    outcomes = {tuple(units) for units in per_alternative.values()}
+    return len(outcomes) == 1
+
+
+def _covers_every_option(
+    choice: Choice, per_alternative: dict[Any, list[str]], uncomputable: list[Any]
+) -> bool:
+    """Whether a consequence covers every option its question will list.
+
+    A partial consequence is refused rather than shown. The panel states what enters and leaves
+    relative to the agent's recommendation, so an option missing from the mapping has no defined
+    comparison; rendering the rest would produce a panel that quietly says less than it appears
+    to, which is worse for a person deciding than showing no consequence at all.
+    """
+    options = [_key(option) for option in (choice.taken, *choice.alternatives)]
+    covered = {_key(k) for k in per_alternative} | {_key(u) for u in uncomputable}
+    return all(option in covered for option in options)
+
+
+def summarise(run: VerifiedRun) -> str:
+    """A short human-readable account of what verification concluded."""
+    lines = [
+        f"noise floor {run.sensitivity.noise_floor:.4f} "
+        f"({'measured' if run.floor_measured else 'ASSUMED, not measured'})",
+        f"top-{run.k} over {run.configurations} configuration(s): "
+        f"{len(run.robust_core)} in every one, "
+        f"{len(run.selected_at_least(0.9))} in at least 90%, "
+        f"{len(run.selected_at_least(0.5))} in at least half, "
+        f"{len(run.units_seen)} seen at all",
+    ]
+    if run.failed_configurations:
+        lines.append(f"{run.failed_configurations} configuration(s) failed and were excluded")
+    if run.screened_out:
+        lines.append(
+            f"{len(run.screened_out)} choice(s) were screened out before the product was built "
+            f"({', '.join(run.screened_out)}): varying each one alone did not move the ranking, "
+            "so they are held at the agent's value and reported as having no effect. An "
+            "interaction between two of them would not have been seen."
+        )
+    lines.append("")
+    lines.append(f"{'choice':32} {'first-order':>12} {'total-effect':>13}  clears floor?")
+    for effect in sorted(run.sensitivity.effects, key=lambda e: -e.total_effect):
+        clears = "YES" if effect.total_effect > run.sensitivity.noise_floor else "no"
+        lines.append(
+            f"  {effect.choice:30} {effect.first_order:12.4f} {effect.total_effect:13.4f}  {clears}"
+        )
+    routed: dict[str, int] = {}
+    for decision in run.decisions:
+        routed[decision.route] = routed.get(decision.route, 0) + 1
+    lines.append("")
+    lines.append(f"gate routed: {routed}")
+
+    if run.findings:
+        by_severity: dict[str, int] = {}
+        for finding in run.findings:
+            key = str(getattr(finding, "severity", "?"))
+            by_severity[key] = by_severity.get(key, 0) + 1
+        lines.append(f"critic: {len(run.findings)} finding(s) {by_severity}")
+        for finding in run.findings[:5]:
+            lines.append(f"  [{getattr(finding, 'severity', '?')}] {getattr(finding, 'message', finding)}")
+    else:
+        lines.append("critic: no findings")
+    return "\n".join(lines)

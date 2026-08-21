@@ -1,0 +1,462 @@
+"""The manual tool-use loop that lets one bounded model call decide inside a stage.
+
+Published evidence on long agentic pipelines is why this loop exists at a bounded point
+inside each stage rather than as one agent driving the whole run: measured tool-calling
+accuracy decays with pipeline length, a 7% gap at 2-3 steps widening to 56% at 11 or more
+steps. This pipeline has eleven stages. Handing one model every tool the whole pipeline might
+ever need would sit at the wrong end of that curve, so :class:`AgentRuntime` is instead
+constructed fresh, with a narrow tool surface, wherever a stage needs a model decision; the
+deterministic stages stay deterministic around it, and every decision it makes is recorded on
+the manifest by the tools it is given (see ``beacon.agent.tools``), not by this module.
+
+This loop is written by hand rather than built on ``client.beta.messages.tool_runner``, so
+that a repository a review committee re-runs never needs a beta SDK feature to reproduce a
+run. The ``client`` constructor parameter is what makes the loop testable without either a
+key or a network call: inject anything exposing the same ``messages.stream(...)`` shape as
+``anthropic.Anthropic``, and nothing in this module ever performs I/O.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import anthropic
+
+from beacon.agent.tools import ToolError, ToolSpec
+from beacon.manifest import Manifest
+
+#: The only model this runtime is verified against. Never append a date suffix: the
+#: undated alias is what stays valid as the model is updated.
+DEFAULT_MODEL = "claude-opus-5"
+
+#: Hard ceiling on loop iterations. Reaching it is always reported on the returned
+#: :class:`AgentResult` (``hit_step_cap=True``) and, when a manifest is attached, written to
+#: it -- never passed over silently, the same fail-closed reasoning as
+#: ``Manifest.require_complete``.
+DEFAULT_MAX_STEPS = 12
+
+#: This runtime always streams (see :meth:`AgentRuntime._send`), so the SDK's non-streaming
+#: timeout guard never applies; 64000 gives a multi-step tool-calling turn room to think and
+#: call tools without being wasteful, since ``max_tokens`` is a ceiling the model rarely
+#: reaches in full, not a spend.
+DEFAULT_MAX_TOKENS = 64_000
+
+
+#: Model families that accept adaptive thinking. Older tiers reject it outright with a 400,
+#: and the fixed budget_tokens form they do accept is rejected by the newer ones, so the
+#: parameter has to follow the model rather than be set once.
+_ADAPTIVE_THINKING_PREFIXES = ("claude-opus-5", "claude-opus-4-6", "claude-opus-4-7",
+                               "claude-opus-4-8", "claude-sonnet-5", "claude-sonnet-4-6",
+                               "claude-fable-5")
+
+
+def _model_extras(model: str, effort: str) -> dict[str, object]:
+    """Request parameters this model will accept.
+
+    Adaptive thinking and output_config.effort are both rejected with a 400 by older tiers.
+    Haiku 4.5 rejects both, and it is the cheap model to develop against, so the parameters
+    follow the model rather than being set once. An unrecognised model gets neither, which
+    fails safe: a missing thinking block costs quality, a rejected one costs the whole request.
+    """
+    if model.startswith(_ADAPTIVE_THINKING_PREFIXES):
+        return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
+    return {}
+
+
+class AgentRuntimeError(Exception):
+    """The model could not be reached, or the request itself failed at the transport level.
+
+    Raised out of :meth:`AgentRuntime.run` rather than folded into :class:`AgentResult`: a
+    run that never got a response has produced no decision at all for an audit to read,
+    which is a different kind of failure from a tool call that ran and failed (that is a
+    normal, recorded event -- see :class:`ToolCallRecord` -- and the loop continues past it).
+    """
+
+
+@dataclass
+class ToolCallRecord:
+    """One executed tool call and what came back, kept for the audit trail.
+
+    Recorded whether or not the call succeeded: ``is_error`` and ``output`` together are
+    what let a reader distinguish a tool that was never tried from one that was tried and
+    failed, mirroring how a failed :class:`~beacon.manifest.Fetch` stays in
+    ``Manifest.fetches`` rather than being discarded.
+    """
+
+    tool_use_id: str
+    name: str
+    input: dict[str, Any]
+    output: Any
+    is_error: bool
+
+
+@dataclass
+class AgentResult:
+    """Everything a caller needs from one :meth:`AgentRuntime.run` call.
+
+    Carrying the full message history, not just the final text, is deliberate: a caller that
+    reads only ``text`` cannot reconstruct which tools ran, what they returned, or why the
+    loop ended where it did, and that reconstruction is exactly what an audit needs later.
+    """
+
+    text: str
+    messages: list[dict[str, Any]]
+    steps: int
+    hit_step_cap: bool
+    refused: bool
+    refusal_category: str | None
+    tool_calls: list[ToolCallRecord] = field(default_factory=list)
+
+
+class AgentRuntime:
+    """Runs one bounded tool-calling loop against Claude, from a prompt to a final turn.
+
+    Constructing an :class:`AgentRuntime` never performs I/O and never requires credentials
+    -- only calling :meth:`run` does, and only when no ``client`` was injected. That is what
+    makes the whole class constructible and, given a fake ``client``, fully runnable in a
+    test with no API key and no network.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = DEFAULT_MODEL,
+        max_steps: int = DEFAULT_MAX_STEPS,
+        effort: str = "high",
+        sandbox: Any = None,
+        manifest: Manifest | None = None,
+        client: Any = None,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        on_tool_call: Callable[[Any], None] | None = None,
+        on_say: Callable[[str], None] | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> None:
+        """Configure a runtime. ``max_steps`` is a hard cap, not a suggestion: it is
+        validated eagerly, not on first use, because a bound that cannot be honoured as
+        configured should fail at construction, not partway through a run that has
+        already made tool calls.
+
+        ``base_url`` points this runtime at an Anthropic-compatible endpoint other than the
+        first-party API -- an institutional gateway, for instance, which is how a lab with a
+        shared account reaches the same models without every project holding its own key. It
+        falls back to ``ANTHROPIC_BASE_URL`` so the choice can be made by environment rather
+        than in code. The model name is whatever that endpoint publishes, which for a gateway
+        is usually its own alias rather than an Anthropic model id; nothing here rewrites it.
+        """
+        if max_steps < 1:
+            raise ValueError(f"max_steps must be at least 1, got {max_steps}")
+        self.model = model
+        self.max_steps = max_steps
+        self.effort = effort
+        self.sandbox = sandbox
+        self.manifest = manifest
+        self.max_tokens = max_tokens
+        self.on_tool_call = on_tool_call
+        self.on_say = on_say
+        self.base_url = base_url or os.environ.get("ANTHROPIC_BASE_URL") or None
+        self._api_key = api_key
+        self._client = client
+
+    @property
+    def client(self) -> Any:
+        """The Anthropic client this runtime calls.
+
+        Constructed lazily, on first use, so a runtime built with ``client=None`` and never
+        run (for instance, one held only to call :meth:`make_repair` against an injected
+        fake) never requires credentials. A test that always injects ``client=`` at
+        construction time never reaches this property at all.
+        """
+        if self._client is None:
+            kwargs: dict[str, Any] = {}
+            if self.base_url:
+                kwargs["base_url"] = self.base_url
+            if self._api_key:
+                kwargs["api_key"] = self._api_key
+            self._client = anthropic.Anthropic(**kwargs)
+        return self._client
+
+    def run(self, system: str, prompt: str, tools: list[ToolSpec]) -> AgentResult:
+        """Run the loop from a fresh user turn to a terminal turn, a refusal, or the cap.
+
+        A terminal turn is any ``stop_reason`` other than ``tool_use`` (which triggers
+        another iteration after executing the calls) and ``refusal`` (which returns
+        immediately -- see below): ``end_turn``, ``max_tokens``, ``stop_sequence``, or
+        anything a future SDK adds that this runtime does not special-case. All of those
+        carry real assistant content worth returning, so they are treated alike rather than
+        requiring an exhaustive list that would silently go stale.
+
+        A ``refusal`` is checked, and handled, before anything else touches the response:
+        ``stop_details`` (which carries the refusal category) is populated only for this
+        ``stop_reason`` and is ``None`` otherwise, so it is read only inside this branch, and
+        ``content`` is never passed to text extraction for a refused turn -- a refusal is not
+        a normal answer with less content, it is a different kind of response.
+        """
+        tool_by_name = {tool.name: tool for tool in tools}
+        api_tools = [_to_api_tool(tool) for tool in tools]
+        messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+        tool_calls: list[ToolCallRecord] = []
+
+        steps_used = 0
+        while steps_used < self.max_steps:
+            steps_used += 1
+            response = self._send(system=system, messages=messages, api_tools=api_tools)
+
+            if response.stop_reason == "refusal":
+                stop_details = getattr(response, "stop_details", None)
+                category = (
+                    getattr(stop_details, "category", None) if stop_details is not None else None
+                )
+                if self.manifest is not None:
+                    self.manifest.note(f"agent runtime: refused (category={category!r})")
+                return AgentResult(
+                    text="",
+                    messages=messages,
+                    steps=steps_used,
+                    hit_step_cap=False,
+                    refused=True,
+                    refusal_category=category,
+                    tool_calls=tool_calls,
+                )
+
+            messages.append({"role": "assistant", "content": response.content})
+
+            if self.on_say is not None:
+                # What the model says between tool calls is the only part of a run written in
+                # its own voice. Discarding it and narrating from a table of tool names turns a
+                # person watching an analyst work into a person reading a log, which is a
+                # different and much worse experience of the same run.
+                said = _extract_text(response.content).strip()
+                if said:
+                    try:
+                        self.on_say(said)
+                    except Exception:  # noqa: BLE001 -- a broken display must not stop a run
+                        pass
+
+            if response.stop_reason == "pause_turn":
+                # A server-side tool paused mid-turn; there is nothing client-side to
+                # execute, so resend as-is and let the model continue from where it stopped.
+                continue
+
+            if response.stop_reason == "tool_use":
+                tool_use_blocks = [
+                    block
+                    for block in response.content
+                    if getattr(block, "type", None) == "tool_use"
+                ]
+                results = []
+                for block in tool_use_blocks:
+                    record = _execute_tool(block, tool_by_name)
+                    tool_calls.append(record)
+                    if self.on_tool_call is not None:
+                        # Progress is only observable from inside this loop: a caller holding
+                        # the AgentResult sees the whole trace at once, after the run is over,
+                        # which is no use to anyone watching a run that takes minutes or
+                        # deciding whether to stop one that has gone wrong. Failures here are
+                        # swallowed deliberately -- an observer is for watching the run, and
+                        # letting a broken progress display abort a working analysis would make
+                        # the watching more dangerous than not watching.
+                        try:
+                            self.on_tool_call(record)
+                        except Exception:  # noqa: BLE001 -- see above
+                            pass
+                    results.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": record.tool_use_id,
+                            "content": _stringify(record.output),
+                            "is_error": record.is_error,
+                        }
+                    )
+                # Every result from one assistant turn goes back in a single user message.
+                # Splitting them across separate messages is what silently trains a model
+                # out of making parallel tool calls.
+                messages.append({"role": "user", "content": results})
+                continue
+
+            # end_turn, max_tokens, stop_sequence, or anything else this runtime does not
+            # special-case: a real answer exists, so this is where the loop ends.
+            if response.stop_reason == "max_tokens" and self.manifest is not None:
+                self.manifest.note("agent runtime: response truncated at max_tokens")
+            return AgentResult(
+                text=_extract_text(response.content),
+                messages=messages,
+                steps=steps_used,
+                hit_step_cap=False,
+                refused=False,
+                refusal_category=None,
+                tool_calls=tool_calls,
+            )
+
+        if self.manifest is not None:
+            self.manifest.note(
+                f"agent runtime: reached the step cap ({self.max_steps}) before a final turn"
+            )
+        return AgentResult(
+            text=_last_assistant_text(messages),
+            messages=messages,
+            steps=steps_used,
+            hit_step_cap=True,
+            refused=False,
+            refusal_category=None,
+            tool_calls=tool_calls,
+        )
+
+    def make_repair(self, *, system: str | None = None) -> Callable[[str, Any], str]:
+        """Build a ``run_with_repair`` callback that asks this runtime's model to fix code.
+
+        Returns a plain ``(code, result) -> str`` function so it composes with
+        ``beacon.agent.tools.make_run_code_tool`` without that module ever importing this
+        one -- the tool surface stays ignorant of how repair is implemented, only that it is
+        a callable with this shape. Issues a single, non-agentic request with no tools rather
+        than another full loop: fixing one function from its own error output is not itself a
+        multi-step task, and giving it a tool loop would spend steps for no benefit.
+        """
+        repair_system = system or (
+            "You repair failing Python scripts. You will be given the source that was run "
+            "and the stdout/stderr it produced. Reply with the complete corrected source "
+            "only -- no prose, no markdown code fences, nothing but Python."
+        )
+
+        def repair(code: str, result: Any) -> str:
+            request = (
+                "This script failed.\n\nSource:\n"
+                f"{code}\n\nstdout:\n{result.stdout}\n\nstderr:\n{result.stderr}\n\n"
+                f"timed_out: {result.timed_out}\n\n"
+                "Return the complete corrected source only."
+            )
+            response = self._send(
+                system=repair_system,
+                messages=[{"role": "user", "content": request}],
+                api_tools=[],
+            )
+            return _extract_text(response.content)
+
+        return repair
+
+    def _send(
+        self, *, system: str, messages: list[dict[str, Any]], api_tools: list[dict[str, Any]]
+    ) -> Any:
+        """Issue one request and return the accumulated final message.
+
+        Always streams (``client.messages.stream(...)`` plus ``get_final_message()``)
+        instead of a plain ``create()`` call: at ``DEFAULT_MAX_TOKENS`` a non-streaming
+        request risks the SDK's own timeout guard for large outputs, and streaming removes
+        that ceiling entirely. Exceptions are caught most-specific-first and re-raised as a
+        single :class:`AgentRuntimeError`, so a caller has one exception type to catch
+        regardless of which SDK failure occurred, while the original stays attached as
+        ``__cause__`` for anyone who needs the detail.
+        """
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "system": system,
+            **_model_extras(self.model, self.effort),
+            "messages": messages,
+        }
+        if api_tools:
+            kwargs["tools"] = api_tools
+        try:
+            with self.client.messages.stream(**kwargs) as stream:
+                return stream.get_final_message()
+        except anthropic.NotFoundError as exc:
+            raise AgentRuntimeError(f"model {self.model!r} or endpoint not found: {exc}") from exc
+        except anthropic.RateLimitError as exc:
+            raise AgentRuntimeError(
+                f"rate limited and the SDK's own retries were exhausted: {exc}"
+            ) from exc
+        except anthropic.APIStatusError as exc:
+            raise AgentRuntimeError(
+                f"API request failed (status {exc.status_code}): {exc}"
+            ) from exc
+        except anthropic.APIConnectionError as exc:
+            raise AgentRuntimeError(f"could not reach the API: {exc}") from exc
+
+
+def _to_api_tool(tool: ToolSpec) -> dict[str, Any]:
+    return {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
+
+
+def _parse_tool_input(raw: Any) -> dict[str, Any]:
+    """Parse one tool call's input the way this model family's API facts require.
+
+    ``anthropic``'s accumulated final message normally hands back an already-parsed dict,
+    but this model family's JSON string escaping is documented to vary, and any code path
+    that sees the raw accumulated string (for instance, a client that surfaces
+    ``input_json_delta`` fragments without the SDK's own accumulation) must not reconstruct
+    that JSON by hand. So a string is always run through ``json.loads`` here, never matched
+    or sliced, and a dict is passed through unchanged.
+    """
+    if isinstance(raw, str):
+        return json.loads(raw)
+    if isinstance(raw, dict):
+        return raw
+    raise ToolError(f"tool_use.input had an unexpected type: {type(raw).__name__}")
+
+
+def _execute_tool(block: Any, tool_by_name: dict[str, ToolSpec]) -> ToolCallRecord:
+    """Dispatch one ``tool_use`` block to its handler.
+
+    Never lets the handler's failure escape as a raised exception -- a tool call that fails
+    is a normal, recorded event the loop continues past, the same reasoning
+    ``run_with_repair`` uses in ``beacon.sandbox.core`` for a sandboxed run that fails. Both
+    :class:`ToolError` (a problem the model caused) and any other exception (a bug, or an
+    infrastructure problem in the tool itself) are caught alike: either way, the model needs
+    to see that the call failed, not have the whole loop crash out from under it.
+    """
+    tool_use_id = getattr(block, "id", "")
+    name = getattr(block, "name", "")
+    raw_input = getattr(block, "input", {})
+    try:
+        parsed_input = _parse_tool_input(raw_input)
+        spec = tool_by_name.get(name)
+        if spec is None:
+            known = ", ".join(sorted(tool_by_name)) or "none"
+            raise ToolError(f"no such tool {name!r}; available tools: {known}")
+        output = spec.handler(parsed_input)
+    except Exception as exc:  # noqa: BLE001 - a handler's failure must not crash the loop
+        fallback_input = raw_input if isinstance(raw_input, dict) else {"raw": raw_input}
+        return ToolCallRecord(
+            tool_use_id=tool_use_id,
+            name=name,
+            input=fallback_input,
+            output=str(exc),
+            is_error=True,
+        )
+    return ToolCallRecord(
+        tool_use_id=tool_use_id, name=name, input=parsed_input, output=output, is_error=False
+    )
+
+
+def _stringify(value: Any) -> str:
+    """Render a handler's return value as ``tool_result`` content, which the API expects as
+    text. A handler that already returns a string (an error message, typically) is passed
+    through unchanged rather than re-encoded, so it reads to the model as plain text, not as
+    a quoted JSON string."""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, default=str)
+
+
+def _extract_text(content: Any) -> str:
+    """Join every text block in a content list, ignoring thinking and tool-use blocks."""
+    texts = [
+        getattr(block, "text", "") for block in content if getattr(block, "type", None) == "text"
+    ]
+    return "\n".join(text for text in texts if text)
+
+
+def _last_assistant_text(messages: list[dict[str, Any]]) -> str:
+    """The text of the most recent assistant turn, or "" if none exists.
+
+    Used only when the step cap is hit: the last message in ``messages`` at that point may
+    be a user message carrying tool results rather than an assistant turn, so this scans
+    backward instead of assuming ``messages[-1]`` is the one to read.
+    """
+    for message in reversed(messages):
+        if message.get("role") == "assistant":
+            return _extract_text(message.get("content", []))
+    return ""

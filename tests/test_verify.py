@@ -1,0 +1,420 @@
+"""Grading an agent-produced ranking with machinery the agent cannot reach.
+
+There is no ground truth here and the tests do not pretend otherwise. What they check is that
+the three claims verification makes -- how much each choice moved the answer, what survives every
+configuration, and which questions reach a person -- are each derived from the sweep rather than
+assumed, and that a missing measurement is reported as missing rather than filled in.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from beacon.agent.replay import ReplayResult, Sweep
+from beacon.agent.verify import ASSUMED_FLOOR, one_at_a_time_slice, summarise, verify
+from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+
+
+def _sweep(factor_names, design, selections, ok=None) -> Sweep:
+    ok = [True] * len(design) if ok is None else ok
+    import pandas as pd
+
+    results = []
+    for combo, sel, good in zip(design, selections, ok):
+        ranking = (
+            pd.DataFrame({"GEOID": list(sel), "score": range(len(sel), 0, -1)})
+            if good
+            else None
+        )
+        results.append(
+            ReplayResult(
+                assignment=dict(zip(factor_names, combo)), ranking=ranking, ok=good
+            )
+        )
+    return Sweep(factor_names=list(factor_names), design=[list(d) for d in design], results=results)
+
+
+def _manifest(*choices: Choice) -> Manifest:
+    manifest = Manifest(run_id="t", prompt="t")
+    for choice in choices:
+        manifest.record_choice(choice)
+    return manifest
+
+
+def _choice(name, taken, alternatives, kind=ChoiceKind.VALUE) -> Choice:
+    return Choice(
+        stage="analyst",
+        name=name,
+        taken=taken,
+        alternatives=list(alternatives),
+        kind=kind,
+        settled_by=Settlement.DEFAULT,
+        rationale="test",
+    )
+
+
+def test_a_choice_that_reorders_everything_carries_the_variance():
+    """One factor flips the whole set; it must own the variance, not share it."""
+    sweep = _sweep(
+        ["weight"],
+        [(0.5,), (0.0,), (1.0,)],
+        [["a", "b"], ["c", "d"], ["a", "b"]],
+    )
+    run = verify(sweep=sweep, manifest=_manifest(_choice("weight", 0.5, [0.0, 1.0])), k=2)
+
+    effect = next(e for e in run.sensitivity.effects if e.choice == "weight")
+    assert effect.total_effect > 0.0
+
+
+def test_the_robust_core_is_what_survives_every_configuration():
+    sweep = _sweep(
+        ["weight"],
+        [(0.5,), (0.0,), (1.0,)],
+        [["a", "b"], ["a", "c"], ["a", "d"]],
+    )
+    run = verify(sweep=sweep, manifest=_manifest(_choice("weight", 0.5, [0.0, 1.0])), k=2)
+
+    assert run.robust_core == ["a"]
+    assert run.contested == ["b", "c", "d"]
+
+
+def test_an_unmeasured_floor_is_reported_as_unmeasured():
+    """A report must be able to say it compared against nothing, rather than implying a measure."""
+    sweep = _sweep(["w"], [(1,), (2,)], [["a"], ["b"]])
+    run = verify(sweep=sweep, manifest=_manifest(_choice("w", 1, [2])), k=1)
+
+    assert run.floor_measured is False
+    assert run.sensitivity.noise_floor == ASSUMED_FLOOR
+    assert "ASSUMED, not measured" in summarise(run)
+
+
+def test_a_measured_floor_is_used_and_said_to_be_measured():
+    sweep = _sweep(["w"], [(1,), (2,)], [["a"], ["b"]])
+    run = verify(
+        sweep=sweep, manifest=_manifest(_choice("w", 1, [2])), k=1, noise_floor=0.6
+    )
+
+    assert run.floor_measured is True
+    assert run.sensitivity.noise_floor == 0.6
+    assert "measured" in summarise(run)
+
+
+def test_a_failed_configuration_is_excluded_rather_than_scored_as_an_empty_set():
+    """Scoring a crash as 'selected nothing' would make a broken alternative look dramatic."""
+    sweep = _sweep(
+        ["w"], [(1,), (2,), (3,)], [["a", "b"], [], ["a", "b"]], ok=[True, False, True]
+    )
+    run = verify(sweep=sweep, manifest=_manifest(_choice("w", 1, [2, 3])), k=2)
+
+    assert run.failed_configurations == 1
+    assert run.robust_core == ["a", "b"]
+
+
+def test_every_configuration_failing_raises_rather_than_reporting_nothing():
+    sweep = _sweep(["w"], [(1,), (2,)], [[], []], ok=[False, False])
+    with pytest.raises(ValueError, match="every one of the 2 configurations failed"):
+        verify(sweep=sweep, manifest=_manifest(_choice("w", 1, [2])), k=2)
+
+
+def test_a_value_choice_reaches_a_person_and_carries_its_consequence():
+    """The point of the chain: a value-laden choice becomes a question with real numbers."""
+    sweep = _sweep(
+        ["weight"],
+        [(0.5,), (0.0,), (1.0,)],
+        [["a", "b"], ["c", "d"], ["a", "e"]],
+    )
+    run = verify(sweep=sweep, manifest=_manifest(_choice("weight", 0.5, [0.0, 1.0])), k=2)
+
+    assert [d.choice for d in run.escalations] == ["weight"]
+    consequence = run.consequences["weight"]
+    assert set(consequence.per_alternative) == {0.5, 0.0, 1.0}
+    assert consequence.per_alternative[0.0] == ["c", "d"]
+
+
+def test_a_consequence_missing_an_option_is_refused_rather_than_shown_partial():
+    """A panel that quietly says less than it appears to is worse than no panel."""
+    sweep = _sweep(["weight"], [(0.5,), (0.0,)], [["a"], ["b"]])
+    # The choice lists an alternative the sweep never ran.
+    run = verify(sweep=sweep, manifest=_manifest(_choice("weight", 0.5, [0.0, 9.9])), k=1)
+
+    assert "weight" not in run.consequences
+
+
+def test_the_slice_holds_other_factors_at_the_agents_own_values():
+    """A person is asked 'if you change this one thing', not 'across every combination'."""
+    sweep = _sweep(
+        ["a", "b"],
+        [("a0", "b0"), ("a0", "b1"), ("a1", "b0"), ("a1", "b1")],
+        [["u1"], ["u2"], ["u3"], ["u4"]],
+    )
+    sliced, uncomputable = one_at_a_time_slice(sweep, "a", k=1)
+
+    # b held at b0, its first (agent-chosen) level.
+    assert sliced == {"a0": ["u1"], "a1": ["u3"]}
+    assert uncomputable == []
+
+
+def test_an_alternative_whose_analysis_crashed_is_uncomputable_not_empty():
+    """The most misleading thing a question can say.
+
+    A crashed replay has no priority set. Reported as an empty one, it renders as the option
+    that removes every unit and adds none -- the most dramatic entry in the panel, describing
+    something that never happened. This came from a real run: the agent recorded a sentence of
+    advice as an alternative value, every configuration using it died multiplying a string by a
+    float, and the panel presented that as the most consequential option available.
+    """
+    sweep = _sweep(
+        ["weight"],
+        [(0.5,), (0.3,), ("some prose the code cannot use",)],
+        [["a", "b"], ["a", "c"], []],
+        ok=[True, True, False],
+    )
+    run = verify(sweep=sweep, manifest=_manifest(
+        _choice("weight", 0.5, [0.3, "some prose the code cannot use"])
+    ), k=2)
+
+    consequence = run.consequences["weight"]
+    assert consequence.uncomputable == ["some prose the code cannot use"]
+    assert "some prose the code cannot use" not in consequence.per_alternative
+    assert set(consequence.per_alternative) == {0.5, 0.3}
+
+
+def test_a_question_still_renders_when_one_alternative_could_not_be_computed():
+    """Suppressing the whole panel would discard what was learned about the others."""
+    from beacon.hitl import build_question
+    from beacon.hitl.present import render_question
+    from rich.console import Console
+
+    sweep = _sweep(
+        ["weight"],
+        [(0.5,), (0.3,), ("prose",)],
+        [["a", "b"], ["a", "c"], []],
+        ok=[True, True, False],
+    )
+    manifest = _manifest(_choice("weight", 0.5, [0.3, "prose"]))
+    run = verify(sweep=sweep, manifest=manifest, k=2)
+
+    decision = run.escalations[0]
+    choice = next(c for c in manifest.choices if c.name == "weight")
+    question = build_question(decision, choice, run.sensitivity, run.consequences["weight"])
+
+    console = Console(width=100, record=True)
+    console.print(render_question(question, 1, 1))
+    text = console.export_text()
+    assert "could not be computed" in text
+    assert "leaves (1): b" in text  # the computable alternative still reports its real effect
+
+
+def test_selection_frequency_says_how_often_a_unit_is_chosen():
+    """A binary core over many configurations says more about the design than the analysis.
+
+    One configuration excluding a unit drops it from the intersection, so with a hundred-odd
+    configurations an empty core is close to certain even when the answer is stable. The
+    frequency is what a planner can act on: how often does this tract come up whatever we assume.
+    """
+    sweep = _sweep(
+        ["w"],
+        [(1,), (2,), (3,), (4,)],
+        [["a", "b"], ["a", "b"], ["a", "b"], ["a", "c"]],
+    )
+    run = verify(sweep=sweep, manifest=_manifest(_choice("w", 1, [2, 3, 4])), k=2)
+
+    assert run.robust_core == ["a"]          # only 'a' is in literally every one
+    assert run.selection_frequency["a"] == 1.0
+    assert run.selection_frequency["b"] == 0.75
+    assert run.selected_at_least(0.75) == ["a", "b"]
+    assert run.configurations == 4
+
+
+def test_frequency_is_ordered_most_selected_first():
+    sweep = _sweep(["w"], [(1,), (2,)], [["rare", "common"], ["common"]])
+    run = verify(sweep=sweep, manifest=_manifest(_choice("w", 1, [2])), k=2)
+
+    assert list(run.selection_frequency) == ["common", "rare"]
+
+
+def test_a_total_sweep_failure_reports_the_actual_error():
+    """Pointing at a stderr in a temporary directory is not a diagnosis.
+
+    The first time this fired, the directory it pointed at had already been cleaned up and the
+    cause had to be reconstructed from scratch.
+    """
+    sweep = _sweep(["w"], [(1,), (2,)], [[], []], ok=[False, False])
+    sweep.results[0].stderr = "KeyError: no layer named 'nri'"
+
+    with pytest.raises(ValueError, match="no layer named 'nri'"):
+        verify(sweep=sweep, manifest=_manifest(_choice("w", 1, [2])), k=2)
+
+
+# -- inert choices: a decomposition of zeroes is more often disconnected than robust --------
+
+
+def _sweep_with(factor_names, design, top_ks):
+    """A Sweep whose replays returned the given priority sets, in order."""
+    import pandas as pd
+
+    from beacon.agent.replay import ReplayResult, Sweep
+
+    results = [
+        ReplayResult(
+            assignment=dict(zip(factor_names, combo)),
+            ranking=pd.DataFrame({"unit": list(units), "score": range(len(units), 0, -1)}),
+            ok=True,
+        )
+        for combo, units in zip(design, top_ks)
+    ]
+    return Sweep(factor_names=factor_names, design=design, results=results)
+
+
+def test_a_choice_the_code_never_reads_is_reported_as_blocking():
+    """Recorded, swept, and absent from the analysis: its zero effect measures nothing.
+
+    Observed live on a hospital run: three of five choices were never bound through
+    ``beacon_ws.choice``, including both answers a person had given at a checkpoint. The agent
+    honoured those answers by hard-coding them, so the ranking was right and the alternative was
+    unreplayable -- the consequence panel could no longer say what a different answer would do,
+    and the decomposition reported 0.0000 for all five, which reads as robustness.
+    """
+    from beacon.agent.verify import inert_choices
+
+    sweep = _sweep_with(["w"], [[0.3], [0.7]], [["a", "b"], ["a", "b"]])
+    code = "x = 1\nbeacon_ws.save_result(frame, 'NAME', 'score', 'what', 'hospitals', geometry_from=None, headline='top units cluster in the highest-loss tracts')"
+
+    findings = inert_choices(sweep, Manifest(run_id="t", prompt="p"), code, k=2)
+
+    assert [f.severity for f in findings] == ["blocking"]
+    assert "never reads it" in findings[0].message
+
+
+def test_a_bound_choice_that_changes_nothing_is_only_a_warning():
+    """Bound and inert is a legitimate robustness finding, or a degenerate branch. Say so."""
+    from beacon.agent.verify import inert_choices
+
+    sweep = _sweep_with(["w"], [[0.3], [0.7]], [["a", "b"], ["a", "b"]])
+    code = "w = beacon_ws.choice('w', 0.3)\nif w > 0.5:\n    pass"
+
+    findings = inert_choices(sweep, Manifest(run_id="t", prompt="p"), code, k=2)
+
+    assert [f.severity for f in findings] == ["warning"]
+    assert "identical answer" in findings[0].message
+
+
+def test_a_choice_that_moves_the_answer_is_not_flagged():
+    """Check the checker: an effective choice must produce no finding at all."""
+    from beacon.agent.verify import inert_choices
+
+    sweep = _sweep_with(["w"], [[0.3], [0.7]], [["a", "b"], ["c", "d"]])
+    code = "w = beacon_ws.choice('w', 0.3)"
+
+    assert inert_choices(sweep, Manifest(run_id="t", prompt="p"), code, k=2) == []
+
+
+def test_a_dict_valued_choice_does_not_crash_the_consequence_slice():
+    """A severity ranking is a mapping, and a mapping is not hashable.
+
+    ``one_at_a_time_slice`` keyed its result by the level itself, so a choice whose value was
+    ``{"VE": 5, "AE": 4}`` raised TypeError. A live run survived it only because the gate routed
+    that choice to ``settle``; routed to ``ask`` it would have crashed after the analysis had
+    already succeeded.
+    """
+    from beacon.agent.verify import one_at_a_time_slice
+
+    sweep = _sweep_with(
+        ["ranking"],
+        [[{"VE": 5, "AE": 4}], [{"VE": 4, "AE": 5}]],
+        [["a"], ["b"]],
+    )
+
+    sliced, uncomputable = one_at_a_time_slice(sweep, "ranking", k=1)
+
+    assert len(sliced) == 2
+    assert uncomputable == []
+
+
+def test_a_screened_sweep_says_so_rather_than_implying_a_complete_product():
+    """A decomposition over a screened design must not read like one over everything.
+
+    Modrák (arXiv:2607.14623) argues a multiverse invites abdication of responsibility, and that
+    its size is a weakness rather than an achievement. The honest version of a smaller multiverse
+    says which choices were left out of it and what that costs -- here, that a pair interacting
+    without either mattering alone would not have been seen.
+    """
+    from beacon.agent.verify import VerifiedRun
+    from beacon.stages.contracts import Sensitivity
+
+    run = VerifiedRun(
+        sensitivity=Sensitivity(noise_floor=0.5),
+        decisions=[],
+        consequences={},
+        robust_core=["a"],
+        contested=[],
+        findings=[],
+        k=1,
+        floor_measured=True,
+        failed_configurations=0,
+        units_seen=["a"],
+        selection_frequency={"a": 1.0},
+        configurations=3,
+        screened_out=["c0", "c1"],
+    )
+
+    text = summarise(run)
+
+    assert "screened out" in text
+    assert "c0, c1" in text
+    assert "interaction" in text
+
+
+# -- resolution: does the score actually distinguish the things it ranks? --------------------
+
+
+def _ranking(scores):
+    import pandas as pd
+
+    return pd.DataFrame(
+        {"unit": [f"u{i}" for i in range(len(scores))], "score": list(scores)}
+    ).sort_values("score", ascending=False)
+
+
+def test_a_ranking_with_far_fewer_scores_than_units_says_so():
+    """115 Butte County schools carried 36 distinct scores: a tract ranking with facility names.
+
+    Every school in a tract inherits that tract's hazard value, so the result separates them into
+    as many groups as there are tracts, not as many places as there are schools.
+    """
+    from beacon.agent.verify import resolution_findings
+
+    findings = resolution_findings(_ranking([1.0, 1.0, 1.0, 2.0, 2.0, 2.0]), k=2, unit_word="schools")
+
+    assert any("distinct scores" in f.message for f in findings)
+    assert any("schools" in f.message for f in findings)
+
+
+def test_a_tie_across_the_priority_cut_is_blocking():
+    """Membership decided by sort order rather than by the data is not a ranking.
+
+    Ranks 19-22 of that run were four schools tied to the sixteenth decimal place in one tract.
+    Two were inside the delivered top twenty and two were not. The robust core and every
+    selection frequency inherit that.
+    """
+    from beacon.agent.verify import resolution_findings
+
+    findings = resolution_findings(_ranking([5.0, 4.0, 4.0, 4.0, 1.0]), k=2, unit_word="schools")
+
+    blocking = [f for f in findings if f.severity == "blocking"]
+    assert blocking, "a tie spanning the cut must block"
+    assert "sort order" in blocking[0].message
+
+
+def test_a_ranking_that_genuinely_separates_its_units_is_not_flagged():
+    """Check the checker: distinct scores and a clean cut produce nothing."""
+    from beacon.agent.verify import resolution_findings
+
+    assert resolution_findings(_ranking([5.0, 4.0, 3.0, 2.0, 1.0]), k=2, unit_word="tracts") == []
+
+
+def test_resolution_findings_tolerate_a_missing_ranking():
+    """verify() is called from paths that have no ranking to hand; it must not crash."""
+    from beacon.agent.verify import resolution_findings
+
+    assert resolution_findings(None, k=20) == []

@@ -1,0 +1,147 @@
+"""The exact variance decomposition, checked against cases with known closed-form answers.
+
+The design is a complete Cartesian product of categorical factors, so the Sobol indices are
+exact rather than estimated. That means these tests can assert equality rather than a
+tolerance, and any drift is a real defect rather than sampling noise.
+"""
+
+from __future__ import annotations
+
+import itertools
+
+import numpy as np
+import pytest
+
+from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+from beacon.stages.s07_measure import (
+    exact_sobol_indices,
+    jaccard_shift,
+    membership_matrix,
+    noise_floor,
+)
+from beacon.stages import s07_measure
+
+
+def _indices(fn, levels):
+    design = [list(c) for c in itertools.product(*levels)]
+    outcomes = np.array([[float(fn(*row))] for row in design])
+    effects = exact_sobol_indices(design, outcomes, [f"X{i + 1}" for i in range(len(levels))])
+    return {e.choice: (e.first_order, e.total_effect) for e in effects}
+
+
+def test_single_driver_takes_all_the_variance():
+    """If a factor that solely determines the outcome did not score 1.0, the decomposition
+    would understate every real effect."""
+    got = _indices(lambda a, b: a, [[0, 1], [0, 1]])
+    assert got["X1"] == pytest.approx((1.0, 1.0))
+    assert got["X2"] == pytest.approx((0.0, 0.0))
+
+
+def test_pure_interaction_is_invisible_first_order_and_total_at_one():
+    """The reason this stage exists. Under exclusive-or neither factor moves the outcome on
+    its own, so a one-at-a-time analysis reports both as harmless, while together they decide
+    it completely. First-order must be 0 and total-effect must be 1; if this ever regresses,
+    the audit silently reverts to the method it was built to replace."""
+    got = _indices(lambda a, b: a ^ b, [[0, 1], [0, 1]])
+    assert got["X1"] == pytest.approx((0.0, 1.0))
+    assert got["X2"] == pytest.approx((0.0, 1.0))
+
+
+def test_additive_factors_have_no_interaction_gap():
+    """With no interaction, first-order and total-effect must coincide and the first-order
+    shares must sum to one. A gap here would invent interactions that do not exist."""
+    got = _indices(lambda a, b: a + b, [[0, 1], [0, 1]])
+    assert got["X1"] == pytest.approx((0.5, 0.5))
+    assert got["X2"] == pytest.approx((0.5, 0.5))
+    assert got["X1"][0] + got["X2"][0] == pytest.approx(1.0)
+
+
+def test_an_inert_factor_scores_zero_on_both():
+    """A choice nothing depends on must be reported as harmless, or the routing gate would
+    escalate decisions that do not need a person."""
+    got = _indices(lambda a, b, c: a, [[0, 1], [0, 1, 2], [0, 1]])
+    assert got["X2"] == pytest.approx((0.0, 0.0))
+    assert got["X3"] == pytest.approx((0.0, 0.0))
+
+
+def test_a_constant_outcome_yields_no_effects():
+    """Zero total variance must not divide by zero or manufacture an effect."""
+    got = _indices(lambda a, b: 1, [[0, 1], [0, 1]])
+    assert got["X1"] == pytest.approx((0.0, 0.0))
+
+
+def test_design_and_outcome_length_mismatch_raises():
+    """The decomposition is only exact over a complete product. Accepting a partial design
+    would return numbers that look exact and are not."""
+    with pytest.raises(ValueError, match="only exact when every configuration"):
+        exact_sobol_indices([[0], [1]], np.zeros((3, 1)), ["X1"])
+
+
+def test_units_that_never_move_do_not_dilute_the_result():
+    """Weighting by each unit's own variance is what keeps the indices interpretable. A plain
+    average over units would be dominated by the many tracts nobody was ever going to act on,
+    dragging every index toward zero."""
+    design = [[a] for a in (0, 1)]
+    # unit 0 is decided by the factor; units 1 and 2 are always selected and never move.
+    outcomes = np.array([[0.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
+    effects = exact_sobol_indices(design, outcomes, ["X1"])
+    assert effects[0].first_order == pytest.approx(1.0)
+
+
+def test_dict_valued_levels_group_correctly():
+    """Weightings are recorded as dicts, which are unhashable. If they failed to group, every
+    configuration would look distinct and the factor would appear to explain everything."""
+    design = [[{"a": w}] for w in (0.1, 0.1, 0.9, 0.9)]
+    outcomes = np.array([[0.0], [0.0], [1.0], [1.0]])
+    effects = exact_sobol_indices(design, outcomes, ["weights"])
+    assert effects[0].first_order == pytest.approx(1.0)
+
+
+def test_membership_matrix_shape_and_content():
+    """Selections become the outcome matrix. A wrong orientation here would decompose the
+    variance across units instead of across configurations."""
+    matrix, units = membership_matrix([{"a", "b"}, {"b", "c"}])
+    assert units == ["a", "b", "c"]
+    assert matrix.shape == (2, 3)
+    assert matrix[0].tolist() == [1.0, 1.0, 0.0]
+
+
+def test_run_enumerates_the_full_product_and_records_effects_on_choices():
+    """run() must enumerate taken plus alternatives for every choice. Missing a level makes
+    the design incomplete and the indices only approximate, with nothing saying so."""
+    choices = [
+        Choice(stage="t", name="a", taken=0, alternatives=[1], kind=ChoiceKind.TECHNICAL,
+               settled_by=Settlement.DEFAULT, rationale="test"),
+        Choice(stage="t", name="b", taken=0, alternatives=[1], kind=ChoiceKind.TECHNICAL,
+               settled_by=Settlement.DEFAULT, rationale="test"),
+    ]
+    seen = []
+
+    def score(config):
+        seen.append(config)
+        return {"unit"} if config["a"] ^ config["b"] else set()
+
+    manifest = Manifest(prompt="test")
+    result = s07_measure.run(score, choices, manifest=manifest)
+    assert len(seen) == 4
+    assert result.converged is True
+    assert result.noise_floor == 0.0
+    assert {e.choice: round(e.total_effect, 6) for e in result.effects} == {"a": 1.0, "b": 1.0}
+    assert choices[0].total_effect == pytest.approx(1.0)
+    assert any("no noise floor was computed" in n for n in manifest.notes)
+
+
+def test_noise_floor_of_a_stable_resampler_is_zero():
+    """If perturbing the inputs never moved the answer, every effect would clear the floor
+    and the gate would escalate everything."""
+    base = [f"t{i}" for i in range(14)]
+    out = noise_floor(base, lambda i: base, draws=50)
+    assert out["floor"] == 0.0
+    assert out["identical_share"] == 1.0
+
+
+def test_jaccard_shift_matches_the_closed_form():
+    """shift = 2c/(k+c) for equal-size sets differing in c members."""
+    a = [f"t{i}" for i in range(20)]
+    b = a[:19] + ["x"]
+    assert jaccard_shift(a, b) == pytest.approx(2 / 21)

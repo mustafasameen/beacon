@@ -1,0 +1,154 @@
+# BEACON
+
+A geospatial agent for natural-hazard risk analysis.
+
+BEACON takes a plain-language question about disaster risk, fetches the data it needs live from
+open government APIs, and returns a **priority set**: which places or assets should be acted on
+first. Alongside that set it reports something most analyses leave implicit, which is **how much of
+the answer was decided by the evidence and how much by a choice the system made**.
+
+## The idea
+
+Building a risk assessment involves dozens of small decisions that nobody writes down. Which flood
+depth counts as inundation. Whether a hazard raster is reduced to a mean or a maximum over each
+neighbourhood. Which facilities count as critical. What "vulnerable" means. Each of these is
+defensible, each one moves the answer, and a system that silently picks one presents a contestable
+result as a settled one.
+
+BEACON records every such decision along with the alternatives it did not take, then measures how
+far the priority set moves when they are varied. Three things follow from that measurement.
+
+**The threshold is measured, not assumed.** Before any effect can be called an effect, the system
+establishes a noise floor by resampling the input data within its own published margins of error
+and recording how much the answer moves with no analytic choice changed. American Community Survey
+estimates carry large margins at tract level, so this floor is usually not small. An effect that
+does not clear it has not been shown to be an effect.
+
+**Choices are varied together, not one at a time.** Varying one input at a time recovers only the
+first-order term, so a choice that looks harmless alone and matters in combination is reported as
+harmless. BEACON reports both a first-order and a total-effect index per choice, and the gap
+between them is the interaction that one-at-a-time analysis cannot see.
+
+**What no measurement can settle is escalated.** Some choices are technical disagreements that
+evidence can in principle resolve. Others encode a position about what matters, such as weighting
+immediate life safety against long-term recovery, and no amount of measurement resolves those. The
+system routes each choice accordingly: settle it, report a range across the alternatives, or put it
+to a person.
+
+The deliverable is therefore not a single ranked map. It is a result under each competing
+definition, the core that survives all of them, and a plain statement of what was decided by whom.
+
+## Install
+
+```bash
+git clone https://github.com/mustafasameen/beacon.git
+cd beacon
+python3 -m pip install -e ".[dev]"
+```
+
+Requires Python 3.10 or newer. A free [Census API key](https://api.census.gov/data/key_signup.html)
+in `CENSUS_API_KEY` unlocks demographic sources; without it the run proceeds and says what it could
+not fetch.
+
+`beacon run` drives the agent, so it needs `ANTHROPIC_API_KEY` set. The other commands do not.
+
+```bash
+beacon sources          # what data sources are registered
+beacon check            # probe every source for liveness
+beacon run "assess flood risk to hospitals in Harris County, Texas"
+```
+
+## How it runs
+
+![BEACON architecture](docs/figure1-architecture.svg)
+
+The agent holds nine tools; the five that define how it works are drawn above. It reads a source's
+handbook before spending a call on it, records each judgement call with the alternatives it
+rejected, and runs its own code in a sandbox that the fetched data enters and the model's context
+does not. Nothing it holds can reach the check: the replay, the variance decomposition and the
+gate run outside the loop, on the record the agent leaves behind.
+
+BEACON is an agent with a tool belt, not a fixed sequence. Given a request it resolves the region,
+reads the handbook for each registered source, declares the judgement calls the request leaves
+open and puts them to a person, then **writes and executes its own analysis** in a sandbox. What
+it ranks follows from what was asked: census tracts, hospitals, schools, shelters, road segments.
+
+| | |
+|---|---|
+| **Ask before computing** | The agent declares its open questions and cannot run analysis code until they have been put to a person. A question is asked in plain words, with the alternatives, before the agent reveals which it would pick |
+| **Bind every judgement call** | A decision recorded with alternatives must be read by the analysis through `beacon_ws.choice`. Code that hard-codes an answer is refused, because an answer that cannot be varied drops silently out of the uncertainty that gets reported |
+| **Replay under every alternative** | The same code is re-executed across the combinations of those choices. Where the full product is too large, choices are screened one at a time first and the complete product is taken over the ones that move the answer |
+| **Grade against measured noise** | Effects are compared against the movement produced by resampling the input data inside its own published margins. An effect smaller than that has not been shown to be an effect |
+| **Check independently** | A critic reads the run record and the outputs rather than the reasoning that produced them, and reports what it finds — including choices the analysis never read, and ties that the priority-set cutoff split arbitrarily |
+
+The same analysis also exists as an eleven-stage deterministic pipeline. The stages live in
+`beacon.stages`, and the agent reuses several of them as tools -- region alignment, the exact
+variance decomposition, the critic and the routing gate. `beacon.pipeline` wires them as a fixed
+sequence and passes its own tests. It is kept as a reference to compare an agent-composed answer
+against: the same question, answered without an agent choosing the path. It is not the entry
+point -- `beacon run` and both UIs drive the agent.
+
+## Data
+
+Every source is fetched live at run time from an open API. A cached copy is a fallback for when an
+endpoint fails and is always labelled as such in the run record, because a result computed from
+cached data is a different result. No paid or key-gated service is on the critical path.
+
+Two rules are enforced in code rather than by reviewers.
+
+**Bodies are validated, not status codes.** Several public endpoints answer an unauthenticated or
+malformed request with HTTP 200 and an HTML error page. Four of the endpoints registered here
+behave that way. A check that reads only the status code records all four as successes and the
+pipeline then computes on nothing, so every fetch asserts that the parsed body is the type the
+source promised.
+
+**Metric operations require a metric frame.** Area, length, distance and buffer are meaningless in
+a degree-based coordinate system, and computing them anyway returns a plausible number rather than
+an error. Every such operation goes through a guard that raises unless the frame supports it.
+
+## Layout
+
+```
+src/beacon/
+  agent/           the agent: its loop, tool belt, sandboxed workspace,
+                   replay-under-alternatives, verification and reporting
+  sources/         one module per open-data source, registered by name.
+                   Each carries a handbook: how to ask, what comes back,
+                   and what it does not contain
+  spatial/         coordinate-system discipline and spatial joins
+  measure/         the measured noise floor and its validity gate
+  hitl/            the human checkpoints and how a question is put
+  sandbox/         kernel-enforced isolation for generated code
+  stages/          contracts, region alignment, variance decomposition,
+                   critic and gate -- reused by the agent as tools
+  analysis/        the trade-off frontier and what stays stable across it
+  ui/              a conversational view (Chainlit) and a run view (Streamlit)
+  manifest.py      the run record: every fetch attempted, every choice made,
+                   and the alternatives each choice did not take
+  pipeline.py      the same stages wired by hand as a fixed sequence
+  probe.py         endpoint liveness, shared by `beacon check` and the script
+  errors.py        the exception hierarchy; the system fails closed
+  cli.py           command-line entry point
+```
+
+## Extending it
+
+A data source is one module under `src/beacon/sources/`, subclassing `Source` or
+`ArcGISFeatureSource` and registered by name with `@register`. Alongside the endpoint it carries a
+**handbook**: a `PARAMETERS` mapping naming exactly the arguments the source reads, and a docstring
+saying what comes back and — as importantly — what does not. The agent reads that handbook before
+it fetches, so anything the handbook omits it has to rediscover from the data. Two examples of why
+that matters:
+
+- `cms_hospitals` publishes facility records with **no coordinates**, and its docstring says so.
+  An agent that cannot read that spends tool calls discovering it from the payload instead.
+- FEMA's facility layers use `-1` and `-2` for an unknown count. Multiplying a hazard score by one
+  produces negative risk, which sorts to the bottom of a ranking. The handbook says to treat a
+  negative count as missing.
+
+`tests/test_sources.py` enforces the contract: every registered source must declare exactly the
+parameters its `build_request` reads, checked against the source text rather than trusted.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

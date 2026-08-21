@@ -1,0 +1,554 @@
+"""Stage 8 · CRITIC: check a completed run against its own manifest and outputs.
+
+Independence is the point. A critic that shares the producing agent's context inherits its
+mistakes, so this stage reads only the manifest and the pipeline's own output objects, never
+the reasoning that produced them, and reports what it finds as :class:`Finding` objects
+rather than raising.
+
+The failures worth catching all have the same shape: they produce a plausible number rather
+than an error. Nothing below calls a model and nothing makes a network request; every check
+is a deterministic function of what the run already recorded or produced.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pandas as pd
+
+from beacon.manifest import ChoiceKind, Manifest
+from beacon.spatial.crs import GEOGRAPHIC_EPSG, MERCATOR_EPSG, describe_crs
+from beacon.stages.contracts import Analysis, Finding, Sensitivity, State
+
+#: This stage's name, recorded on every finding it produces.
+STAGE = "s08_critic"
+
+#: CDC's SVI, and several other federal sources, ship these in place of a value the source
+#: could not compute. Read as an ordinary number, -999 is a legitimate-looking extreme value.
+_SENTINELS = (-999, -9999, -99999)
+
+#: Substrings that mark a column as documented, by its own name, to hold a share or a
+#: percentile rather than an arbitrary count.
+_SHARE_LIKE_KEYWORDS = ("pct", "percentile", "share", "proportion")
+
+#: Sort key for :func:`run`'s output: blocking first, then warning, then note.
+_SEVERITY_ORDER = {"blocking": 0, "warning": 1, "note": 2}
+
+
+def run(
+    manifest: Manifest,
+    state: State | None = None,
+    analysis: Analysis | None = None,
+    sensitivity: Sensitivity | None = None,
+) -> list[Finding]:
+    """Check a completed run against its own manifest and outputs.
+
+    Every argument but ``manifest`` is optional so this stage can run as soon as the
+    manifest exists and check progressively more of the run as later stages complete. The
+    returned findings are ordered most severe first (blocking, then warning, then note);
+    within one severity, findings appear in the order their checks ran below.
+    """
+    findings: list[Finding] = []
+
+    findings.extend(_check_required_sources(manifest))
+    findings.extend(_check_cache(manifest))
+    findings.extend(_check_choice_alternatives(manifest))
+    findings.extend(_check_defaulted_choices(manifest))
+    findings.extend(_check_fast_fetches(manifest))
+    findings.extend(_check_retry_storms(manifest))
+
+    if state is not None:
+        findings.extend(_check_geographic_crs(state))
+        findings.extend(_check_mercator_crs(state))
+        findings.extend(_check_layer_crs_agreement(state))
+        findings.extend(_check_row_counts(state))
+        findings.extend(_check_sentinel_values(state))
+        findings.extend(_check_implausible_ranges(state))
+
+    if analysis is not None:
+        findings.extend(_check_empty_robust_core(analysis))
+
+    if sensitivity is not None:
+        findings.extend(_check_effects_below_floor(sensitivity))
+        findings.extend(_check_zero_floor(sensitivity))
+        findings.extend(_check_convergence(sensitivity))
+
+    findings.sort(key=lambda finding: _SEVERITY_ORDER[finding.severity])
+    return findings
+
+
+# --------------------------------------------------------------------------------------
+# Provenance checks: from the manifest alone
+# --------------------------------------------------------------------------------------
+
+
+def _check_required_sources(manifest: Manifest) -> list[Finding]:
+    """Flag every required source that did not arrive.
+
+    ``Manifest.require_complete`` already refuses to treat a run with a missing required
+    source as whole. This check makes the same refusal visible on the finding list itself,
+    before anything downstream reaches the point of calling that method.
+    """
+    return [
+        Finding(
+            severity="blocking",
+            stage=STAGE,
+            message=(
+                f"required source '{fetch.source}' did not arrive "
+                f"({fetch.error or 'no error recorded'})"
+            ),
+            remedy=f"acquire '{fetch.source}' successfully, or mark it optional or recovered",
+        )
+        for fetch in manifest.failures
+    ]
+
+
+def _check_cache(manifest: Manifest) -> list[Finding]:
+    """Warn when the run's successful fetches rest on cached rather than live data.
+
+    A cached response can lag the source it stands in for. A result built on it is a
+    different result from one built on a fresh fetch, even though the two look identical
+    from the manifest's ``ok`` field alone.
+    """
+    cached = sorted(
+        {fetch.source for fetch in manifest.fetches if fetch.ok and fetch.from_cache}
+    )
+    if not cached:
+        return []
+    return [
+        Finding(
+            severity="warning",
+            stage=STAGE,
+            message=f"result rests on cached data for: {', '.join(cached)}",
+            remedy="re-run with the cache disabled, or confirm the cached copies are current",
+        )
+    ]
+
+
+def _check_choice_alternatives(manifest: Manifest) -> list[Finding]:
+    """Flag any recorded choice with no alternatives.
+
+    ``Choice.__post_init__`` already refuses to construct a choice this way, so one that
+    reaches the critic with no alternatives was built by another route: direct field
+    assignment, deserialisation, or a ``dataclasses.replace`` call. However it got here, its
+    alternatives are what the sensitivity stage varies, so a choice with none is invisible
+    to it.
+    """
+    findings = []
+    for choice in manifest.choices:
+        if choice.alternatives:
+            continue
+        findings.append(
+            Finding(
+                severity="blocking",
+                stage=STAGE,
+                message=f"choice '{choice.stage}.{choice.name}' has no recorded alternatives",
+                remedy=(
+                    f"record the alternatives considered for '{choice.name}', or remove "
+                    "the choice if none were ever real"
+                ),
+            )
+        )
+    return findings
+
+
+def _check_defaulted_choices(manifest: Manifest) -> list[Finding]:
+    """Surface every choice nothing actually settled.
+
+    A default is silent by construction: the run proceeds normally and nothing about its
+    output shows that a value was picked rather than decided. That silence is worse for a
+    value-laden choice, since this system exists specifically to route those to a person
+    rather than settle them by rule or measurement; a value default means that routing did
+    not happen.
+    """
+    defaulted = manifest.defaulted
+    value_defaults = [c for c in defaulted if c.kind is ChoiceKind.VALUE]
+    other_defaults = [c for c in defaulted if c.kind is not ChoiceKind.VALUE]
+
+    findings = []
+    if other_defaults:
+        names = ", ".join(f"{c.stage}.{c.name}" for c in other_defaults)
+        findings.append(
+            Finding(
+                severity="note",
+                stage=STAGE,
+                message=f"choices settled by default: {names}",
+                remedy="settle these by rule, measurement, or a person instead of a default",
+            )
+        )
+    if value_defaults:
+        names = ", ".join(f"{c.stage}.{c.name}" for c in value_defaults)
+        findings.append(
+            Finding(
+                severity="warning",
+                stage=STAGE,
+                message=(
+                    f"value-laden choices settled by default rather than a person: {names}"
+                ),
+                remedy=(
+                    "route these to a person; a default must not stand in for a value "
+                    "judgement"
+                ),
+            )
+        )
+    return findings
+
+
+def _check_fast_fetches(manifest: Manifest) -> list[Finding]:
+    """Flag a fetch that returned records suspiciously fast.
+
+    A real network fetch that parses and returns a full record set essentially never
+    completes in single-digit milliseconds. A fetch reporting exactly that combination is
+    almost always a cache hit sitting in front of the real source that was never labelled as
+    one, which leaves the manifest's own provenance record wrong about where the data came
+    from.
+    """
+    findings = []
+    for fetch in manifest.fetches:
+        if not fetch.ok or fetch.seconds >= 0.010:
+            continue
+        if not fetch.n_records:
+            continue
+        findings.append(
+            Finding(
+                severity="note",
+                stage=STAGE,
+                message=(
+                    f"'{fetch.source}' returned {fetch.n_records} record(s) in "
+                    f"{fetch.seconds * 1000:.2f} ms, too fast for a real fetch"
+                ),
+                remedy=(
+                    f"confirm whether '{fetch.source}' was served from an unlabelled cache "
+                    "and set from_cache accordingly"
+                ),
+            )
+        )
+    return findings
+
+
+def _check_retry_storms(manifest: Manifest) -> list[Finding]:
+    """Flag a source that needed more than two attempts.
+
+    How often a source had to be retried is itself a measurement of that endpoint's
+    reliability. Collapsing it into a single boolean ``ok`` once the retries eventually
+    succeed discards information that belongs in the paper.
+    """
+    # Aggregated per source, not per fetch. A paged layer makes many requests against one
+    # endpoint, so a per-fetch finding repeats the same message once per page and buries the
+    # findings that need attention. The count is what carries the information anyway.
+    by_source: dict[str, list[int]] = {}
+    for fetch in manifest.fetches:
+        if fetch.attempts > 2:
+            by_source.setdefault(fetch.source, []).append(fetch.attempts)
+    return [
+        Finding(
+            severity="note",
+            stage=STAGE,
+            message=(
+                f"'{source}' needed more than two attempts on {len(attempts)} request(s), "
+                f"up to {max(attempts)}"
+            ),
+            remedy=f"report '{source}' endpoint flakiness in the write-up",
+        )
+        for source, attempts in sorted(by_source.items())
+    ]
+
+
+# --------------------------------------------------------------------------------------
+# Spatial checks: when state is given
+# --------------------------------------------------------------------------------------
+
+
+def _describe(epsg: int) -> str:
+    """Describe an EPSG code, falling back to the bare code if pyproj cannot parse it."""
+    try:
+        return describe_crs(epsg)
+    except Exception:  # noqa: BLE001 - cosmetic only, must never break the critic
+        return f"EPSG:{epsg}"
+
+
+def _check_geographic_crs(state: State) -> list[Finding]:
+    """Flag analysis units held in a geographic (degree-based) CRS.
+
+    Area, length, distance and buffer are meaningless in a geographic CRS, since a degree of
+    longitude is not a fixed distance. Computing them anyway does not raise; it returns a
+    number, and every downstream figure built on it looks fine while being wrong.
+    """
+    if state.epsg is None or state.epsg not in GEOGRAPHIC_EPSG:
+        return []
+    return [
+        Finding(
+            severity="blocking",
+            stage=STAGE,
+            message=f"analysis units are in a geographic CRS ({_describe(state.epsg)})",
+            remedy=(
+                "reproject the state to a projected CRS (a local UTM zone or an "
+                "equal-area system) before any area or distance is computed"
+            ),
+        )
+    ]
+
+
+def _check_mercator_crs(state: State) -> list[Finding]:
+    """Flag analysis units held in Web Mercator.
+
+    Web Mercator is conformal, not equal-area: it preserves shape and inflates area by a
+    factor that grows with latitude. An area computed in it is wrong but looks entirely
+    reasonable, so it is rejected for area work rather than trusted.
+    """
+    if state.epsg is None or state.epsg not in MERCATOR_EPSG:
+        return []
+    return [
+        Finding(
+            severity="blocking",
+            stage=STAGE,
+            message=f"analysis units are in Web Mercator ({_describe(state.epsg)})",
+            remedy="reproject to an equal-area CRS or a local UTM zone before computing area",
+        )
+    ]
+
+
+def _check_layer_crs_agreement(state: State) -> list[Finding]:
+    """Flag any layer whose declared CRS does not match the state's.
+
+    Layers are supposed to reach the state already reprojected into one shared CRS. A layer
+    whose declared EPSG disagrees with the state's was never actually aligned, and combining
+    mismatched frames does not raise: it silently produces geometry that does not spatially
+    correspond to the units it is reported against.
+    """
+    if state.epsg is None:
+        return []
+    findings = []
+    for layer in state.layers.values():
+        if layer.epsg == state.epsg:
+            continue
+        findings.append(
+            Finding(
+                severity="blocking",
+                stage=STAGE,
+                message=(
+                    f"layer '{layer.name}' is EPSG:{layer.epsg}, state is EPSG:{state.epsg}"
+                ),
+                remedy=f"reproject '{layer.name}' into the state's CRS before it is used",
+            )
+        )
+    return findings
+
+
+def _check_row_counts(state: State) -> list[Finding]:
+    """Flag a vector layer whose row count does not match the analysis unit count.
+
+    Every layer is supposed to be reduced onto the analysis units, one row per unit, before
+    it reaches the state. A layer still at a different row count was never actually joined
+    or aggregated onto those units, so anything read off it by position pairs the wrong row
+    with the wrong unit without either side raising an error.
+    """
+    if state.units is None:
+        return []
+    unit_count = len(state.units)
+    findings = []
+    for layer in state.layers.values():
+        if layer.kind != "vector":
+            continue
+        row_count = len(layer.data)
+        if row_count == unit_count:
+            continue
+        findings.append(
+            Finding(
+                severity="blocking",
+                stage=STAGE,
+                message=(
+                    f"layer '{layer.name}' has {row_count} row(s), "
+                    f"the analysis has {unit_count} unit(s)"
+                ),
+                remedy=(
+                    f"reduce '{layer.name}' onto the analysis units (zonal statistic, join, "
+                    "or areal interpolation) before it enters the state"
+                ),
+            )
+        )
+    return findings
+
+
+def _is_numeric_column(series: Any) -> bool:
+    """True for a plain numeric column; false for geometry, text, and boolean columns."""
+    return pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series)
+
+
+def _geometry_column_names(units: Any) -> set[str]:
+    """The active geometry column's name, if ``units`` is a GeoDataFrame; empty otherwise."""
+    try:
+        return {units.geometry.name}
+    except Exception:  # noqa: BLE001 - units may be a plain DataFrame with no geometry
+        return set()
+
+
+def _check_sentinel_values(state: State) -> list[Finding]:
+    """Scan the analysis units for CDC-style sentinel values left unhandled.
+
+    CDC ships -999 in its Social Vulnerability Index for a tract it could not compute a
+    value for. Left unmasked, -999 reads as a legitimate extreme value and pulls any mean,
+    rank, or quantile computed over the column toward a number that was never a measurement.
+    """
+    if state.units is None:
+        return []
+    units = state.units
+    geometry_columns = _geometry_column_names(units)
+    findings = []
+    for column in units.columns:
+        if column in geometry_columns:
+            continue
+        series = units[column]
+        if not _is_numeric_column(series):
+            continue
+        count = int(series.isin(_SENTINELS).sum())
+        if not count:
+            continue
+        sentinel_list = ", ".join(str(s) for s in _SENTINELS)
+        findings.append(
+            Finding(
+                severity="blocking",
+                stage=STAGE,
+                message=f"column '{column}' has {count} sentinel value(s) ({sentinel_list})",
+                remedy=f"mask or drop the sentinel rows in '{column}' before it is aggregated",
+            )
+        )
+    return findings
+
+
+def _check_implausible_ranges(state: State) -> list[Finding]:
+    """Flag a share- or percentile-named column holding values outside its plausible range.
+
+    A column named for a share or a percentile is documented, by its own name, to live in
+    [0, 1] or [0, 100]. A value outside both usually means a unit mismatch, most often a raw
+    count surviving where a rate was expected, and the mismatched column still looks like
+    ordinary data because nothing about a large number is invalid on its own.
+    """
+    if state.units is None:
+        return []
+    units = state.units
+    geometry_columns = _geometry_column_names(units)
+    findings = []
+    for column in units.columns:
+        if column in geometry_columns:
+            continue
+        name = str(column).lower()
+        if not any(keyword in name for keyword in _SHARE_LIKE_KEYWORDS):
+            continue
+        series = units[column]
+        if not _is_numeric_column(series):
+            continue
+        values = series.dropna()
+        if values.empty:
+            continue
+        col_min, col_max = values.min(), values.max()
+        if col_min >= 0 and col_max <= 100:
+            continue
+        findings.append(
+            Finding(
+                severity="warning",
+                stage=STAGE,
+                message=(
+                    f"column '{column}' looks like a share or percentile but ranges "
+                    f"[{col_min}, {col_max}], outside 0-1 and 0-100"
+                ),
+                remedy=(
+                    f"check the units of '{column}'; it may need rescaling or a sentinel mask"
+                ),
+            )
+        )
+    return findings
+
+
+# --------------------------------------------------------------------------------------
+# Result checks: when analysis or sensitivity is given
+# --------------------------------------------------------------------------------------
+
+
+def _check_empty_robust_core(analysis: Analysis) -> list[Finding]:
+    """Note when no unit survives every definition, without treating it as an error.
+
+    An empty robust core is not a bug in whatever called this stage; it is the finding. It
+    means the rankings disagree completely across every definition carried forward. Treating
+    it as an error rather than a result would suppress that disagreement instead of reporting
+    it.
+    """
+    if analysis.robust_core:
+        return []
+    return [
+        Finding(
+            severity="note",
+            stage=STAGE,
+            message="no unit is in the top-k of every definition; the robust core is empty",
+            remedy=(
+                "report the per-definition rankings alongside the empty core rather than "
+                "treating this as an error"
+            ),
+        )
+    ]
+
+
+def _check_effects_below_floor(sensitivity: Sensitivity) -> list[Finding]:
+    """Note when a reported effect does not clear the run's own noise floor.
+
+    ``noise_floor`` is the movement produced by resampling the input data within its own
+    published margin of error, with no analytic choice changed. An effect at or below that
+    floor has not been distinguished from noise, so reporting it as a finding about which
+    choices matter overstates what the measurement actually showed.
+    """
+    below = [e for e in sensitivity.effects if e.total_effect <= sensitivity.noise_floor]
+    if not below:
+        return []
+    names = ", ".join(effect.choice for effect in below)
+    return [
+        Finding(
+            severity="note",
+            stage=STAGE,
+            message=(
+                f"effects at or below the noise floor ({sensitivity.noise_floor}): {names}"
+            ),
+            remedy=(
+                "report these choices as not distinguishable from resampling noise, rather "
+                "than as findings"
+            ),
+        )
+    ]
+
+
+def _check_zero_floor(sensitivity: Sensitivity) -> list[Finding]:
+    """Warn when the noise floor is exactly zero.
+
+    A floor of zero almost always means the resampling used to measure it did not run,
+    rather than that the input data carries no uncertainty at all. Reading an unmeasured
+    floor as a small one lets every nonzero effect look significant by comparison to a
+    number that was never actually computed.
+    """
+    if sensitivity.noise_floor != 0:
+        return []
+    return [
+        Finding(
+            severity="warning",
+            stage=STAGE,
+            message="noise floor is exactly zero",
+            remedy="confirm the resampling that measures the noise floor actually ran",
+        )
+    ]
+
+
+def _check_convergence(sensitivity: Sensitivity) -> list[Finding]:
+    """Block when the variance decomposition did not converge.
+
+    An unconverged decomposition has not finished separating signal from sampling noise.
+    Its effect sizes are not yet a measurement of which choices matter, and nothing
+    downstream should be allowed to read them as one.
+    """
+    if sensitivity.converged:
+        return []
+    return [
+        Finding(
+            severity="blocking",
+            stage=STAGE,
+            message="sensitivity analysis did not converge",
+            remedy="increase the sample size or iterations until the decomposition converges",
+        )
+    ]

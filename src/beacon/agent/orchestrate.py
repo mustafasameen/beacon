@@ -1,0 +1,698 @@
+"""One prompt in, a graded and reported answer out.
+
+This is the product's entry point. It runs the agent loop, then everything the agent cannot
+reach: it re-executes the analysis under each alternative the agent recorded, measures the noise
+floor for the region the agent resolved, decomposes the variance, routes what a person must
+settle, puts those questions to them, and writes the artefacts.
+
+Order matters in one place. The noise floor is measured **for this run's own region**, not passed
+in. Every routing decision compares a measured effect against it, so a run quoting a floor
+measured somewhere else is reporting a threshold it did not establish. It is measured after the
+sweep rather than before because the sweep is what fails fast: a run whose analysis cannot be
+replayed has nothing to compare against a floor, and spending a thousand resampling draws to
+discover that would be waste.
+
+Design lineage: The entry point. Runs the agent, then stages 7-10 around it.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from urllib.parse import unquote
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from beacon.agent.analyst import result_meta_of, AnalystRun, run_analyst
+from beacon.agent.replay import Sweep, choices_from, sweep as run_sweep
+from beacon.agent.runtime import AgentRuntime
+from beacon.agent.verify import VerifiedRun, verify
+from beacon.agent.workspace import Workspace
+from beacon.errors import BeaconError
+from beacon.manifest import Manifest, Settlement
+from beacon.measure.noise_floor import measure_floor
+from beacon.sandbox import ExecutionSandbox
+
+STAGE = "orchestrate"
+
+#: Matches the five-digit state-plus-county FIPS code inside a filter the agent wrote, so the
+#: noise floor can be measured for the county the run actually analysed. Reading it back out of
+#: the agent's own query rather than asking for it separately keeps the two from disagreeing:
+#: whatever the analysis was filtered to is what the floor is measured on.
+#:
+#: Applied to the percent-decoded URL. Encoded, a quoted code arrives as ``%2748201%27`` and the
+#: digits run together with the escape sequences into ``2748201``, which no five-digit boundary
+#: match can find -- the county silently becomes unrecoverable and the run loses its floor.
+_FIPS_IN_FILTER = re.compile(r"\b(\d{5})\b")
+
+#: The county the ``resolve_region`` tool recorded on the manifest. Read in preference to the
+#: fetch records, which hold each service's endpoint without its query string and therefore do
+#: not carry the filter the agent applied.
+_FIPS_IN_NOTE = re.compile(r"fips=(\d{5})")
+
+
+class NoRegionResolved(BeaconError):
+    """No county FIPS code could be recovered from what the agent actually fetched."""
+
+
+@dataclass
+class FullRun:
+    """Everything one prompt produced: the analysis, the sweep over it, and the grading."""
+
+    analyst: AnalystRun
+    sweep: Sweep
+    verified: VerifiedRun
+    manifest: Manifest
+    workspace: Workspace
+    analysis_code: str
+    floor_detail: dict[str, Any] | None = None
+
+
+def region_fips_from(manifest: Manifest) -> str:
+    """Recover the county FIPS code this run analysed, from its own recorded fetches.
+
+    Taken from the fetch records rather than from the frame, because the fetch is what actually
+    happened. An agent that resolved one county and then filtered on another would produce a
+    manifest whose frame and whose data disagree, and the number that matters for a noise floor
+    is the one the data was filtered by.
+    """
+    for note in manifest.notes:
+        match = _FIPS_IN_NOTE.search(str(note))
+        if match:
+            return match.group(1)
+    # Fall back to the fetch records for a manifest written before regions were noted.
+    for fetch in manifest.fetches:
+        match = _FIPS_IN_FILTER.search(unquote(str(getattr(fetch, "url", "") or "")))
+        if match:
+            return match.group(1)
+    raise NoRegionResolved(
+        f"{STAGE}: no five-digit county FIPS code appears in any of this run's "
+        f"{len(manifest.fetches)} fetch record(s), so the region it analysed cannot be "
+        "recovered and a noise floor cannot be measured for it. The floor is what every "
+        "routing decision is compared against; without one, effects would be compared against "
+        "zero and every non-zero effect would read as significant."
+    )
+
+
+def measure_floor_for(
+    manifest: Manifest, *, k: int, draws: int
+) -> tuple[float | None, dict[str, Any] | None]:
+    """Measure this run's own noise floor, or report why it could not be.
+
+    Returns ``(None, None)`` rather than raising when the measurement is unavailable -- an
+    unreachable service, or a reconstruction that fails the validity gate. A run without a floor
+    is still worth reporting; a run that silently substituted a plausible-looking floor is not,
+    which is why the caller is handed the absence rather than a default.
+    """
+    try:
+        fips = region_fips_from(manifest)
+    except NoRegionResolved as exc:
+        manifest.note(f"noise floor not measured: {exc}"[:400])
+        return None, None
+    try:
+        detail = measure_floor(fips, k=k, draws=draws, manifest=manifest)
+    except Exception as exc:  # noqa: BLE001 -- absence is reportable, not fatal
+        # Say why. An earlier version swallowed this, and a run then reported a floor of zero
+        # with no indication whether the service was down, the validity gate had failed, or the
+        # county was never recovered -- three different problems with three different fixes.
+        manifest.note(
+            f"noise floor not measured for {fips}: {type(exc).__name__}: {exc}"[:400]
+        )
+        return None, None
+    return float(detail["floor"]), detail
+
+
+def run_everything(
+    *,
+    prompt: str,
+    runtime: AgentRuntime,
+    workspace: Workspace,
+    sandbox: ExecutionSandbox,
+    manifest: Manifest | None = None,
+    k: int = 20,
+    floor_draws: int = 400,
+    max_configurations: int = 400,
+    measure_noise_floor: bool = True,
+    answerer: Any = None,
+    on_sweep_progress: Any = None,
+) -> FullRun:
+    """Run the agent, replay it under its own alternatives, grade the result.
+
+    ``floor_draws`` is smaller than the thousand a standalone measurement uses. The floor is a
+    distribution summary and its point estimate is stable well before then; the cost of a draw is
+    a full recomputation of the index, and a run that takes an extra ten minutes to sharpen a
+    threshold's third decimal place is not a better run.
+
+    ``answerer`` is passed straight through to :func:`~beacon.agent.analyst.run_analyst`, which
+    passes it straight through to ``ask_person`` (see :mod:`beacon.agent.toolbelt`). Before this
+    parameter existed, nothing calling this entry point could ever answer a mid-run question --
+    ``run_analyst`` would be called with the default ``answerer=None``, so every ask_person call
+    would go unanswered regardless of whether a live caller was watching. A caller with no person
+    to ask (a batch job, most tests) leaves this at ``None`` and gets exactly the old behaviour.
+    """
+    manifest = manifest or Manifest(run_id="beacon", prompt=prompt)
+
+    analyst = run_analyst(
+        prompt=prompt,
+        runtime=runtime,
+        manifest=manifest,
+        workspace=workspace,
+        sandbox=sandbox,
+        answerer=answerer,
+    )
+
+    code = _last_successful_code(analyst)
+    choices = choices_from(manifest, stage="analyst")
+    sweep = run_sweep(
+        sandbox=sandbox,
+        workspace=workspace,
+        code=code,
+        choices=choices,
+        max_configurations=max_configurations,
+        on_progress=on_sweep_progress,
+    )
+
+    floor: float | None = None
+    detail: dict[str, Any] | None = None
+    if measure_noise_floor:
+        floor, detail = measure_floor_for(manifest, k=k, draws=floor_draws)
+
+    plural = str(dict(analyst.result_meta).get("units") or "units").strip()
+    verified = verify(
+        sweep=sweep,
+        manifest=manifest,
+        k=k,
+        noise_floor=floor,
+        analysis_code=code,
+        ranking=analyst.ranking,
+        unit_word=plural,
+    )
+
+    return FullRun(
+        analyst=analyst,
+        sweep=sweep,
+        verified=verified,
+        manifest=manifest,
+        workspace=workspace,
+        analysis_code=code,
+        floor_detail=detail,
+    )
+
+
+def _code_ran(record: Any) -> bool:
+    """Whether a run_code call's code actually executed, not merely dispatched.
+
+    ``run_code`` reports a sandbox failure as ``{"ok": False, ...}`` in its *return value* and
+    does not raise, so ``record.is_error`` is False for a cell whose code blew up. Reading only
+    ``is_error`` treats a traceback as a success.
+    """
+    if record.is_error:
+        return False
+    output = record.output
+    if isinstance(output, dict):
+        return bool(output.get("ok", True))
+    if isinstance(output, str):
+        # Serialised payload: a failed run carries its own flag and its traceback.
+        return '"ok": false' not in output.lower().replace("'", '"')
+    return True
+
+
+def _last_successful_code(analyst: AnalystRun) -> str:
+    """The code that produced the answer: the analysis to replay.
+
+    Two conditions, and the run that motivated each is different.
+
+    **It must have executed.** ``run_code`` returns a sandbox failure as a value rather than
+    raising, so ``not record.is_error`` is true for a cell that ended in a traceback. A Harris
+    County road-network run replayed a cell calling ``beacon_ws.load_result`` -- a function that
+    does not exist -- and all 729 configurations failed with the same AttributeError, because
+    the cell had "succeeded" by that measure.
+
+    **It must have saved the result.** The agent's later cells are often narration or a summary,
+    and its earlier ones are exploratory -- printing shapes, checking a column. Replaying either
+    varies choices in code that produces no ranking. The cell that calls ``save_result`` is by
+    definition the one that produced the answer being varied.
+    """
+    code = None
+    for record in analyst.result.tool_calls:
+        if record.name != "run_code" or not _code_ran(record):
+            continue
+        candidate = record.input.get("code")
+        if isinstance(candidate, str) and candidate.strip() and "save_result" in candidate:
+            code = candidate
+    if code is None:
+        raise BeaconError(
+            f"{STAGE}: the analyst produced a ranking but no run_code call both executed "
+            "cleanly and saved a result, so there is no analysis to replay and nothing whose "
+            "sensitivity can be measured."
+        )
+    return code
+
+
+def _geometry_for(run: FullRun) -> Any:
+    """The staged layer whose identifiers match what the analysis actually scored, or None.
+
+    Taken from what the agent fetched rather than fetched again here: the geometry the result
+    refers to is already on disk, and re-requesting it would introduce a second vintage and a
+    chance of the map disagreeing with the numbers it draws.
+
+    The identifier column is whatever the analysis declared, not ``GEOID``. This used to look
+    only for GEOID, which was fine while a census tract was the only thing the system could
+    score and silently produced no map for anything else -- a hospital-level result would have
+    come out as a table with no geometry and no explanation of why.
+    """
+    import geopandas as gpd
+
+    unit_column = result_meta_of(run).get("unit_column")
+    if not unit_column:
+        # No default. A missing declaration is a defect in the run, and guessing GEOID here
+        # would silently re-impose census tracts on an analysis that scored something else --
+        # the exact assumption this path was rewritten to remove.
+        return None
+    units = {str(u) for u in run.analyst.ranking["unit"]} if len(run.analyst.ranking) else set()
+
+    # The analysis says where the geometry came from. Searching for it is the fallback, not the
+    # plan: a hospitals run whose units were named by NAME found no matching layer, produced no
+    # priority map, and said nothing -- the only plot was the sweep-frequency one, which needs
+    # no join. A declared layer is checked first and its failure is reported rather than
+    # absorbed into the general search.
+    declared = result_meta_of(run).get("geometry_from")
+    if declared:
+        layer = run.workspace.layers.get(str(declared))
+        if layer is None:
+            run.manifest.note(
+                f"map: the analysis named {declared!r} as the geometry for its units, and no "
+                f"layer of that name is staged. No priority map was drawn."
+            )
+        else:
+            frame = gpd.read_parquet(layer.path)
+            if unit_column not in frame.columns:
+                run.manifest.note(
+                    f"map: layer {declared!r} has no {unit_column!r} column to join the result "
+                    f"on, so no priority map was drawn. It has: {', '.join(frame.columns[:8])}."
+                )
+            elif "geometry" not in frame.columns or not frame.geometry.notna().any():
+                run.manifest.note(
+                    f"map: layer {declared!r} carries no usable geometry, so no priority map "
+                    "was drawn."
+                )
+            else:
+                frame[unit_column] = frame[unit_column].astype(str)
+                return frame[[unit_column, "geometry"]].rename(columns={unit_column: "unit"})
+
+    candidates = [
+        (layer, unit_column)
+        for layer in run.workspace.layers.values()
+        if layer.format == "geoparquet" and unit_column in layer.fields
+    ]
+
+    for layer, column in candidates:
+        frame = gpd.read_parquet(layer.path)
+        if "geometry" not in frame.columns or not frame.geometry.notna().any():
+            continue
+        frame[column] = frame[column].astype(str)
+        # Prefer a layer whose identifiers actually overlap the result. A layer can carry the
+        # right column name and the wrong vintage of it, and a map drawn from that is a map of
+        # somewhere else.
+        if units and not (set(frame[column]) & units):
+            continue
+        return frame[[column, "geometry"]].rename(columns={column: "unit"})
+
+    run.manifest.note(
+        f"map: no staged layer carries both a {unit_column!r} column and geometry matching the "
+        "result, so no priority map was drawn. Pass geometry_from to save_result to name the "
+        "layer the units came from."
+    )
+    return None
+
+
+def _write_map(joined: Any, out: Path, title: str, top_k: int) -> Path | None:
+    """A choropleth of the priority set over the study area.
+
+    Drawn from the joined frame rather than from scores alone so that a tract with no ranking --
+    excluded for suppressed data, say -- is visibly absent rather than silently coloured as if
+    it scored zero.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(8, 8))
+    joined.plot(ax=ax, column="score", cmap="viridis", linewidth=0.1, edgecolor="#ffffff",
+                missing_kwds={"color": "#e6e6e6", "label": "no ranking"}, legend=True)
+    top = joined.nlargest(top_k, "score")
+    top.boundary.plot(ax=ax, color="#c1121f", linewidth=1.1)
+    ax.set_title(f"{title}\ntop {len(top)} outlined", fontsize=11)
+    ax.set_axis_off()
+    fig.tight_layout()
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    return out
+
+
+def _write_frequency_map(
+    joined: Any, out: Path, configurations: int, unit_word: str = "unit"
+) -> Path:
+    """How often each unit is selected, across every configuration of the agent's choices.
+
+    One map for the whole sweep rather than one per configuration. With a hundred-odd
+    configurations a per-configuration gallery is unreadable and an intersection is almost
+    always empty; what a planner can act on is how often a place comes up whatever you assume.
+    A tract selected in nine runs out of ten is a different proposition from one selected in
+    two, and a single choropleth of that frequency says so at a glance.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(8, 8))
+    joined.plot(
+        ax=ax, column="selected_share", cmap="magma_r", linewidth=0.1, edgecolor="#ffffff",
+        vmin=0, vmax=1, legend=True,
+        missing_kwds={"color": "#f0f0f0", "label": "never selected"},
+    )
+    ax.set_title(
+        f"How often each {unit_word} is in the priority set\nacross {configurations} "
+        "configurations of the agent's own choices",
+        fontsize=11,
+    )
+    ax.set_axis_off()
+    fig.tight_layout()
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    return out
+
+
+def _write_alternative_maps(
+    run: FullRun, geometry: Any, directory: Path
+) -> dict[str, Path]:
+    """One map per alternative of each escalated choice: the answer under each position.
+
+    This is what a value-laden question looks like on a wall rather than in a terminal. The
+    weighting between economic loss and social vulnerability is not a fact to be settled by
+    measurement, so showing only the agent's own reading would present one position as the
+    answer. Drawing each one lets a person see what they are choosing between.
+
+    Only escalated choices get this treatment. A choice the gate settled or spanned is one
+    nothing turns on, and a map of it would imply a decision that was not actually open.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    written: dict[str, Path] = {}
+    for decision in run.verified.escalations:
+        consequence = run.verified.consequences.get(decision.choice)
+        if consequence is None:
+            continue
+        options = list(consequence.per_alternative.items())
+        if len(options) < 2:
+            continue
+        fig, axes = plt.subplots(1, len(options), figsize=(6 * len(options), 6.4))
+        axes = axes if hasattr(axes, "__len__") else [axes]
+        for ax, (level, units) in zip(axes, options):
+            selected = set(units)
+            frame = geometry.copy()
+            frame["in_set"] = frame["unit"].isin(selected).astype(int)
+            frame.plot(ax=ax, color="#e9edf2", linewidth=0.08, edgecolor="#ffffff")
+            chosen = frame[frame["in_set"] == 1]
+            if len(chosen):
+                chosen.plot(ax=ax, color="#c1121f", linewidth=0.3, edgecolor="#7a0b16")
+            ax.set_title(f"{decision.choice} = {str(level)[:38]}\n{len(selected)} selected",
+                         fontsize=10)
+            ax.set_axis_off()
+        fig.suptitle(
+            f"What changes if '{decision.choice}' is answered differently", fontsize=12
+        )
+        fig.tight_layout()
+        path = directory / f"alternatives_{_slug(decision.choice)}.png"
+        fig.savefig(path, dpi=140)
+        plt.close(fig)
+        written[f"alternatives:{decision.choice}"] = path
+    return written
+
+
+def _slug(text: str) -> str:
+    return "".join(c if c.isalnum() else "_" for c in str(text))[:48]
+
+
+def _unit_word(run: FullRun) -> str:
+    """What the things being scored are called, in the words the analysis used.
+
+    "1,110 analysis units" is what a system says when it does not know what it counted.
+    """
+    return str(result_meta_of(run).get("units") or "units").strip()
+
+
+def _report(run: FullRun) -> str:
+    """A plain-language account of what the agent did and what the grading found."""
+    v = run.verified
+    lines = [
+        "# BEACON run report",
+        "",
+        f"**Request.** {run.manifest.prompt}",
+        "",
+        f"**What this says.** {result_meta_of(run).get('headline', '').strip()}"
+        if result_meta_of(run).get("headline")
+        else "",
+        "",
+        f"**Result.** {len(run.analyst.ranking)} {_unit_word(run)} ranked by "
+        f"{result_meta_of(run).get('what', 'score')}, in "
+        f"{run.analyst.steps} agent step(s).",
+        "",
+        "## What the agent did",
+        "",
+    ]
+    # A count per kind of work, not a line per call. The previous version printed the raw
+    # sequence -- `resolve_region (ok)`, `list_sources (ok)`, `describe_source (ok)` four times --
+    # which is a trace of the machine rather than an account of the work, and rendered a
+    # deliberate refusal (the preflight gate, the binding gate) as a bare "failed" with no
+    # indication that the run was supposed to do that.
+    from collections import Counter
+
+    tally = Counter(record.name for record in run.analyst.result.tool_calls)
+    refused = Counter(
+        record.name for record in run.analyst.result.tool_calls if record.is_error
+    )
+    for name, phrase in (
+        ("resolve_region", "resolved the region"),
+        ("list_sources", "listed the registered sources"),
+        ("describe_source", "read a source's handbook"),
+        ("fetch", "fetched a source"),
+        ("inspect", "inspected a staged layer"),
+        ("run_code", "wrote and ran analysis code"),
+        ("record_choice", "recorded a judgement call"),
+        ("ask_person", "put a question to a person"),
+        ("declare_open_questions", "declared what the request left open"),
+    ):
+        count = tally.get(name, 0)
+        if not count:
+            continue
+        times = "once" if count == 1 else f"{count} times"
+        note = ""
+        if refused.get(name):
+            note = (
+                f" ({refused[name]} of these was refused by a gate and retried"
+                if refused[name] == 1
+                else f" ({refused[name]} of these were refused by a gate and retried"
+            ) + ", which is the gate working rather than a failure)"
+        lines.append(f"- {phrase}, {times}{note}")
+    lines += ["", "## The choices it made, and what each cost", ""]
+    effects = {e.choice: e for e in v.sensitivity.effects}
+    floor = v.sensitivity.noise_floor
+    lines.append("| choice | taken | total effect | above the noise floor? |")
+    lines.append("|---|---|---|---|")
+    for choice in run.manifest.choices:
+        effect = effects.get(choice.name)
+        value = f"{effect.total_effect:.3f}" if effect else "not measured"
+        above = "yes" if effect and effect.total_effect > floor else "no"
+        lines.append(f"| {choice.name} | {str(choice.taken)[:48]} | {value} | {above} |")
+    lines += [
+        "",
+        f"Noise floor: **{floor:.4f}** "
+        f"({'measured for this county' if v.floor_measured else 'NOT MEASURED; effects are compared against zero'}).",
+        "",
+        "An effect below the floor moved the ranking less than resampling the input data",
+        "within its own published margins does.",
+        "",
+        "## How stable the answer is",
+        "",
+        f"Across {v.configurations} configuration(s) of the agent's own alternatives:",
+        "",
+        f"- {len(v.robust_core)} unit(s) appear in every one",
+        f"- {len(v.selected_at_least(0.9))} appear in at least 90%",
+        f"- {len(v.selected_at_least(0.5))} appear in at least half",
+        f"- {len(v.units_seen)} appear at all",
+    ]
+    if v.failed_configurations:
+        lines.append(f"- {v.failed_configurations} configuration(s) could not be computed")
+    # An output that was expected and not produced has to be said, not left to be noticed by its
+    # absence. The map notes are recorded when a geometry lookup fails; without this they sat in
+    # the manifest while the report listed the files that *were* written and implied that was all
+    # there was.
+    map_notes = [n for n in run.manifest.notes if n.startswith("map:")]
+    if map_notes:
+        lines += ["", "## Outputs that could not be produced", ""]
+        for note in map_notes:
+            lines.append(f"- {note[len('map:'):].strip()}")
+
+    lines += ["", "## What was put to a person, and what they said", ""]
+    # Both routes, not one. A person reaches this system two ways: the agent stops mid-run
+    # through ask_person when the request itself leaves something open (checkpoints 1 and 2,
+    # before anything is measured), and the gate escalates a measured choice afterwards
+    # (checkpoint 3). This section used to read only the gate's escalations, so a run in which
+    # a person answered two questions before any data was fetched reported "Nothing was
+    # escalated" -- which is the evidence for the interactive requirement, saying it did not
+    # happen.
+    answered = [c for c in run.manifest.choices if c.settled_by is Settlement.HUMAN]
+    escalated = list(v.escalations)
+
+    if answered:
+        lines.append(
+            f"A person settled {len(answered)} choice(s) in this run."
+            if len(answered) != 1
+            else "A person settled 1 choice in this run."
+        )
+        lines.append("")
+        for choice in answered:
+            asked = choice.question or choice.name.replace("_", " ")
+            lines.append(f"- **{asked}**")
+            lines.append(f"  - they chose **{choice.taken}**")
+            others = [a for a in choice.alternatives if a != choice.taken]
+            if others:
+                lines.append(f"  - over: {', '.join(str(o) for o in others)}")
+    else:
+        lines.append(
+            "Nobody was asked anything in this run. Either the request left nothing open that "
+            "a measurement could not settle, or nobody was reachable when the agent stopped to "
+            "ask -- the fetch and choice records above say which."
+        )
+
+    unanswered = [d for d in escalated if d.choice not in {c.name for c in answered}]
+    if unanswered:
+        lines += ["", f"{len(unanswered)} further choice(s) were escalated and not answered:", ""]
+        by_name = {c.name: c for c in run.manifest.choices}
+        for decision in unanswered:
+            choice = by_name.get(decision.choice)
+            settled = getattr(getattr(choice, "settled_by", None), "value", "unknown")
+            taken = f"**{choice.taken}**" if choice else "no record"
+            lines.append(f"- **{decision.choice}** -- {decision.basis}")
+            lines.append(f"  - left at {taken}, settled by {settled}")
+
+    # Re-run the critic here rather than reporting the findings verification produced. Those
+    # were computed before anyone was asked, so a report built from them states that a
+    # value-laden choice was settled by default at the same moment the manifest records a
+    # person settling it. A report that contradicts the record it is drawn from is worse than
+    # one that omits the section.
+    from beacon.agent.verify import inert_choices
+    from beacon.stages import s08_critic
+
+    # The critic is re-run so it sees the human's answers (above), but re-running it alone drops
+    # the inert-choice findings that verify() adds -- and those are the blocking ones. A wildfire
+    # run shipped a report.md carrying two benign notes while transcript.md carried four findings
+    # including the defect: the artifact that reads like an executive summary was the one hiding
+    # it. Whatever the report says about checks has to be the whole set, or the summary is a
+    # filter rather than a summary.
+    findings = s08_critic.run(run.manifest, sensitivity=v.sensitivity) + inert_choices(
+        run.sweep, run.manifest, run.analysis_code, v.k
+    )
+    if findings:
+        lines += ["", "## Independent checks, after the human step", ""]
+        for finding in findings:
+            lines.append(
+                f"- [{getattr(finding, 'severity', '?')}] {getattr(finding, 'message', finding)}"
+            )
+    else:
+        lines += ["", "## Independent checks, after the human step", "", "No findings."]
+    return "\n".join(lines)
+
+
+def write_outputs(run: FullRun, out_dir: str | Path) -> dict[str, Path]:
+    """Write what a person can open without the process that produced it.
+
+    The ranking as a table and as geometry, a map, the full sweep record, the manifest, and a
+    report in plain language. The map is drawn from the geometry the agent already fetched
+    rather than from a fresh request, so it cannot disagree with the numbers it draws.
+    """
+    directory = Path(out_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    written: dict[str, Path] = {}
+
+    ranking = run.analyst.ranking
+    path = directory / "ranking.csv"
+    ranking.to_csv(path, index=False)
+    written["ranking"] = path
+
+    # The priority set now exists on disk, so the run has delivered. Without this every
+    # successful agent run serialised itself as "incomplete: no priority set was produced" with
+    # `delivered: false`, because the flag was only ever set by the old pipeline's outputs stage
+    # (beacon.stages.s10_outputs). A run that reports itself as having produced nothing, while
+    # shipping a ranking, a map and a report, teaches a reader to ignore the field.
+    run.manifest.delivered = True
+
+    geometry = _geometry_for(run)
+    if geometry is not None:
+        joined = geometry.merge(ranking, on="unit", how="left")
+        gj = directory / "ranking.geojson"
+        joined.to_file(gj, driver="GeoJSON")
+        written["geojson"] = gj
+
+        top = joined.nlargest(run.verified.k, "score")
+        tj = directory / f"priority_top{run.verified.k}.geojson"
+        top.to_file(tj, driver="GeoJSON")
+        written["priority"] = tj
+
+        try:
+            png = _write_map(
+                joined, directory / "priority_map.png", run.manifest.prompt[:70], run.verified.k
+            )
+            if png:
+                written["map"] = png
+        except Exception:  # noqa: BLE001 -- a missing figure must not lose the run's data
+            pass
+
+        try:
+            frequency = geometry.copy()
+            frequency["selected_share"] = (
+                frequency["unit"].map(run.verified.selection_frequency).fillna(0.0)
+            )
+            plural = _unit_word(run)
+            written["frequency_map"] = _write_frequency_map(
+                frequency,
+                directory / "selection_frequency_map.png",
+                run.verified.configurations,
+                unit_word=plural[:-1] if plural.endswith("s") else plural,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            written.update(_write_alternative_maps(run, geometry, directory))
+        except Exception:  # noqa: BLE001
+            pass
+
+    report_path = directory / "report.md"
+    report_path.write_text(_report(run))
+    written["report"] = report_path
+
+    sweep_rows = []
+    for result in run.sweep.results:
+        row = dict(result.assignment)
+        row["ok"] = result.ok
+        row["top_k"] = "|".join(result.top_k(run.verified.k))
+        sweep_rows.append(row)
+    import pandas as pd
+
+    sweep_path = directory / "sweep.csv"
+    pd.DataFrame(sweep_rows).to_csv(sweep_path, index=False)
+    written["sweep"] = sweep_path
+
+    manifest_path = directory / f"manifest-{run.manifest.run_id}.json"
+    manifest_path.write_text(json.dumps(run.manifest.to_dict(), indent=2, default=str))
+    written["manifest"] = manifest_path
+
+    return written

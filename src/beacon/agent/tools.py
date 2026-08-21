@@ -1,0 +1,569 @@
+"""The tool surface an :class:`~beacon.agent.runtime.AgentRuntime` loop can call.
+
+Every tool here is a plain :class:`ToolSpec` -- a name, a description written for the model
+(never for a person skimming this file), a JSON schema, and a Python handler. Nothing in this
+module knows how to talk to Claude or how the loop that dispatches to these handlers is
+built; see ``beacon.agent.runtime`` for that. Keeping the direction one-way (the runtime
+depends on this module, not the reverse) is deliberate, not incidental: it is what lets
+``run_code``'s repair strategy be supplied by whoever builds the tool rather than hard-wired
+here, and it is what makes every handler callable and testable on its own, with no model, no
+loop, and no network in the loop at all.
+
+A handler returns a JSON-serialisable value on success. On a problem the model caused and can
+fix by calling again differently -- an unknown source name, an empty ``alternatives`` list, a
+missing field -- it raises :class:`ToolError` with a message written for the model to act on.
+The dispatcher in ``beacon.agent.runtime`` catches that (and, defensively, anything else a
+handler raises) and turns it into a ``tool_result`` with ``is_error=True`` rather than letting
+it crash the loop; a tool call that fails is a normal, recorded event, not a fatal one.
+"""
+
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+from beacon.sandbox import ExecutionResult, ExecutionSandbox, run_with_repair
+from beacon.sources import registry as source_registry
+from beacon.stages import s04_align
+
+
+class ToolError(Exception):
+    """A tool call failed in a way the model can fix by calling again differently.
+
+    Raised for bad or missing input, an unknown name, or a rejected combination of
+    arguments -- never for a problem in the tool's own implementation, which should be left
+    to raise whatever it naturally raises. Both are caught alike by the runtime's dispatcher,
+    but this type exists so a handler can write a message aimed at the model rather than
+    relying on whatever a lower-level exception happens to say.
+    """
+
+
+@dataclass
+class ToolSpec:
+    """One tool the agent may call.
+
+    ``name``, ``description``, and ``input_schema`` together are exactly what goes into the
+    API request's ``tools`` list; ``description`` in particular is read by the model deciding
+    whether and how to call the tool, so it says what the tool is for and when not to reach
+    for it, not just what its parameters are named. ``handler`` takes the already
+    ``json.loads``-parsed input dict and returns a JSON-serialisable result, or raises.
+    """
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    handler: Callable[[dict[str, Any]], Any]
+
+
+# ------------------------------------------------------------------------------------------
+# list_sources / describe_source
+# ------------------------------------------------------------------------------------------
+
+
+def make_list_sources_tool() -> ToolSpec:
+    """Build the ``list_sources`` tool: every registered source, by name and description.
+
+    Reads the live registry at call time (not at tool-build time), so a source registered
+    after this tool was constructed is still visible -- there is no snapshot to go stale.
+    """
+
+    def handler(_tool_input: dict[str, Any]) -> dict[str, str]:
+        sources = source_registry.registered()
+        return {name: _source_description(cls) for name, cls in sorted(sources.items())}
+
+    return ToolSpec(
+        name="list_sources",
+        description=(
+            "List every geospatial data source currently registered with the pipeline, as "
+            "a map of registry name to a short description of what it provides. Call this "
+            "before naming any source in a Frame's required_sources -- registry names are "
+            "rarely the same as a hazard's or dataset's common name, so guessing one from "
+            "the request's wording is likely to be wrong. Takes no arguments. Follow up "
+            "with describe_source on any name whose exact parameters you need before "
+            "requiring it."
+        ),
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        handler=handler,
+    )
+
+
+def make_describe_source_tool() -> ToolSpec:
+    """Build the ``describe_source`` tool: what one registered source provides and takes."""
+
+    def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
+        name = tool_input.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ToolError("describe_source requires a non-empty 'name' string.")
+        sources = source_registry.registered()
+        cls = sources.get(name)
+        if cls is None:
+            known = ", ".join(sorted(sources)) or "none registered"
+            raise ToolError(
+                f"no source named {name!r} is registered (registered sources: {known}); "
+                "call list_sources for the exact registered names rather than guessing one."
+            )
+        result: dict[str, Any] = {
+            "name": name,
+            "description": _source_handbook(cls),
+            "parameters": _source_parameters(cls),
+        }
+        county_filter_example = getattr(cls, "COUNTY_FILTER_EXAMPLE", None)
+        if county_filter_example:
+            result["county_filter_example"] = county_filter_example
+        return result
+
+    return ToolSpec(
+        name="describe_source",
+        description=(
+            "Describe one registered geospatial source in detail: what it provides and what "
+            "parameters it takes. Use this before adding a source to a Frame's "
+            "required_sources, so the choice is based on what the source actually returns "
+            "rather than on its name alone. Takes one argument, 'name', which must be a name "
+            "list_sources returned; an unregistered name is rejected with the list of valid "
+            "names rather than guessed at. For a source backed by an ArcGIS FeatureServer, the "
+            "result also carries 'county_filter_example', a working 'where' clause that "
+            "selects Harris County, TX in that specific service's own field names -- field "
+            "names for a county filter differ across services and are not guessable from "
+            "another source's convention."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "The registry name of the source to describe, exactly as returned "
+                        "by list_sources."
+                    ),
+                }
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+
+
+def _source_description(cls: type) -> str:
+    """Best-effort description for a registered source class.
+
+    Deliberately introspective rather than reading a fixed attribute name: this module does
+    not depend on the exact shape of ``beacon.sources.base.Source`` beyond the ``name``
+    attribute the registry itself requires, so it looks for a conventional ``description``
+    attribute first and falls back to the class's own docstring rather than assuming more
+    than the registry contract guarantees.
+    """
+    description = getattr(cls, "description", None)
+    if isinstance(description, str) and description.strip():
+        return description.strip()
+    doc = inspect.getdoc(cls)
+    if doc:
+        return doc.strip().splitlines()[0]
+    return f"{getattr(cls, 'name', cls.__name__)}: no description available."
+
+
+def _source_handbook(cls: type) -> str:
+    """Everything a source records about itself, for the detailed view.
+
+    ``list_sources`` needs one line per source so the roster stays readable. ``describe_source``
+    is what an agent calls when it is about to *use* a source, and there the whole docstring is
+    the point. Returning only the headline shadowed documented limitations: ``cms_hospitals``
+    states in its docstring that it carries no latitude or longitude, but it also sets a
+    one-line ``description`` attribute, which won -- so an agent was told "CMS-certified
+    hospital facility records" and spent ten tool calls rediscovering the missing coordinates
+    from the data itself.
+    """
+    headline = _source_description(cls)
+    doc = inspect.getdoc(cls)
+    if not doc:
+        return headline
+    body = doc.strip()
+    if body.splitlines()[0].strip() == headline:
+        return body
+    return f"{headline}\n\n{body}"
+
+
+def _source_parameters(cls: type) -> Any:
+    """Best-effort parameter information for a registered source class.
+
+    Tries a handful of conventional attribute names, then falls back to the signature of
+    whichever method looks like the source's entry point, excluding ``self``/``cls`` and
+    ``*args``/``**kwargs``. Returns a plain sentence rather than raising when nothing usable
+    is found, since "no parameter information available" is a legitimate answer the model
+    can act on (fall back to list_sources' description, or ask a person).
+    """
+    for attr in ("parameters", "params", "PARAMETERS", "PARAMS"):
+        value = getattr(cls, attr, None)
+        if value:
+            return value
+    for method_name in ("fetch", "get", "__call__", "__init__"):
+        method = getattr(cls, method_name, None)
+        if method is None:
+            continue
+        try:
+            signature = inspect.signature(method)
+        except (TypeError, ValueError):
+            continue
+        names = [
+            p.name
+            for p in signature.parameters.values()
+            if p.name not in ("self", "cls") and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+        ]
+        if names:
+            return names
+    return "no parameter information is available for this source"
+
+
+# ------------------------------------------------------------------------------------------
+# resolve_region
+# ------------------------------------------------------------------------------------------
+
+
+def make_resolve_region_tool(
+    *, resolved_names: set[str] | None = None, manifest: Manifest | None = None
+) -> ToolSpec:
+    """Build the ``resolve_region`` tool: resolve a county named in free text to its canonical
+    name and FIPS identifiers against the Census Bureau's own boundary table, or raise.
+
+    This tool exists because a county name is not something a model should be trusted to spell
+    from memory. US counties are an open set of roughly 3,143, several sharing a name across
+    different states, and a plausible-looking free-text guess risks resolving silently to the
+    wrong one -- a failure worse than the loud one this tool's own resolver
+    (:func:`beacon.stages.s04_align.resolve_region`) produces when it cannot resolve something.
+    This tool never guesses on the caller's behalf: it delegates the actual resolution
+    unchanged, and either hands back the one county that resolution found or raises with the
+    reason it could not.
+
+    ``resolved_names``, when given, is a set this tool's handler adds the canonical
+    :attr:`~beacon.stages.s04_align.Region.name` to on every successful call. It is how
+    :mod:`beacon.stages.s02_frame` tracks, across one FRAME run, every name this tool has
+    actually vouched for, so its own ``submit_frame`` handler can reject a ``region`` the
+    model composed itself rather than one this tool returned -- see that module for the
+    enforcement. ``None``, the default, disables that bookkeeping for a caller (this file's
+    own tests among them) that only wants this tool's resolution behaviour and has no such
+    check to feed.
+    """
+
+    def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
+        region_text = tool_input.get("region_text")
+        if not isinstance(region_text, str) or not region_text.strip():
+            raise ToolError("resolve_region requires a non-empty 'region_text' string.")
+        try:
+            region = s04_align.resolve_region(region_text)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        if resolved_names is not None:
+            resolved_names.add(region.name)
+        if manifest is not None:
+            # Which county a run analysed is provenance, and until this was recorded the
+            # manifest could not answer it: ``Fetch.url`` holds the service endpoint without
+            # its query string, so the filter the agent applied is nowhere in the record. That
+            # gap cost this pipeline its noise floor on a live run, because the floor is
+            # measured per county and there was no county to measure it for.
+            manifest.note(
+                f"region resolved: {region.name} "
+                f"(state_fips={region.state_fips}, county_fips={region.county_fips}, "
+                f"fips={region.state_fips}{region.county_fips})"
+            )
+        return {
+            "name": region.name,
+            "state_fips": region.state_fips,
+            "county_fips": region.county_fips,
+            "analysis_epsg": region.analysis_epsg,
+            "use_this_name_verbatim": True,
+            "note": (
+                f"Set the Frame's 'region' field to {region.name!r} exactly -- this is the "
+                "only value this resolution authorises, not a starting point to add a "
+                "qualifier or scope note to."
+            ),
+        }
+
+    return ToolSpec(
+        name="resolve_region",
+        description=(
+            "Resolve a county named in the request to its canonical name and Census Bureau "
+            "FIPS identifiers. Call this before naming a region in a Frame's 'region' field "
+            "whenever the request names one -- county names are not guessable: this pipeline "
+            "ultimately answers against roughly 3,143 US counties, several sharing a name "
+            "across different states, so a free-text guess risks resolving silently to the "
+            "wrong one. This tool resolves 'region_text' against the Census Bureau's own "
+            "state and county boundary table (a small hand-seeded registry for the two "
+            "counties this pipeline has actually been run against, checked first, and a live "
+            "lookup against the Bureau's own tables for any other county) and raises rather "
+            "than guessing when the text does not resolve to exactly one county. The 'name' "
+            "field in a successful result is the only value that may be placed in the "
+            "Frame's 'region' field -- verbatim, with no addition, qualifier, or "
+            "parenthetical scope note; a scope note belongs in the objective or in 'gaps' "
+            "instead. On failure, the error names what was tried and why it did not resolve "
+            "-- retry with a cleaner county/state string rather than falling back to typing "
+            "a guess directly into 'region'."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "region_text": {
+                    "type": "string",
+                    "description": (
+                        "A county and state as written in the request, for example 'Harris "
+                        "County, Texas' or 'Miami-Dade County, FL'."
+                    ),
+                }
+            },
+            "required": ["region_text"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+
+
+# ------------------------------------------------------------------------------------------
+# run_code
+# ------------------------------------------------------------------------------------------
+
+
+def make_run_code_tool(
+    *,
+    sandbox: ExecutionSandbox,
+    manifest: Manifest | None = None,
+    repair: Callable[[str, ExecutionResult], str] | None = None,
+    max_attempts: int = 3,
+) -> ToolSpec:
+    """Build the ``run_code`` tool: write, execute, and (given a repair strategy) debug code.
+
+    ``repair`` is a plain ``(code, ExecutionResult) -> revised_code`` callable, not built
+    here -- this module has no notion of how to call a model, so the caller supplies it. In
+    production that is typically ``AgentRuntime.make_repair()``, which asks the same model
+    driving the loop to fix the failure; in a test it is a stub returning a fixed string, per
+    ``run_with_repair``'s own docstring in ``beacon.sandbox.core``. When ``repair`` is
+    omitted, the tool still runs the code but never retries a failure -- ``max_attempts`` is
+    forced to 1 in that case, since retrying with unmodified code cannot change the outcome.
+    """
+    active_repair = repair if repair is not None else _no_repair_configured
+    active_attempts = max_attempts if repair is not None else 1
+
+    def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
+        code = tool_input.get("code")
+        if not isinstance(code, str) or not code.strip():
+            raise ToolError("run_code requires a non-empty 'code' string of Python source.")
+        result = run_with_repair(
+            sandbox,
+            code,
+            active_repair,
+            max_attempts=active_attempts,
+            manifest=manifest,
+        )
+        return {
+            "ok": result.ok,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "timed_out": result.timed_out,
+            "returncode": result.returncode,
+            "seconds": round(result.seconds, 3),
+        }
+
+    return ToolSpec(
+        name="run_code",
+        description=(
+            "Write, execute, and -- when a repair strategy is configured for this tool -- "
+            "debug a piece of Python source in an isolated subprocess. This is the tool for "
+            "'compute something', never for 'look something up'; use describe_source to "
+            "learn what a source provides instead of writing code to probe it. The code runs "
+            "with no network access by default and with beacon's src/ on its PYTHONPATH, so "
+            "'import beacon....' works. Returns stdout, stderr, the return code, and whether "
+            "the run timed out. A failing result (non-zero returncode or timed_out=true) is "
+            "the code's final state for this call, not a first attempt -- if a repair "
+            "strategy is configured, the failure has already been retried and revised up to "
+            "the configured attempt limit before this result was returned, so do not "
+            "immediately resubmit unchanged code expecting a different outcome."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": (
+                        "Complete, self-contained Python source to run as a script -- there "
+                        "is no notebook-style prior state between calls. Print anything you "
+                        "need to see; the sandbox returns stdout/stderr, not a return value."
+                    ),
+                }
+            },
+            "required": ["code"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+
+
+def _no_repair_configured(code: str, result: ExecutionResult) -> str:  # noqa: ARG001
+    """The repair callback used when ``run_code`` was built without one.
+
+    Never actually invoked in that configuration -- ``max_attempts`` is forced to 1, so
+    ``run_with_repair`` returns after the first attempt regardless of outcome and never calls
+    this. It exists so a future change to that clamping logic fails loudly (a clear
+    ``ToolError``) instead of silently calling a repair strategy that was never configured.
+    """
+    raise ToolError(
+        "run_code failed and this tool instance has no repair strategy configured, so the "
+        "failure was not retried. Read stdout/stderr above, revise the code yourself, and "
+        "call run_code again."
+    )
+
+
+# ------------------------------------------------------------------------------------------
+# record_choice
+# ------------------------------------------------------------------------------------------
+
+#: How a choice the agent itself makes is recorded.
+#:
+#: A rule-settleable choice is settled by the rule. A technical one is a default, since no
+#: measurement has run this early in the pipeline; ``Manifest.defaulted`` surfaces those.
+#:
+#: A value-laden choice is **also** a default; this is the important case. Recording it as
+#: ``HUMAN`` looks right, since value choices are meant to be routed to a person, but at the
+#: moment the agent makes the choice no person has been asked. Recording the intent to escalate
+#: as a completed escalation is a silent default: the choice disappears from
+#: ``Manifest.defaulted``, it appears in ``Manifest.escalated`` claiming someone answered a
+#: question they were never shown, and the critic's check for value choices settled by default
+#: can never fire.
+#:
+#: ``Settlement.HUMAN`` is set when a person actually answers, and not before.
+_SETTLEMENT_BY_KIND: dict[ChoiceKind, Settlement] = {
+    ChoiceKind.RULE: Settlement.RULE,
+    ChoiceKind.TECHNICAL: Settlement.DEFAULT,
+    ChoiceKind.VALUE: Settlement.DEFAULT,
+}
+
+_RECORD_CHOICE_REQUIRED_FIELDS = ("name", "taken", "alternatives", "kind", "rationale")
+
+
+def make_record_choice_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
+    """Build the ``record_choice`` tool, bound to one manifest and the stage calling it.
+
+    ``stage`` is supplied by whoever builds the tool, not by the model -- the caller already
+    knows which stage it is wiring the tool into, and asking the model to state it correctly
+    on every call would only add a way for the record to be wrong.
+    """
+
+    def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
+        missing = [f for f in _RECORD_CHOICE_REQUIRED_FIELDS if f not in tool_input]
+        if missing:
+            raise ToolError(f"record_choice is missing required field(s): {', '.join(missing)}.")
+
+        if str(tool_input.get("kind", "")).lower() == "value" and not tool_input.get("question"):
+            raise ToolError(
+                "a value-laden choice needs a 'question': the words a person will actually be "
+                "asked. They will see this, not the name you gave the variable. 'loss_weight' "
+                "is not a question; 'How much should economic loss count against social "
+                "vulnerability?' is. Write it the way you would ask a colleague who knows the "
+                "place but not the code."
+            )
+
+        alternatives = tool_input["alternatives"]
+        if not isinstance(alternatives, list) or len(alternatives) == 0:
+            raise ToolError(
+                "record_choice requires 'alternatives' to be a non-empty list of the "
+                "options that were not taken. A choice recorded with no alternatives cannot "
+                "be varied later by the sensitivity stage, so it is rejected rather than "
+                "recorded -- call record_choice again with at least one alternative, or do "
+                "not record a choice at all if there genuinely was no other option."
+            )
+
+        kind_raw = tool_input["kind"]
+        try:
+            kind = ChoiceKind(kind_raw)
+        except ValueError as exc:
+            valid = ", ".join(k.value for k in ChoiceKind)
+            raise ToolError(
+                f"record_choice got kind={kind_raw!r}, which is not one of: {valid}."
+            ) from exc
+
+        settled_by = _SETTLEMENT_BY_KIND[kind]
+        choice = Choice(
+            stage=stage,
+            name=str(tool_input["name"]),
+            taken=tool_input["taken"],
+            alternatives=alternatives,
+            kind=kind,
+            settled_by=settled_by,
+            rationale=str(tool_input["rationale"]),
+            question=str(tool_input.get("question") or ""),
+        )
+        manifest.record_choice(choice)
+        return {"recorded": True, "name": choice.name, "settled_by": settled_by.value}
+
+    return ToolSpec(
+        name="record_choice",
+        description=(
+            "Record one point where you decided something that could reasonably have been "
+            "decided differently -- a definition, a threshold, a source, a join method, "
+            "anything with a real alternative. This is how a decision becomes visible to the "
+            "audit and variable by the sensitivity stage; a decision made without calling "
+            "this tool is invisible to both. Set 'kind' to 'rule' when a published standard "
+            "or convention settles it, 'technical' when experts could disagree but evidence "
+            "could in principle settle it, or 'value' when it encodes what the user is "
+            "trying to protect and no measurement can settle it. 'value' choices are "
+            "escalated to a person rather than decided here, so expect the choice to be "
+            "flagged for review rather than closed -- that is correct behaviour, not a "
+            "failure. 'alternatives' must list every option not taken; an empty list is "
+            "rejected, because a choice with no stated alternative can never be varied. Do "
+            "not call this for something the request left completely unspecified that you "
+            "have not actually resolved -- that belongs in the Frame's 'gaps' instead."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "Short, stable identifier for this choice, e.g. 'at_risk_time_horizon'."
+                    ),
+                },
+                "taken": {
+                    "description": (
+                        "The option actually used: a string, number, boolean, or small JSON object."
+                    ),
+                },
+                "alternatives": {
+                    "type": "array",
+                    "items": {},
+                    "minItems": 1,
+                    "description": (
+                        "Every option that was not taken but reasonably could have been. "
+                        "Required, non-empty."
+                    ),
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": [k.value for k in ChoiceKind],
+                    "description": (
+                        "'rule', 'technical', or 'value' -- see the tool description for "
+                        "what each implies about how the choice gets settled."
+                    ),
+                },
+                "rationale": {
+                    "type": "string",
+                    "description": (
+                        "One or two sentences on why 'taken' was preferred over the alternatives. "
+                        "Write it to the person, not about them: 'I used both coastal and "
+                        "riverine flood loss because Harris County touches Galveston Bay', not "
+                        "'the coastal component was included'."
+                    ),
+                },
+                "question": {
+                    "type": "string",
+                    "description": (
+                        "The decision as a question a non-specialist would recognise. Required "
+                        "for a value-laden choice, because a person is going to be asked it. "
+                        "'How much should economic loss count against social vulnerability?' "
+                        "not 'loss_weight'. Name the place and the thing at stake where you can."
+                    ),
+                },
+            },
+            "required": ["name", "taken", "alternatives", "kind", "rationale"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )

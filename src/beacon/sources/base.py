@@ -1,0 +1,486 @@
+"""The source contract.
+
+Acquisition is the stage where a wrong answer is cheapest to produce and hardest to notice,
+so the contract is deliberately strict about three things.
+
+**Validate the body, never the status code.** ``requests`` reports success for any 2xx. Public
+endpoints routinely answer an unauthenticated or malformed request with HTTP 200 and an HTML
+error page. A check that reads only the status code records that as a success and the pipeline
+then computes on nothing. Every fetch here asserts that the parsed body is the type the source
+promised.
+
+**Retry, then fall back, then fail closed.** Transient failures are retried with backoff. If a
+cache entry exists it is used and marked as such, because a result computed from cached data is
+a different result and must be labelled. If neither works the fetch is recorded as failed and
+the run cannot silently proceed.
+
+**Record everything.** Every attempt lands in the manifest whether it succeeded or not, with
+the wall-clock cost, so the run can be audited and its runtime understood.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, ClassVar, Literal
+
+import requests
+from tenacity import Retrying, stop_after_attempt, wait_exponential
+
+from beacon.errors import AcquisitionError
+from beacon.manifest import Fetch, Manifest
+
+USER_AGENT = "beacon-geoagent/0.1 (research; https://github.com/mustafasameen/beacon)"
+
+BodyType = Literal["json", "geojson", "raster", "text"]
+
+
+@dataclass
+class Payload:
+    """What a source returns, with enough context to interpret it."""
+
+    data: Any
+    source: str
+    url: str
+    body_type: BodyType
+    #: EPSG code the payload is in, where the source declares or specifies one.
+    epsg: int | None = None
+    from_cache: bool = False
+    n_records: int | None = None
+    #: True when the service says more records match than it returned. Only meaningful on a
+    #: deliberately paged request; an unpaged request that overflows raises instead.
+    has_more: bool = False
+
+
+class Source(ABC):
+    """Base class for every data source.
+
+    Subclasses implement :meth:`build_request` and :meth:`parse`. The fetch loop, validation,
+    retry, caching and manifest recording are handled here so that no source can quietly skip
+    them.
+    """
+
+    #: Short stable identifier, used in the manifest and in error messages.
+    name: str = ""
+    #: Human-readable description of what the source provides.
+    description: str = ""
+    #: What the body must parse as. A mismatch is an error, not a warning.
+    expects: BodyType = "json"
+    #: True when the source cannot be reached without a credential. The pipeline must
+    #: degrade to a stated, reduced result rather than failing outright.
+    requires_key: bool = False
+    #: The run may proceed without this source.
+    optional: bool = False
+    #: Seconds before a single attempt is abandoned.
+    timeout: float = 45.0
+    #: Number of attempts before falling back to cache. Five rather than three, because the
+    #: backoff below is exponential and three attempts buys only about three seconds of
+    #: patience. A DNS resolution failure against a federal host lasted longer than that twice
+    #: in one day of development and took down a run that would otherwise have succeeded. This
+    #: is the "API timeouts" robustness case this project is evaluated on.
+    max_attempts: int = 5
+    #: Longest single backoff, in seconds. Caps the exponential so a slow source cannot stall a
+    #: run indefinitely: five attempts is at most about half a minute of waiting.
+    max_backoff: float = 16.0
+    #: Representative parameters for a liveness probe, cheap enough to run against every
+    #: source in a single check. Prefer a count-only or single-point request over one that
+    #: returns geometry. A source whose probe would be expensive should still set something
+    #: small rather than nothing, since an unprobed source is indistinguishable from a dead one.
+    probe_params: ClassVar[dict[str, Any]] = {}
+
+    def __init__(self, cache_dir: str | Path | None = None) -> None:
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+
+    # -- to implement ------------------------------------------------------------
+
+    @abstractmethod
+    def build_request(self, **params: Any) -> tuple[str, dict[str, Any]]:
+        """Return ``(url, query_params)`` for the given call."""
+
+    @abstractmethod
+    def parse(self, body: Any, **params: Any) -> Payload:
+        """Turn a validated body into a :class:`Payload`."""
+
+    # -- the fetch loop ----------------------------------------------------------
+
+    def fetch(self, manifest: Manifest, **params: Any) -> Payload | None:
+        """Acquire the source, recording the attempt on ``manifest``.
+
+        Returns ``None`` when acquisition failed. Callers must check; the manifest will
+        also refuse to be marked complete.
+        """
+        url, query = self.build_request(**params)
+        expected = self.expected_body_type(**params)
+        started = time.monotonic()
+        last_error: str | None = None
+        status: int | None = None
+        attempts_made = 0
+
+        def _attempt() -> Any:
+            # One HTTP round trip; any exception here is what Retrying below retries on.
+            nonlocal status, attempts_made
+            attempts_made += 1
+            response = requests.get(
+                url,
+                params=query,
+                timeout=self.timeout,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": self._accept_header(expected),
+                },
+            )
+            status = response.status_code
+            response.raise_for_status()
+            return self._validate(response, expected)
+
+        # Built fresh per call rather than a class-level @retry decorator, because max_attempts
+        # and max_backoff are instance attributes a caller can change per source (s03_acquire
+        # drops max_attempts to 1 mid-run for its paged flood-zone fetch). tenacity's defaults
+        # (retry on any Exception; wait_exponential's min=0) reproduce the calibrated
+        # min(2 ** (attempt - 1), max_backoff) this replaces exactly: 1s/2s/4s/8s across five
+        # attempts, ~15s total patience.
+        retryer = Retrying(
+            stop=stop_after_attempt(self.max_attempts),
+            wait=wait_exponential(multiplier=1, max=self.max_backoff),
+            reraise=True,
+        )
+        try:
+            body = retryer(_attempt)
+        except Exception as exc:  # noqa: BLE001 - every failure mode is recorded
+            last_error = f"{type(exc).__name__}: {exc}"
+        else:
+            payload = self.parse(body, **params)
+            self._write_cache(payload, url, query)
+            manifest.record_fetch(
+                Fetch(
+                    source=self.name,
+                    url=url,
+                    ok=True,
+                    seconds=round(time.monotonic() - started, 2),
+                    http_status=status,
+                    body_type=payload.body_type,
+                    n_records=payload.n_records,
+                    attempts=attempts_made,
+                    optional=self.optional,
+                )
+            )
+            return payload
+
+        cached = self._read_cache(url, query)
+        if cached is not None:
+            cached.from_cache = True
+            manifest.record_fetch(
+                Fetch(
+                    source=self.name,
+                    url=url,
+                    ok=True,
+                    seconds=round(time.monotonic() - started, 2),
+                    http_status=status,
+                    body_type=cached.body_type,
+                    n_records=cached.n_records,
+                    from_cache=True,
+                    attempts=self.max_attempts,
+                    error=f"live fetch failed, served from cache ({last_error})",
+                    optional=self.optional,
+                )
+            )
+            manifest.note(
+                f"{self.name} was served from cache; the result does not reflect live data"
+            )
+            return cached
+
+        manifest.record_fetch(
+            Fetch(
+                source=self.name,
+                url=url,
+                ok=False,
+                seconds=round(time.monotonic() - started, 2),
+                http_status=status,
+                attempts=self.max_attempts,
+                error=last_error,
+                optional=self.optional,
+            )
+        )
+        return None
+
+    # -- validation --------------------------------------------------------------
+
+    def expected_body_type(self, **params: Any) -> BodyType:
+        """What this particular request should parse as.
+
+        Defaults to the class-wide :attr:`expects`, which is right for a source that always
+        returns the same kind of body. Override it when one source answers different requests
+        with different types, so that validation checks the response actually asked for rather
+        than the one the class usually returns.
+        """
+        return self.expects
+
+    def _accept_header(self, expected: BodyType | None = None) -> str:
+        expected = expected or self.expects
+        return {
+            "json": "application/json",
+            "geojson": "application/geo+json, application/json",
+            "raster": "image/tiff, application/octet-stream",
+            "text": "text/plain",
+        }[expected]
+
+    def _validate(self, response: requests.Response, expected: BodyType | None = None) -> Any:
+        """Assert the body is what the source promised.
+
+        A 200 carrying HTML is the specific failure this guards against.
+        """
+        expected = expected or self.expects
+        if expected in ("json", "geojson"):
+            try:
+                body = response.json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                head = response.text[:200].replace("\n", " ")
+                raise AcquisitionError(
+                    f"{self.name} returned HTTP {response.status_code} but the body is not JSON "
+                    f"({response.headers.get('Content-Type', 'unknown type')}). "
+                    f"First 200 characters: {head!r}"
+                ) from exc
+
+            if isinstance(body, dict) and "error" in body:
+                raise AcquisitionError(f"{self.name} returned an error object: {body['error']}")
+
+            if expected == "geojson":
+                if not isinstance(body, dict) or "type" not in body:
+                    raise AcquisitionError(
+                        f"{self.name} promised GeoJSON but the body has no 'type' member"
+                    )
+            return body
+
+        if expected == "raster":
+            content_type = response.headers.get("Content-Type", "")
+            if "html" in content_type.lower():
+                raise AcquisitionError(
+                    f"{self.name} promised a raster but returned {content_type}"
+                )
+            return response.content
+
+        return response.text
+
+    # -- cache -------------------------------------------------------------------
+
+    def _cache_path(self, url: str, query: dict[str, Any]) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        import hashlib
+
+        key = hashlib.sha256(f"{url}?{sorted(query.items())}".encode()).hexdigest()[:16]
+        return self.cache_dir / self.name / f"{key}.json"
+
+    def _write_cache(self, payload: Payload, url: str, query: dict[str, Any]) -> None:
+        path = self._cache_path(url, query)
+        if path is None or payload.body_type == "raster":
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "data": payload.data,
+                    "epsg": payload.epsg,
+                    "body_type": payload.body_type,
+                    "n_records": payload.n_records,
+                },
+                default=str,
+            )
+        )
+
+    def _read_cache(self, url: str, query: dict[str, Any]) -> Payload | None:
+        path = self._cache_path(url, query)
+        if path is None or not path.exists():
+            return None
+        raw = json.loads(path.read_text())
+        return Payload(
+            data=raw["data"],
+            source=self.name,
+            url=url,
+            body_type=raw["body_type"],
+            epsg=raw.get("epsg"),
+            n_records=raw.get("n_records"),
+            from_cache=True,
+        )
+
+
+class ArcGISFeatureSource(Source):
+    """Base for the many hazard and infrastructure layers published as ArcGIS FeatureServers.
+
+    Handles the conventions shared by all of them: the ``query`` endpoint, GeoJSON output,
+    a bounding-box spatial filter, paging via ``offset`` and ``page_size``, and the
+    record-count limit that silently truncates a response. ``exceededTransferLimit`` is
+    checked once, here, rather than in every subclass: a truncated layer looks like a
+    complete small one.
+    """
+
+    expects = "geojson"
+    #: Service layer URL, ending in the layer index.
+    service_url: str = ""
+    #: EPSG the service is asked to return. 4326 keeps GeoJSON conformant.
+    out_epsg: int = 4326
+    #: Every keyword :meth:`build_request` actually reads, mapped to a one-line description of
+    #: what it does. This exists because of a failure a live agent run actually hit: with no
+    #: ``PARAMETERS`` declared, :func:`~beacon.agent.tools._source_parameters` fell back to
+    #: introspecting ``fetch``'s signature, and ``Source.fetch(self, manifest, **params)`` has
+    #: exactly one named parameter -- ``manifest`` -- because ``**params`` is excluded from a
+    #: signature by construction. Every ArcGIS source reported ``["manifest"]`` as its only
+    #: accepted parameter to an agent trying to learn how to filter a county-scale query, and
+    #: the agent could not have gotten this right by reading this class more carefully: the
+    #: information was not there. Declaring this dict is what lets
+    #: :func:`~beacon.agent.tools._source_parameters` report the truth, and what lets
+    #: :func:`~beacon.agent.toolbelt.make_fetch_tool` reject a parameter this class would
+    #: otherwise accept and silently drop. See ``COUNTY_FILTER_EXAMPLE`` below for the other
+    #: half of that failure: even a caller who knew to filter still had to guess which field
+    #: name a specific service uses for a county, and every guess was wrong.
+    PARAMETERS: ClassVar[dict[str, str]] = {
+        "where": (
+            "ArcGIS SQL WHERE clause selecting which records match, for example "
+            "STCOFIPS='48201'. Defaults to '1=1', which matches every record in the service "
+            "nationally -- a county-scale analysis must supply one; see this source's own "
+            "COUNTY_FILTER_EXAMPLE for a working clause in this service's own field names."
+        ),
+        "out_fields": "Comma-separated field names to return, or '*' (the default) for all.",
+        "return_geometry": "Whether to return each feature's geometry. Defaults to true.",
+        "bbox": (
+            "Bounding box spatial filter as (xmin, ymin, xmax, ymax) in bbox_epsg. Features "
+            "are matched by intersection with the box, not containment."
+        ),
+        "bbox_epsg": "EPSG code the bbox coordinates are in. Defaults to 4326.",
+        "offset": "Zero-based record offset for paging (sent to the service as resultOffset).",
+        "page_size": "Maximum records to return in one page (sent as resultRecordCount).",
+        "count_only": (
+            "If true, return only the count of matching records, as {'count': n}, rather "
+            "than the records themselves -- a cheap way to size a query before fetching "
+            "geometry."
+        ),
+    }
+    #: A working ``where`` clause selecting Harris County, TX, in this service's own field
+    #: names -- concrete enough to adapt rather than a template that still has to be guessed
+    #: at. County field names are not shared across services (``STCOFIPS`` here, ``STCNTY``
+    #: there, a split ``STATE``/``COUNTY`` pair elsewhere), which is exactly what made the
+    #: wrong guesses in the failure above plausible-looking. ``None`` when the service's own
+    #: fields carry no county identifier at all, for a source that must be scoped with
+    #: ``bbox`` instead; the concrete subclass says which case applies and why.
+    COUNTY_FILTER_EXAMPLE: str | None = None
+
+    def expected_body_type(self, **params: Any) -> BodyType:
+        """A count-only query is answered with ``{"count": n}``, which is plain JSON.
+
+        Without this, validation would demand a GeoJSON ``type`` member of a body that
+        correctly has none, and every count-only request on every ArcGIS source would fail
+        before :meth:`parse` ever saw it. That was once the actual behaviour, for every
+        ArcGIS-backed source; the fix is covered by
+        ``tests/test_sources.py::test_live_count_only_works_for_arcgis_sources``.
+        """
+        return "json" if params.get("count_only") else self.expects
+
+    def build_request(self, **params: Any) -> tuple[str, dict[str, Any]]:
+        query: dict[str, Any] = {
+            "f": "geojson",
+            "outFields": params.get("out_fields", "*"),
+            "outSR": self.out_epsg,
+            "where": params.get("where", "1=1"),
+            "returnGeometry": params.get("return_geometry", True),
+        }
+        bbox = params.get("bbox")
+        if bbox is not None:
+            query["geometry"] = ",".join(str(v) for v in bbox)
+            query["geometryType"] = "esriGeometryEnvelope"
+            query["inSR"] = params.get("bbox_epsg", 4326)
+            query["spatialRel"] = "esriSpatialRelIntersects"
+        if params.get("offset") is not None:
+            query["resultOffset"] = params["offset"]
+        if params.get("page_size") is not None:
+            query["resultRecordCount"] = params["page_size"]
+        if params.get("count_only"):
+            query = {"f": "json", "where": query["where"], "returnCountOnly": "true"}
+            if bbox is not None:
+                query["geometry"] = ",".join(str(v) for v in bbox)
+                query["geometryType"] = "esriGeometryEnvelope"
+                query["inSR"] = params.get("bbox_epsg", 4326)
+                query["spatialRel"] = "esriSpatialRelIntersects"
+        return f"{self.service_url}/query", query
+
+    def fetch_all(
+        self,
+        manifest: Manifest,
+        *,
+        page_size: int = 1000,
+        max_pages: int = 100,
+        **params: Any,
+    ) -> Payload | None:
+        """Fetch every matching feature, paging until the service reports no more.
+
+        The single-request path deliberately raises on an overflowing response rather than
+        returning a partial layer, because a truncated layer is indistinguishable from a
+        complete small one and every downstream number computed from it is quietly wrong.
+        This method is what makes that strictness usable.
+
+        ``max_pages`` is a runaway guard. Reaching it is reported rather than passed over:
+        silently stopping partway would again produce a partial layer that looks complete.
+        """
+        collected: list[Any] = []
+        merged: dict[str, Any] | None = None
+        for page in range(max_pages):
+            payload = self.fetch(
+                manifest, offset=page * page_size, page_size=page_size, **params
+            )
+            if payload is None:
+                return None
+            body = payload.data
+            if merged is None:
+                merged = dict(body)
+            collected.extend(body.get("features", []))
+            if not payload.has_more:
+                break
+        else:
+            manifest.note(
+                f"{self.name} stopped at the {max_pages}-page guard with {len(collected)} "
+                "features; the layer is larger than this and the result is partial"
+            )
+        merged = merged or {"type": "FeatureCollection"}
+        merged["features"] = collected
+        return Payload(
+            data=merged,
+            source=self.name,
+            url=self.service_url,
+            body_type="geojson",
+            epsg=self.out_epsg,
+            n_records=len(collected),
+        )
+
+    def parse(self, body: Any, **params: Any) -> Payload:
+        if params.get("count_only"):
+            return Payload(
+                data=body,
+                source=self.name,
+                url=self.service_url,
+                body_type="json",
+                n_records=body.get("count"),
+            )
+
+        features = body.get("features", [])
+        overflowed = bool(
+            body.get("exceededTransferLimit")
+            or body.get("properties", {}).get("exceededTransferLimit")
+        )
+        if overflowed and params.get("page_size") is None:
+            raise AcquisitionError(
+                f"{self.name} returned {len(features)} features but the service reports more "
+                "match than it returned, so this response is silently truncated. Use fetch_all, "
+                "or pass page_size and offset and iterate. Accepting this response would treat "
+                "a partial layer as a complete one."
+            )
+        return Payload(
+            data=body,
+            has_more=overflowed,
+            source=self.name,
+            url=self.service_url,
+            body_type="geojson",
+            epsg=self.out_epsg,
+            n_records=len(features),
+        )

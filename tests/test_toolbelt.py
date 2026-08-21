@@ -1,0 +1,640 @@
+"""fetch and inspect: the tools an agent uses to get data and find out what is in it.
+
+``inspect`` carries the generality claim. A pipeline that hard-codes which column holds a
+hazard's expected annual loss serves only the hazards someone wrote a branch for; an agent that
+reads the field list binds whichever hazard the request names. The test that matters here is the
+one showing a wide layer's hazard columns being found by pattern rather than by prior knowledge.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from unittest.mock import patch
+
+import geopandas as gpd
+import pandas as pd
+import pytest
+from shapely.geometry import Point
+
+from beacon.agent.toolbelt import UNSCOPED_ROW_LIMIT, make_fetch_tool, make_inspect_tool
+from beacon.agent.tools import ToolError
+from beacon.agent.workspace import Workspace
+from beacon.manifest import Fetch, Manifest
+from beacon.sources.base import Payload
+
+
+def _count_payload(n: int, source: str = "fema_nri_tract") -> Payload:
+    """What an ArcGIS count-only probe returns."""
+    return Payload(
+        data={"count": n},
+        source=source,
+        url="https://example.invalid",
+        body_type="json",
+        n_records=n,
+    )
+
+
+@contextmanager
+def _service(payload: Payload, *, count: int | None = None):
+    """Patch both the count probe and the real fetch for one source.
+
+    ``fetch`` is patched as well as ``fetch_all`` because ``fetch`` now takes a count-only
+    probe before downloading anything; a test that patches only ``fetch_all`` would send that
+    probe to the live service.
+    """
+    rows = count if count is not None else len(payload.data.get("features", []))
+    with patch("beacon.sources.base.Source.fetch", return_value=_count_payload(rows)):
+        with patch("beacon.sources.base.ArcGISFeatureSource.fetch_all", return_value=payload):
+            yield
+
+
+def _manifest() -> Manifest:
+    return Manifest(run_id="test", prompt="test")
+
+
+def _geojson_payload(source: str = "tigerweb_census_tracts") -> Payload:
+    return Payload(
+        data={
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [0, 0]},
+                    "properties": {"GEOID": "48201001", "NAME": "one"},
+                }
+            ]
+        },
+        source=source,
+        url="https://example.invalid",
+        body_type="geojson",
+        epsg=4326,
+    )
+
+
+def _nri_like_payload() -> Payload:
+    """A payload shaped like FEMA's National Risk Index: many columns, hazard-prefixed."""
+    properties = {"GEOID": "48201001", "EAL_VALT": 5000.0, "RISK_VALUE": 12.0}
+    for prefix in ("IFLD", "CFLD", "WFIR", "ERQK", "HRCN"):
+        properties[f"{prefix}_EALT"] = 100.0
+        properties[f"{prefix}_RISKS"] = 50.0
+    return Payload(
+        data={
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [0, 0]},
+                    "properties": properties,
+                }
+            ]
+        },
+        source="fema_nri_tract",
+        url="https://example.invalid",
+        body_type="geojson",
+        epsg=4326,
+    )
+
+
+# -- fetch ---------------------------------------------------------------------------------
+
+
+def test_fetch_stages_a_source_and_reports_what_it_staged(tmp_path):
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+
+    with _service(_geojson_payload()):
+        result = tool.handler({"source": "tigerweb_census_tracts", "stage_as": "tracts"})
+
+    assert result["staged_as"] == "tracts"
+    assert result["rows"] == 1
+    assert result["epsg"] == 4326
+    assert "inspect" in result["note"]
+    assert "tracts" in workspace.layers
+
+
+def test_fetch_defaults_the_staged_name_to_the_source_name(tmp_path):
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+
+    with _service(_geojson_payload()):
+        tool.handler({"source": "tigerweb_census_tracts"})
+
+    assert "tigerweb_census_tracts" in workspace.layers
+
+
+def test_fetch_rejects_an_unregistered_source_and_says_what_is_registered(tmp_path):
+    tool = make_fetch_tool(Workspace(tmp_path), _manifest())
+    with pytest.raises(ToolError, match="cdc_svi_tract"):
+        tool.handler({"source": "not_a_source"})
+
+
+def test_fetch_reports_bad_parameters_rather_than_failing_opaquely(tmp_path):
+    tool = make_fetch_tool(Workspace(tmp_path), _manifest())
+
+    with patch("beacon.sources.base.ArcGISFeatureSource.fetch_all", side_effect=TypeError("unexpected 'nope'")):
+        with pytest.raises(ToolError, match="describe_source"):
+            tool.handler({"source": "cdc_svi_tract", "params": {"nope": 1}})
+
+
+def test_fetch_raises_when_acquisition_returns_no_payload(tmp_path):
+    tool = make_fetch_tool(Workspace(tmp_path), _manifest())
+
+    with patch("beacon.sources.base.Source.fetch", return_value=_count_payload(10)):
+        with patch("beacon.sources.base.ArcGISFeatureSource.fetch_all", return_value=None):
+            with pytest.raises(ToolError, match="no payload"):
+                tool.handler({"source": "cdc_svi_tract"})
+
+
+def test_fetch_rejects_a_payload_shape_it_does_not_know_rather_than_coercing(tmp_path):
+    tool = make_fetch_tool(Workspace(tmp_path), _manifest())
+    payload = Payload(
+        data="not a shape this stages", source="cdc_svi_tract", url="x", body_type="geojson"
+    )
+    with patch("beacon.sources.base.Source.fetch", return_value=_count_payload(10)):
+        with patch("beacon.sources.base.ArcGISFeatureSource.fetch_all", return_value=payload):
+            with pytest.raises(ToolError, match="does not know how to stage"):
+                tool.handler({"source": "cdc_svi_tract"})
+
+
+# -- inspect -------------------------------------------------------------------------------
+
+
+def test_inspect_finds_hazard_columns_by_pattern_without_being_told_they_exist(tmp_path):
+    """The generality claim, in miniature.
+
+    Nothing here names a hazard prefix in advance. The agent asks a wide layer which of its
+    columns are per-hazard expected annual loss totals, and the layer answers.
+    """
+    workspace = Workspace(tmp_path)
+    fetch = make_fetch_tool(workspace, _manifest())
+    inspect = make_inspect_tool(workspace)
+
+    with _service(_nri_like_payload()):
+        fetch.handler({"source": "fema_nri_tract", "stage_as": "nri"})
+
+    result = inspect.handler({"layer": "nri", "pattern": r"^[A-Z]{4}_EALT$"})
+
+    assert result["matched_field_count"] == 5
+    assert result["matched_field_count"] < result["field_count"]
+    prefixes = sorted({f.split("_")[0] for f in result["fields"]})
+    assert prefixes == ["CFLD", "ERQK", "HRCN", "IFLD", "WFIR"]
+
+
+def test_inspect_without_a_pattern_returns_every_field(tmp_path):
+    workspace = Workspace(tmp_path)
+    workspace.stage("t", pd.DataFrame({"a": [1], "b": [2]}))
+    result = make_inspect_tool(workspace).handler({"layer": "t"})
+
+    assert result["matched_field_count"] == result["field_count"] == 2
+
+
+def test_inspect_reports_sample_values_so_a_name_is_not_the_only_evidence(tmp_path):
+    workspace = Workspace(tmp_path)
+    workspace.stage("t", pd.DataFrame({"rating": ["Relatively High", "Very High", None]}))
+    result = make_inspect_tool(workspace).handler({"layer": "t"})
+
+    assert result["sample_values"]["rating"] == ["Relatively High", "Very High"]
+
+
+def test_inspect_reports_geometry_types_and_crs_for_a_vector_layer(tmp_path):
+    workspace = Workspace(tmp_path)
+    frame = gpd.GeoDataFrame({"a": [1]}, geometry=[Point(0, 0)], crs="EPSG:4326")
+    workspace.stage("t", frame)
+    result = make_inspect_tool(workspace).handler({"layer": "t"})
+
+    assert result["geometry_types"] == ["Point"]
+    assert result["epsg"] == 4326
+
+
+def test_inspect_names_the_staged_layers_when_asked_for_one_that_is_not(tmp_path):
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", pd.DataFrame({"a": [1]}))
+    with pytest.raises(ToolError, match="tracts"):
+        make_inspect_tool(workspace).handler({"layer": "svi"})
+
+
+def test_inspect_rejects_an_invalid_pattern_rather_than_matching_nothing(tmp_path):
+    workspace = Workspace(tmp_path)
+    workspace.stage("t", pd.DataFrame({"a": [1]}))
+    with pytest.raises(ToolError, match="not a valid regular expression"):
+        make_inspect_tool(workspace).handler({"layer": "t", "pattern": "([unclosed"})
+
+
+def test_fetch_uses_a_plain_fetch_for_a_source_that_cannot_page(tmp_path):
+    """Five registered sources have no fetch_all, among them the earthquake catalogue.
+
+    Dispatching on the source's own capability rather than assuming paging is what keeps a
+    hazard other than flood reachable at all: calling fetch_all unconditionally would fail on
+    every non-ArcGIS source in the registry.
+    """
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+    payload = _geojson_payload(source="usgs_earthquake_catalog")
+
+    assert not hasattr(
+        __import__("beacon.sources", fromlist=["registry"]).registry.get(
+            "usgs_earthquake_catalog"
+        ),
+        "fetch_all",
+    )
+    with patch("beacon.sources.base.Source.fetch", return_value=payload) as fetch:
+        result = tool.handler({"source": "usgs_earthquake_catalog", "stage_as": "quakes"})
+
+    assert fetch.called
+    assert result["paged"] is False
+    assert result["staged_as"] == "quakes"
+
+
+def test_fetch_reports_that_a_paged_source_was_paged(tmp_path):
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+
+    with _service(_geojson_payload()):
+        result = tool.handler({"source": "tigerweb_census_tracts"})
+
+    assert result["paged"] is True
+
+
+def _wide_payload(rows: int) -> Payload:
+    """A payload the size of a national table rather than a county's."""
+    return Payload(
+        data={
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [0, 0]},
+                    "properties": {"GEOID": str(i)},
+                }
+                for i in range(rows)
+            ]
+        },
+        source="fema_nri_tract",
+        url="https://example.invalid",
+        body_type="geojson",
+        epsg=4326,
+    )
+
+
+def test_an_unscoped_fetch_is_refused_and_stages_nothing(tmp_path):
+    """The failure the first live run hit: a county asked for, a nation returned, nothing wrong.
+
+    Every tool reported success and the analysis would have proceeded on a study area 76 times
+    the intended size. The guard makes it loud, and the message names the parameters that were
+    actually sent so the agent can see the gap rather than guess at it.
+    """
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+
+    with _service(_wide_payload(UNSCOPED_ROW_LIMIT + 1)):
+        with pytest.raises(ToolError, match="no parameters at all"):
+            tool.handler({"source": "fema_nri_tract"})
+
+    assert workspace.layers == {}
+
+
+def test_the_refusal_names_the_parameters_that_were_sent(tmp_path):
+    tool = make_fetch_tool(Workspace(tmp_path), _manifest())
+
+    with _service(_wide_payload(UNSCOPED_ROW_LIMIT + 1)):
+        with pytest.raises(ToolError, match="this fetch sent: where"):
+            tool.handler({"source": "fema_nri_tract", "params": {"where": "1=1"}})
+
+
+def test_a_large_fetch_is_allowed_when_the_caller_says_it_meant_it(tmp_path):
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+
+    with _service(_wide_payload(UNSCOPED_ROW_LIMIT + 1)):
+        result = tool.handler({"source": "fema_nri_tract", "allow_unscoped": True})
+
+    assert result["rows"] == UNSCOPED_ROW_LIMIT + 1
+
+
+def test_a_county_sized_fetch_passes_without_the_flag(tmp_path):
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+
+    with _service(_wide_payload(1115)):
+        result = tool.handler({"source": "fema_nri_tract", "params": {"where": "STCOFIPS='48201'"}})
+
+    assert result["rows"] == 1115
+
+
+def test_an_unscoped_query_is_refused_before_anything_is_downloaded(tmp_path):
+    """The count probe, which is the difference between a fast refusal and a slow one.
+
+    Watching a live run climb past three gigabytes of resident memory over several minutes,
+    only to be refused once the payload was already in hand, is what this exists to prevent.
+    ``fetch_all`` is patched to raise: if the probe does its job, it is never reached.
+    """
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+
+    with patch(
+        "beacon.sources.base.Source.fetch",
+        return_value=_count_payload(85_154),
+    ):
+        with patch(
+            "beacon.sources.base.ArcGISFeatureSource.fetch_all",
+            side_effect=AssertionError("the full fetch must not be reached"),
+        ):
+            with pytest.raises(ToolError, match="85,154 records match"):
+                tool.handler({"source": "fema_nri_tract"})
+
+    assert workspace.layers == {}
+
+
+def test_a_failed_count_probe_falls_through_to_the_slower_check(tmp_path):
+    """A source with no usable count endpoint must still be fetchable."""
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+
+    with patch("beacon.sources.base.Source.fetch", side_effect=RuntimeError("no count endpoint")):
+        with patch(
+            "beacon.sources.base.ArcGISFeatureSource.fetch_all", return_value=_wide_payload(20)
+        ):
+            result = tool.handler({"source": "fema_nri_tract"})
+
+    assert result["rows"] == 20
+
+
+# -- fetch: rejecting parameters a source's own PARAMETERS contract does not declare -------
+
+
+def test_fetch_rejects_the_exact_bad_params_from_the_real_run(tmp_path):
+    """state_fips/county_fips: the first of four guesses a live agent run actually made.
+
+    ``ArcGISFeatureSource.build_request`` reads only the keys it knows and silently drops
+    everything else, so this exact call ran unfiltered against the whole national table and
+    came back with all 85,154 tracts -- no error, no warning. The fix rejects both keys before
+    any request is built. Wrapped in ``_service`` anyway, as a belt-and-braces guarantee this
+    stays offline even if a future change moved the rejection later than the count probe --
+    if that happened this test should fail loudly on a real HTTP call, not hang on one.
+    """
+    tool = make_fetch_tool(Workspace(tmp_path), _manifest())
+
+    with _service(_wide_payload(1115)):
+        with pytest.raises(ToolError) as exc_info:
+            tool.handler(
+                {
+                    "source": "fema_nri_tract",
+                    "params": {"state_fips": "48", "county_fips": "201"},
+                }
+            )
+
+    message = str(exc_info.value)
+    assert "state_fips" in message
+    assert "county_fips" in message
+    assert "where" in message
+
+
+def test_fetch_does_not_reject_the_sources_own_declared_parameters(tmp_path):
+    """The other side of the gate: a source's own declared parameters must keep working.
+
+    ``fema_nri_tract`` declares both ``where`` and ``out_fields`` in
+    ``ArcGISFeatureSource.PARAMETERS``; sending them must still reach the real fetch rather
+    than being rejected as unknown, or every legitimate scoped query would break alongside the
+    unscoped ones this gate exists to catch.
+    """
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+
+    with _service(_wide_payload(5)):
+        result = tool.handler(
+            {
+                "source": "fema_nri_tract",
+                "params": {"where": "STCOFIPS='48201'", "out_fields": "GEOID,EAL_VALT"},
+            }
+        )
+
+    assert result["rows"] == 5
+
+
+def test_fetch_leaves_an_undeclared_sources_params_unvalidated(tmp_path):
+    """A source with no enforceable PARAMETERS contract must still pass its params through.
+
+    Every registered source now declares ``PARAMETERS``, but ``nhc_active_storms`` genuinely
+    takes none and declares an empty mapping, which is falsy -- so ``fetch`` has nothing to
+    check against and must not start rejecting arguments it cannot adjudicate.
+    """
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+    payload = _geojson_payload(source="nhc_active_storms")
+
+    with patch("beacon.sources.base.Source.fetch", return_value=payload) as fetch:
+        result = tool.handler(
+            {"source": "nhc_active_storms", "params": {"totally_made_up_param": "still passes"}}
+        )
+
+    assert fetch.call_args.kwargs["totally_made_up_param"] == "still passes"
+    assert result["staged_as"] == "nhc_active_storms"
+
+
+def test_fetch_rejects_an_unknown_param_once_a_source_declares_its_contract(tmp_path):
+    """The other half of the same rule: a declared contract is enforced.
+
+    ``usgs_earthquake_catalog`` declares its four real parameters, so a misspelled or invented
+    argument is caught at the tool boundary instead of being dropped silently by
+    ``build_request`` -- the defect class that produced an unscoped national fetch.
+    """
+    workspace = Workspace(tmp_path)
+    tool = make_fetch_tool(workspace, _manifest())
+
+    with pytest.raises(ToolError) as caught:
+        tool.handler(
+            {
+                "source": "usgs_earthquake_catalog",
+                "params": {"min_magnitude": 2.5, "totally_made_up_param": "caught"},
+            }
+        )
+
+    assert "totally_made_up_param" in str(caught.value)
+
+
+# -- ask_person ----------------------------------------------------------------------------
+
+
+def test_a_question_needs_at_least_two_concrete_options(tmp_path):
+    """An open question hands the analyst's job back to the person being asked.
+
+    Chakraborty et al. find comparative presentation speeds convergence on a preference, so the
+    tool refuses to carry anything that is not a choice between stated alternatives.
+    """
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    tool = make_ask_person_tool(_manifest())
+    with pytest.raises(ToolError, match="at least two concrete"):
+        tool.handler(
+            {"question": "what should I do?", "options": ["one"], "recommended": "one",
+             "gap_kind": "ambiguous"}
+        )
+
+
+def test_the_agent_must_say_which_option_it_would_pick(tmp_path):
+    """Storing only the final answer makes the agent's own accuracy uncomputable afterwards."""
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    tool = make_ask_person_tool(_manifest())
+    with pytest.raises(ToolError, match="not among"):
+        tool.handler(
+            {"question": "a or b?", "options": ["a", "b"], "recommended": "c",
+             "gap_kind": "ambiguous"}
+        )
+
+
+def test_asking_is_triggered_by_the_kind_of_gap_not_by_confidence(tmp_path):
+    """A confidence trigger fails in exactly the retrieval-heavy setting this pipeline runs in."""
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    tool = make_ask_person_tool(_manifest())
+    with pytest.raises(ToolError, match="not because you feel"):
+        tool.handler(
+            {"question": "a or b?", "options": ["a", "b"], "recommended": "a",
+             "gap_kind": "i am not sure"}
+        )
+
+
+def test_with_nobody_reachable_the_agents_answer_stands_and_the_run_says_so(tmp_path):
+    """Blocking a batch run forever on an unanswerable question is worse than proceeding loudly."""
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    manifest = _manifest()
+    tool = make_ask_person_tool(manifest)
+    result = tool.handler(
+        {"question": "Count coastal flooding too?", "options": ["both", "riverine"],
+         "recommended": "both", "gap_kind": "ambiguous"}
+    )
+
+    assert result["answer"] == "both"
+    assert result["answered_by"] == "nobody"
+    assert manifest.choices[0].settled_by.value == "default"
+    assert any("nobody was asked" in n for n in manifest.notes)
+
+
+def test_a_person_who_answers_is_recorded_as_having_answered(tmp_path):
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    manifest = _manifest()
+    tool = make_ask_person_tool(manifest, answerer=lambda payload: "riverine")
+    result = tool.handler(
+        {"question": "Count coastal flooding too?", "options": ["both", "riverine"],
+         "recommended": "both", "gap_kind": "ambiguous"}
+    )
+
+    assert result["answer"] == "riverine"
+    assert result["answered_by"] == "human"
+    assert manifest.choices[0].settled_by.value == "human"
+    # The agent's own proposal survives as an alternative, so agreement stays computable.
+    assert "both" in manifest.choices[0].alternatives
+
+
+def test_an_unreachable_answerer_does_not_crash_the_run(tmp_path):
+    from beacon.agent.toolbelt import make_ask_person_tool
+
+    def explode(_payload):
+        raise RuntimeError("nobody home")
+
+    manifest = _manifest()
+    tool = make_ask_person_tool(manifest, answerer=explode)
+    result = tool.handler(
+        {"question": "a or b?", "options": ["a", "b"], "recommended": "a",
+         "gap_kind": "contradictory"}
+    )
+
+    assert result["answered_by"] == "nobody"
+    assert any("could not reach a person" in n for n in manifest.notes)
+
+
+# ------------------------------------------------------------------------------------------
+# Staging an object payload -- the shape that cost a live run ten tool calls
+# ------------------------------------------------------------------------------------------
+
+
+def test_staging_unwraps_a_records_envelope_into_rows(tmp_path):
+    """A JSON envelope must be unwrapped, not staged as one row containing a blob.
+
+    Observed live: CMS returned ``{results: [...], count, schema, query}`` and staging wrote a
+    1x4 table whose single row held the whole response. The agent then spent ten ``run_code``
+    calls trying to parse a frame that had nothing in it, misdiagnosing itself as an "encoding
+    issue" the whole way. A one-row envelope is indistinguishable from a one-row result, which
+    is the same failure shape as a silently truncated layer.
+    """
+    from beacon.agent.toolbelt import _to_frame
+
+    payload = Payload(
+        data={
+            "results": [{"name": "Ben Taub", "city": "Houston"}, {"name": "Katy", "city": "Katy"}],
+            "count": 2,
+            "schema": {},
+            "query": {},
+        },
+        source="cms_hospitals",
+        url="https://data.cms.gov/provider-data/api/1/datastore/query/xubh-q36u/0",
+        body_type="json",
+        epsg=None,
+    )
+
+    frame = _to_frame(payload)
+
+    assert len(frame) == 2
+    assert list(frame.columns) == ["name", "city"]
+
+
+def test_staging_keeps_a_genuine_single_record_as_one_row():
+    """Unwrapping must not fire on a source whose answer really is one record."""
+    from beacon.agent.toolbelt import _to_frame
+
+    frame = _to_frame(
+        Payload(data={"value": 12.4, "units": "m"}, source="x", url="u", body_type="json", epsg=None)
+    )
+
+    assert len(frame) == 1
+    assert set(frame.columns) == {"value", "units"}
+
+
+def test_staging_refuses_an_ambiguous_envelope_rather_than_guessing():
+    """Two candidate record lists means which one holds the data is a guess."""
+    from beacon.agent.toolbelt import _to_frame
+
+    payload = Payload(
+        data={"a": [{"x": 1}], "b": [{"y": 2}]},
+        source="hypothetical",
+        url="u",
+        body_type="json",
+        epsg=None,
+    )
+
+    with pytest.raises(ToolError) as caught:
+        _to_frame(payload)
+
+    assert "more than one list of records" in str(caught.value)
+
+
+def test_a_source_that_arrives_after_a_failure_is_marked_recovered(tmp_path):
+    """A staged source must stop being reported as one that never arrived.
+
+    ``mark_recovered`` was called only by the old pipeline's acquire stage, so on the agent path
+    a failed attempt never cleared. An earthquake run retried ``fema_nri_tract`` with a corrected
+    field list, got 466 rows and 470 columns, computed its whole ranking from them, and still
+    shipped a blocking finding saying the source did not arrive.
+    """
+    workspace = Workspace(tmp_path)
+    manifest = _manifest()
+    manifest.record_fetch(
+        Fetch(
+            source="fema_nri_tract",
+            url="https://example.invalid/query",
+            ok=False,
+            seconds=0.1,
+            http_status=400,
+            attempts=1,
+            error="'outFields' parameter is invalid",
+        )
+    )
+    tool = make_fetch_tool(workspace, manifest)
+    payload = _geojson_payload(source="fema_nri_tract")
+
+    with patch("beacon.sources.base.ArcGISFeatureSource.fetch_all", return_value=payload):
+        tool.handler({"source": "fema_nri_tract", "params": {"where": "STCOFIPS = '06071'"}})
+
+    failed = [f for f in manifest.fetches if not f.ok]
+    assert len(failed) == 1, "the failed attempt must stay in the record"
+    assert failed[0].recovered is True, "and must be marked recovered once the source arrived"

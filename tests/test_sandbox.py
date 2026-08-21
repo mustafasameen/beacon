@@ -1,0 +1,276 @@
+"""Tests for beacon.sandbox.
+
+Run with `PYTHONPATH=src python3 -m pytest tests/test_sandbox.py -q` from the repo root.
+Plain pytest, no real network access required anywhere here: the import-policy tests for
+``socket`` check whether the name is importable, not whether a connection succeeds.
+
+Timeout-based tests use a one-to-two-second timeout, per the instruction that the suite
+should stay fast; the process-cleanliness tests add only a small, fixed grace period on
+top of that for teardown to finish, not additional waiting on the sandboxed process itself.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import time
+
+import pytest
+
+from beacon.manifest import Manifest
+from beacon.sandbox import ExecutionResult, ExecutionSandbox, run_with_repair
+from beacon.sandbox.core import _BOOTSTRAP_SCRIPT
+from beacon.sandbox.policy import BLOCKED_IMPORTS, check_import
+
+# -- basic execution ------------------------------------------------------------------
+
+
+def test_hello_world_runs_and_captures_stdout():
+    with ExecutionSandbox(timeout=10) as sandbox:
+        result = sandbox.run("print('hello world')")
+    assert isinstance(result, ExecutionResult)
+    assert result.ok is True
+    assert result.stdout == "hello world\n"
+    assert result.returncode == 0
+    assert result.timed_out is False
+    assert result.code == "print('hello world')"
+
+
+def test_syntax_error_is_a_clean_failure_not_a_parent_exception():
+    # If the parent tried to compile submitted code itself, this would raise SyntaxError
+    # out of sandbox.run() and this test would error rather than exercise any assertion.
+    with ExecutionSandbox(timeout=10) as sandbox:
+        result = sandbox.run("def broken(:\n    pass\n")
+    assert result.ok is False
+    assert result.returncode != 0
+    assert result.timed_out is False
+    assert "SyntaxError" in result.stderr
+
+
+def test_unhandled_exception_is_a_clean_failure():
+    with ExecutionSandbox(timeout=10) as sandbox:
+        result = sandbox.run("raise ValueError('boom')")
+    assert result.ok is False
+    assert "ValueError: boom" in result.stderr
+
+
+# -- timeouts (kept to one to two seconds) ---------------------------------------------
+
+
+def test_infinite_loop_is_killed_at_wall_clock_timeout():
+    with ExecutionSandbox(timeout=1.0) as sandbox:
+        start = time.monotonic()
+        result = sandbox.run("while True:\n    pass\n")
+        elapsed = time.monotonic() - start
+    assert result.timed_out is True
+    assert result.ok is False
+    assert elapsed < 5.0  # well above the 1s timeout, well below "the suite hung"
+
+
+def test_memory_hog_is_killed_not_the_test_process():
+    # RLIMIT_AS does not stop this on macOS (see limits.py); the wall-clock timeout is
+    # the mechanism that actually bounds it there. The property under test is that this
+    # test process is still here to make the assertion below, whichever mechanism fired.
+    with ExecutionSandbox(timeout=1.5, max_memory_mb=256) as sandbox:
+        result = sandbox.run(
+            "data = []\n"
+            "while True:\n"
+            "    data.append(bytearray(50 * 1024 * 1024))\n"
+        )
+    assert result.ok is False
+    assert result.returncode != 0
+
+
+def test_timeout_kill_leaves_no_lingering_process():
+    with ExecutionSandbox(timeout=1.0) as sandbox:
+        result = sandbox.run("import time\ntime.sleep(30)\n")
+    assert result.timed_out is True
+
+    # Poll to a deadline rather than sleeping a fixed grace period and asserting once. The
+    # property under test is that no sandbox process survives the kill, not that the operating
+    # system reaps it within any particular number of milliseconds. A single fixed sleep makes
+    # this fail under load, which is exactly when the suite is most likely to be running, and a
+    # test that fails for reasons unrelated to its subject teaches everyone to rerun it.
+    deadline = time.monotonic() + 10.0
+    lingering = "unchecked"
+    while time.monotonic() < deadline:
+        check = subprocess.run(
+            ["pgrep", "-f", str(_BOOTSTRAP_SCRIPT)], capture_output=True, text=True
+        )
+        lingering = check.stdout.strip()
+        if not lingering:
+            break
+        time.sleep(0.1)
+    assert lingering == "", f"lingering sandbox process(es) after 10s: {lingering!r}"
+
+
+# -- output truncation ------------------------------------------------------------------
+
+
+def test_output_over_cap_is_truncated_with_head_and_tail():
+    with ExecutionSandbox(timeout=10, max_output_bytes=1000) as sandbox:
+        result = sandbox.run(
+            "print('HEAD_MARKER', end='')\n"
+            "print('x' * 5000, end='')\n"
+            "print('TAIL_MARKER', end='')\n"
+        )
+    assert result.ok is True
+    assert result.stdout.startswith("HEAD_MARKER")
+    assert result.stdout.endswith("TAIL_MARKER")
+    assert "truncated" in result.stdout
+    assert len(result.stdout) < 5000
+
+
+def test_output_under_cap_is_returned_exactly():
+    with ExecutionSandbox(timeout=10, max_output_bytes=1_000_000) as sandbox:
+        result = sandbox.run("print('short output')")
+    assert result.stdout == "short output\n"
+    assert "truncated" not in result.stdout
+
+
+# -- artifacts and working-directory lifecycle -------------------------------------------
+
+
+def test_file_written_by_code_appears_in_artifacts():
+    with ExecutionSandbox(timeout=10) as sandbox:
+        result = sandbox.run(
+            "from pathlib import Path\nPath('output.txt').write_text('data')\n"
+        )
+        assert result.ok is True
+        assert len(result.artifacts) == 1
+        assert result.artifacts[0].name == "output.txt"
+        assert result.artifacts[0].read_text() == "data"
+
+
+def test_working_directory_is_removed_on_exit():
+    with ExecutionSandbox(timeout=10) as sandbox:
+        workdir = sandbox.workdir
+        assert workdir.exists()
+    assert not workdir.exists()
+
+
+def test_run_outside_context_manager_raises():
+    sandbox = ExecutionSandbox(timeout=10)
+    with pytest.raises(RuntimeError):
+        sandbox.run("print('nope')")
+
+
+# -- import policy ------------------------------------------------------------------------
+
+
+def test_check_import_allows_a_listed_module():
+    check_import("json")  # must not raise
+
+
+def test_check_import_rejects_module_not_on_allowlist():
+    with pytest.raises(ImportError):
+        check_import("some_totally_unlisted_module")
+
+
+@pytest.mark.parametrize("module", sorted(BLOCKED_IMPORTS))
+def test_check_import_rejects_each_default_blocked_module(module):
+    with pytest.raises(ImportError):
+        check_import(module)
+
+
+def test_blocked_import_fails_inside_the_sandbox():
+    with ExecutionSandbox(timeout=10) as sandbox:
+        result = sandbox.run("import subprocess\nprint('should not print')\n")
+    assert result.ok is False
+    assert "subprocess" in result.stderr
+    assert "should not print" not in result.stdout
+
+
+def test_allowed_stdlib_import_succeeds():
+    with ExecutionSandbox(timeout=10) as sandbox:
+        result = sandbox.run(
+            "import json, math, statistics\n"
+            "print(json.dumps({'pi': round(math.pi, 2)}))\n"
+        )
+    assert result.ok is True
+    assert "3.14" in result.stdout
+
+
+def test_allowed_geospatial_import_succeeds():
+    with ExecutionSandbox(timeout=20) as sandbox:
+        result = sandbox.run(
+            "import geopandas as gpd\n"
+            "from shapely.geometry import Point\n"
+            "gdf = gpd.GeoDataFrame({'a': [1]}, geometry=[Point(0, 0)], crs='EPSG:4326')\n"
+            "print(len(gdf))\n"
+        )
+    assert result.ok is True, result.stderr
+    assert result.stdout.strip() == "1"
+
+
+def test_allow_network_lifts_the_socket_import_block():
+    with ExecutionSandbox(timeout=10, allow_network=False) as sandbox:
+        blocked = sandbox.run("import socket\n")
+    assert blocked.ok is False
+
+    with ExecutionSandbox(timeout=10, allow_network=True) as sandbox:
+        allowed = sandbox.run("import socket\nprint('ok')\n")
+    assert allowed.ok is True
+
+    # allow_network is specifically about network, not about process/filesystem escape:
+    # subprocess stays blocked either way.
+    with ExecutionSandbox(timeout=10, allow_network=True) as sandbox:
+        still_blocked = sandbox.run("import subprocess\n")
+    assert still_blocked.ok is False
+
+
+# -- run_with_repair ------------------------------------------------------------------------
+
+
+def test_run_with_repair_stops_at_max_attempts():
+    repair_calls = []
+
+    def never_fixes(code: str, result: ExecutionResult) -> str:
+        repair_calls.append(code)
+        return code  # keeps returning the same broken code
+
+    with ExecutionSandbox(timeout=10) as sandbox:
+        result = run_with_repair(
+            sandbox, "raise ValueError('always broken')", never_fixes, max_attempts=3
+        )
+    assert result.ok is False
+    # repair is called after attempts 1 and 2, but not after the 3rd and last attempt
+    assert len(repair_calls) == 2
+
+
+def test_run_with_repair_succeeds_partway_through():
+    repair_calls = []
+
+    def fix(code: str, result: ExecutionResult) -> str:
+        repair_calls.append(code)
+        return "print('fixed')"
+
+    with ExecutionSandbox(timeout=10) as sandbox:
+        result = run_with_repair(
+            sandbox, "raise ValueError('broken')", fix, max_attempts=5
+        )
+    assert result.ok is True
+    assert result.stdout.strip() == "fixed"
+    assert len(repair_calls) == 1  # fixed after the first failure; no need to keep trying
+
+
+def test_run_with_repair_records_every_attempt_on_manifest():
+    manifest = Manifest(prompt="test run_with_repair")
+
+    def fix(code: str, result: ExecutionResult) -> str:
+        return "print('ok')"
+
+    with ExecutionSandbox(timeout=10) as sandbox:
+        run_with_repair(
+            sandbox, "raise ValueError()", fix, max_attempts=2, manifest=manifest
+        )
+    assert len(manifest.notes) == 2
+    assert "attempt 1/2" in manifest.notes[0]
+    assert "attempt 2/2" in manifest.notes[1]
+
+
+def test_run_with_repair_rejects_out_of_range_max_attempts():
+    with ExecutionSandbox(timeout=10) as sandbox:
+        with pytest.raises(ValueError):
+            run_with_repair(sandbox, "print(1)", lambda c, r: c, max_attempts=11)
+        with pytest.raises(ValueError):
+            run_with_repair(sandbox, "print(1)", lambda c, r: c, max_attempts=0)

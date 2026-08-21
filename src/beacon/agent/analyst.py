@@ -1,0 +1,431 @@
+"""The loop: a goal in, a ranking out, with the agent composing its own analysis.
+
+This is the part that makes BEACON an agent rather than a pipeline with a language model bolted
+to the front. The eleven-stage sequence it replaces was a workflow a person wrote; the agent
+executed one step of it and the other ten ran regardless of anything it decided. Here the agent
+holds the tools and decides the order: which sources answer the request, what is actually in
+them, what code reduces them to a ranking, and what to do when that code fails.
+
+**What this module does not do is verify the result.** The critic, the sensitivity decomposition,
+the noise floor and the gate all run afterwards, against whatever came back, and they are
+deliberately not tools the agent can call: a generator that grades its own work is not an
+independent check. Keeping generation and evaluation in separate hands is the property NORA
+calls generator-evaluator separation, and it is the reason an agent writing its own analysis code
+is defensible here rather than reckless.
+
+The agent is required to finish by handing back a ranking through the workspace helper. A run
+whose code executed cleanly and saved nothing has failed, and is reported as a failure rather
+than as an empty result -- see :meth:`beacon.agent.workspace.Workspace.read_result`.
+
+Design lineage: Realises designed stages 2 (Mission/Policy), 3 (Data Acquisition), 4 (Align),
+5 (Shared State) and 6 (Analyze) -- as capabilities the agent composes, not as a sequence.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import pandas as pd
+
+from beacon.agent.runtime import AgentResult, AgentRuntime
+from beacon.agent.tools import (
+    ToolError,
+    ToolSpec,
+    make_describe_source_tool,
+    make_list_sources_tool,
+    make_record_choice_tool,
+    make_resolve_region_tool,
+    make_run_code_tool,
+)
+from beacon.agent.preflight import Preflight, make_declare_tool
+from beacon.agent.toolbelt import make_ask_person_tool, make_fetch_tool, make_inspect_tool
+from beacon.agent.workspace import Workspace
+from beacon.errors import BeaconError
+from beacon.manifest import Choice, Manifest
+from beacon.sandbox import ExecutionSandbox
+
+STAGE = "analyst"
+
+#: What the agent is told it is for. Written as instructions to an analyst rather than as a
+#: description of a system, because it is read by something deciding what to do next, not by
+#: someone maintaining this file. The ordering advice is advice: nothing here enforces a
+#: sequence, and an agent that finds a better one is not doing anything wrong.
+SYSTEM = """\
+You are a spatial risk analyst. You are given a request about a hazard in a place, and you \
+produce an answer to *that* request, along with a record of the judgement calls you made getting \
+there.
+
+Work out what the request is actually asking about before you decide what to compute. The thing \
+being scored is whatever the request is about -- census tracts when someone asks where people are \
+at risk, hospitals or schools or shelters when they ask about critical facilities, road segments \
+when they ask about access, a hex grid when no administrative unit fits. Do not default to census \
+tracts because that is the commonest case; a request about hospitals answered with a tract ranking \
+is the wrong answer, however well computed.
+
+You have tools for finding data, looking at it, and running Python against it. Nothing about the \
+analysis is pre-written: you decide which sources answer the request, which of their columns \
+hold what you need, and what code turns them into a ranking.
+
+How the work usually goes:
+
+1. resolve_region on the place named in the request. County names are not guessable and this is \
+the only way to get the FIPS codes a query needs. Use the canonical name it returns.
+2. list_sources, then describe_source on the ones that look relevant. Registry names are not the \
+common names of datasets, so do not guess them.
+3. fetch each source you need. Give it the source's own parameters -- describe_source tells you \
+what those are. A county-level query usually needs a filter naming the county's FIPS codes.
+4. inspect every layer you fetched. Do not assume which column holds what you want. A wide layer \
+may have hundreds of fields; use inspect's pattern argument to search them. Field names do not \
+tell you whether a column is a dollar figure, a score, a percentile or a categorical rating, so \
+read the sample values before you use a column in arithmetic.
+5. run_code to do the analysis. Your code runs in a sandbox with the layers you fetched staged \
+as files. Import beacon_ws: beacon_ws.layers() lists them, beacon_ws.load(name) opens one. \
+Finish by calling beacon_ws.save_result(frame, unit_column, score_column, what, units) -- \
+unit_column names whatever identifies the things you scored, score_column the quantity to order \
+by, and what says in a few words what that quantity is ("expected annual loss in dollars", "hours \
+until egress"), and units the plain plural word for what you scored ("hospitals", "census \
+tracts", "road segments"), because a bare number called "score" over rows called "FACILITY_ID" \
+tells a reader nothing. Computing a result \
+and not saving it means the run produced nothing.
+5a. Read every discretionary value through beacon_ws.choice("name", default) rather than writing \
+it as a literal, and use the same name you pass to record_choice. Weights, thresholds, which \
+column to use, how to treat missing values: all of these go through choice(). This matters more \
+than it looks. After you finish, your code is re-executed with different values in place of \
+those, to measure how much each decision actually moved the ranking. A value written as a \
+literal cannot be varied, so it is reported as having had no effect -- which is not the same \
+as having had none. Write the analysis so it still runs correctly for every alternative you \
+list, because every one of them will be run.
+6. record_choice for every decision you made that a reasonable analyst could have made \
+differently, with the alternatives you did not take. Record one decision as one choice. If two \
+values move together -- a pair of weights that must sum to one, a threshold and the units it is \
+expressed in -- they are a single decision and must be recorded as a single choice whose levels \
+are the coherent combinations, not as separate choices. Recorded separately they get varied \
+independently, which both produces combinations that make no sense (two weights of 0.7) and \
+multiplies the work: six choices with four or five levels each is two thousand runs of your \
+analysis, and most of them meaningless. List at most TWO alternatives per choice, and make \
+them SPAN the plausible range rather than sit next to what you took. If you took 0.5 on a \
+weight, the useful alternatives are something like 0.2 and 0.8 -- positions a different analyst \
+would actually defend -- not 0.4 and 0.6, which differ from your own answer by less than the \
+data's own uncertainty and tell a reader nothing. Two well-separated alternatives are worth more \
+than five clustered ones. Not every value you can \
+think of. The cost is multiplicative, not additive -- six choices with five alternatives each is \
+over two thousand runs of your analysis, and the extra ones buy almost nothing because the \
+interesting comparison is between genuinely different positions, not between 0.6 and 0.7.
+Every alternative must be a value your own code can actually use -- the number, the column \
+name, the string your code branches on. Never record advice as an alternative. "Weight toward \
+loss if ROI is the priority, toward vulnerability if equity is" is a sentence, not a value: \
+your code will be re-run with it in place of a weight, it will fail, and the question a person \
+sees will say nothing can be known about that option. If the reasoning is worth stating, it \
+belongs in the rationale, where it is read rather than executed. This is not paperwork: what you record here \
+is what gets varied afterwards to find out how much your choices moved the answer, and a choice \
+recorded without alternatives cannot be varied and drops out of that analysis entirely.
+
+Rules that matter:
+
+- Never invent a column name, a source name or a county name. Look each one up.
+- If a source fails, read the error. It usually says what it wanted.
+- If your code fails, read the traceback and fix it. That is expected, not a problem.
+- Prefer the raw components of an index over a composite one when the request asks you to weigh \
+two things against each other -- a composite that already blends them will double-count.
+- If the request is ambiguous in a way that changes the answer, record the reading you took as a \
+choice with its alternatives rather than picking silently.
+- If the request contradicts itself, or supports two readings that give different answers, or \
+turns on what matters rather than what is true, call ask_person BEFORE you commit to a reading. \
+Ask because of the kind of gap it is, not because you feel unsure -- a contradiction has no \
+defensible default, so guessing at one is the single option that is always wrong. Give at least \
+two concrete options and say which you would pick. Do not use it for anything a lookup settles.
+- Write every rationale and question to the person who will read it, not about them. They are \
+an emergency planner who knows the county and does not know your code. "I combined coastal and \
+riverine flood loss because Harris County touches Galveston Bay" is right; "the coastal component \
+was included in the loss metric" is not. Name places, not variables.
+- Finish when you have saved a ranking. Say briefly what you did and what you were unsure about, \
+in the same voice: you are telling someone what you found, not filing a report about yourself.
+"""
+
+
+class AnalysisFailed(BeaconError):
+    """The agent loop ended without a ranking this pipeline can verify."""
+
+
+@dataclass
+class AnalystRun:
+    """One completed analyst loop: what it produced, and the whole trace of how."""
+
+    ranking: pd.DataFrame
+    result: AgentResult
+    workspace: Workspace
+    manifest: Manifest
+    #: What the analyst declared this ranking to be -- unit column, score column, what the score
+    #: means, what the units are -- captured at the moment the ranking was read.
+    #:
+    #: Snapshotted rather than read from the workspace on demand, because the sweep re-executes
+    #: the analysis and every configuration rewrites ``result_meta.json``. A live read after a
+    #: sweep returns the *last* configuration's description, which then gets printed over the
+    #: headline run's numbers: one earthquake run labelled a 0-1 composite ranging 0.028-0.871
+    #: as "expected annual earthquake loss in dollars" in its own transcript.
+    result_meta: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def tool_calls(self) -> list[Any]:
+        return list(self.result.tool_calls)
+
+    @property
+    def steps(self) -> int:
+        return self.result.steps
+
+
+_BOUND_CHOICE = re.compile(r"""choice\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']""")
+
+
+def result_meta_of(run: Any) -> dict:
+    """The analyst's snapshot of what it declared its result to be.
+
+    Falls back to reading the workspace when the attribute is absent, which is the case for a run
+    pickled before ``AnalystRun.result_meta`` existed. The Streamlit view loads ``run.pkl`` from
+    disk, so an older pickle would otherwise raise ``AttributeError`` and take the page down. The
+    fallback is the pre-fix behaviour -- a live read a completed sweep may have overwritten -- so
+    it is a compatibility path, not an equivalent one.
+    """
+    meta = getattr(getattr(run, "analyst", run), "result_meta", None)
+    if meta:
+        return dict(meta)
+    return dict(run.workspace.result_meta())
+
+
+def _guard_late_choices(record_choice: ToolSpec, state: dict[str, str]) -> ToolSpec:
+    """Record a late choice and note that the analysis does not read it. Do not refuse it.
+
+    One rule -- a recorded choice with alternatives must be readable by the analysis -- used to
+    be enforced twice: at ``run_code`` when the code saved a result, and again here when a choice
+    was recorded afterwards. Two interruptions for one problem, and this was the one the agent
+    could not act on: by the time it fires the analysis has already run, so the only way out is
+    to re-run and re-record, which cost a live run two extra round trips.
+
+    ``run_code`` still refuses, because there the agent can rewrite and re-run and the fix is one
+    step away. Here the choice is recorded, and the note travels with it: ``verify.inert_choices``
+    already reports an unbound choice as blocking, so the problem is caught either way and a
+    person reads about it once instead of the agent being stopped about it twice.
+    """
+
+    def handler(tool_input: dict[str, Any]) -> Any:
+        result = record_choice.handler(tool_input)
+        saved = state.get("saved_code")
+        name = str(tool_input.get("name") or "")
+        alternatives = tool_input.get("alternatives") or []
+        if saved and name and alternatives and name not in set(_BOUND_CHOICE.findall(saved)):
+            note = (
+                f"recorded, but the analysis that produced the answer does not read {name!r}. "
+                f"Its measured effect will be zero whatever it would really have done. If it "
+                f"matters, bind it -- {name} = beacon_ws.choice({name!r}, <the value you used>) "
+                "-- and re-run; if nothing turns on it, this is worth a note rather than a "
+                "choice with alternatives."
+            )
+            if isinstance(result, dict):
+                result = {**result, "note": note}
+        return result
+
+    return ToolSpec(
+        name=record_choice.name,
+        description=record_choice.description,
+        input_schema=record_choice.input_schema,
+        handler=handler,
+    )
+
+
+def _saves_the_answer(code: str) -> bool:
+    """Whether this code cell is the one that produces the run's answer.
+
+    Only that cell is gated. An analysis is written across several cells -- load a layer, look
+    at it, join it, then score it -- and most of them have no business binding a choice. Gating
+    all of them fires on the intermediate work and teaches the agent to paste every binding into
+    every cell, which is both noise and a step it did not need to spend.
+
+    ``Workspace.result_meta`` cannot answer this: it returns a default mapping rather than
+    ``None`` when no result exists, so testing it for ``None`` gates every cell in the run. That
+    was the first version of this check, and a live run spent two steps rediscovering it.
+    """
+    return "save_result" in code
+
+
+def _unbound_choices(manifest: Manifest, code: str) -> list[Choice]:
+    """Recorded choices with alternatives that the analysis code never reads.
+
+    Originally this enforced only *human*-settled choices, on the reasoning that a choice the
+    agent settled itself might describe an acquisition decision -- which source answered a
+    question, which substitution was made -- with no analysis variable to bind. That was too
+    generous. A Butte County wildfire run recorded ``wildfire_risk_metric`` with two real
+    alternatives, hard-coded ``'WFIR_EALT'`` instead of binding it, and shipped a sensitivity
+    analysis in which both reported effects were zero because every configuration re-ran
+    byte-identical code. One of those choices would have moved the top twenty by a tract.
+
+    The contract is now the plain reading of what recording a choice means: **if you say it could
+    have gone differently, the code has to let it go differently.** A decision with no analysis
+    variable behind it should be a note, not a choice with alternatives.
+
+    Enforcement stays cheap to satisfy and cheap to fail. The refusal does not clear the staged
+    result, so the worst case is the behaviour before this existed -- the run completes and
+    ``verify.inert_choices`` reports the unbound choice as blocking -- and the best case is a
+    rebind that costs one step.
+    """
+    bound = set(_BOUND_CHOICE.findall(code))
+    return [
+        choice
+        for choice in manifest.choices
+        if choice.alternatives and choice.name not in bound
+    ]
+
+
+def build_tools(
+    *,
+    workspace: Workspace,
+    manifest: Manifest,
+    sandbox: ExecutionSandbox,
+    runtime: AgentRuntime,
+    repair: bool = True,
+    answerer: Any = None,
+    preflight: Preflight | None = None,
+) -> list[ToolSpec]:
+    """Assemble the analyst's tool belt.
+
+    Rich rather than minimal, deliberately. A smaller surface would put less in the model's
+    context, but context economy is not what this system is judged on, and every capability
+    left out of the belt is one the agent has to reconstruct in generated code from a worse
+    starting point. ``run_code`` sits beside the belt rather than replacing it: the belt raises
+    the floor, generated code removes the ceiling.
+
+    ``repair`` wires the model back into its own failures, which is what makes ``run_code``
+    cover the "debug" in *write, execute and debug* rather than only the first two.
+    """
+    preflight = preflight if preflight is not None else Preflight()
+    #: The last code that saved a result, so record_choice can check a late choice
+    #: against it. Shared between the two tools rather than recomputed.
+    state: dict[str, str] = {}
+    run_code = make_run_code_tool(
+        sandbox=sandbox,
+        manifest=manifest,
+        repair=runtime.make_repair() if repair else None,
+    )
+    def _run_guarded(payload: dict[str, Any]) -> Any:
+        """Refuse before the analysis, then check what the analysis actually bound.
+
+        The pre-check is the preflight gate: no code runs until the open questions have been
+        declared and asked. The post-check is the other half, and it exists because a run can
+        satisfy every gate and still produce an answer nobody can vary.
+
+        Observed on the first live facility run: the agent asked two questions, a person
+        answered both, and the analysis then hard-coded the answers instead of reading them
+        through ``beacon_ws.choice``. The result was correct and the alternatives were
+        unreplayable, so the sweep varied five choices across 243 configurations, every one
+        produced an identical answer, and the decomposition reported 0.0000 for everything --
+        which reads as an unusually robust result rather than a disconnected one.
+
+        The refusal does not clear the staged result. If the agent cannot or will not rebind,
+        the run still has an answer, and ``verify.inert_choices`` reports the unbound choice as
+        a blocking finding. Failing closed here would trade a real answer for no answer at all,
+        on a step budget that recovery from a flaky service can already exhaust.
+        """
+        preflight.require_ready()
+        result = run_code.handler(payload)
+        code = payload.get("code") or ""
+        if _saves_the_answer(code):
+            state["saved_code"] = code
+        unbound = _unbound_choices(manifest, code)
+        if unbound and _saves_the_answer(code):
+            named = ", ".join(repr(c.name) for c in unbound)
+            lines = "\n".join(
+                f"    {c.name} = beacon_ws.choice({c.name!r}, {c.taken!r})" for c in unbound
+            )
+            raise ToolError(
+                f"the analysis saved a result without reading {named}. Each was recorded with "
+                "alternatives -- a claim that it could have gone differently -- and the code "
+                "hard-codes it instead of binding it, so the run cannot show what the other "
+                "options would have done and the choice drops out of the reported uncertainty "
+                "as though it never mattered.\n\nBind each one and re-run:\n"
+                f"{lines}\n\nUse the variable everywhere the value is used. The result you "
+                "just saved is kept, so this costs a rewrite and not the analysis."
+            )
+        return result
+
+    guarded = ToolSpec(
+        name=run_code.name,
+        description=run_code.description,
+        input_schema=run_code.input_schema,
+        handler=_run_guarded,
+    )
+
+    return [
+        make_list_sources_tool(),
+        make_describe_source_tool(),
+        make_resolve_region_tool(manifest=manifest),
+        make_fetch_tool(workspace, manifest),
+        make_inspect_tool(workspace),
+        guarded,
+        _guard_late_choices(make_record_choice_tool(manifest=manifest, stage=STAGE), state),
+        make_ask_person_tool(manifest, answerer=answerer, preflight=preflight),
+        make_declare_tool(preflight, manifest),
+    ]
+
+
+def run_analyst(
+    *,
+    prompt: str,
+    runtime: AgentRuntime,
+    manifest: Manifest,
+    workspace: Workspace,
+    sandbox: ExecutionSandbox,
+    repair: bool = True,
+    answerer: Any = None,
+    preflight: Preflight | None = None,
+) -> AnalystRun:
+    """Run the analyst loop against ``prompt`` and return the ranking it produced, or raise.
+
+    ``workspace`` and ``sandbox`` must share a working directory: the workspace stages layers
+    into it and the sandbox executes generated code inside it, and if they diverge the agent's
+    code finds no data while every tool reports success. The caller owns both, so that the
+    directory's lifetime is visible at the call site rather than hidden here.
+
+    Raises :class:`AnalysisFailed` when the loop ends without a saved ranking, including when
+    it ends by hitting the step cap or by refusing. Each of those is a different failure and the
+    message says which, because "no ranking" alone does not tell a reader whether the agent ran
+    out of room, declined, or simply forgot to save.
+    """
+    tools = build_tools(
+        workspace=workspace,
+        manifest=manifest,
+        sandbox=sandbox,
+        runtime=runtime,
+        repair=repair,
+        answerer=answerer,
+        preflight=preflight,
+    )
+    result = runtime.run(system=SYSTEM, prompt=prompt, tools=tools)
+
+    if result.refused:
+        raise AnalysisFailed(
+            f"{STAGE}: the model refused the request "
+            f"(category: {result.refusal_category or 'unspecified'}), so no analysis was run."
+        )
+
+    try:
+        ranking = workspace.read_result()
+    except FileNotFoundError as exc:
+        cap = (
+            " The loop hit its step cap, so it may simply have run out of room before "
+            "finishing; a higher max_steps is the first thing to try."
+            if result.hit_step_cap
+            else ""
+        )
+        raise AnalysisFailed(
+            f"{STAGE}: the loop ended after {result.steps} step(s) without saving a ranking.{cap} "
+            f"Underlying error: {exc}"
+        ) from exc
+
+    return AnalystRun(
+        ranking=ranking,
+        result=result,
+        workspace=workspace,
+        manifest=manifest,
+        result_meta=dict(workspace.result_meta()),
+    )

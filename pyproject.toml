@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "beacon"
+version = "0.1.0"
+description = "BEACON — a geospatial disaster-risk agent. Turns a natural-language disaster-risk request into a priority set, and measures how much of that set its own choices decided."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+dependencies = [
+    "requests>=2.31",
+    "geopandas>=0.14",
+    "shapely>=2.0",
+    "pyproj>=3.6",
+    "rasterio>=1.3",
+    "rasterstats>=0.19",
+    "numpy>=1.26",
+    "pandas>=2.0",
+    "pygris>=0.2",
+    "tenacity>=8.2",
+    "anthropic>=0.70",
+    "rich>=13",
+    "chainlit>=2.11",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.5"]
+
+[project.scripts]
+beacon = "beacon.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["network: test requires live network access"]
+
+[tool.ruff]
+line-length = 100

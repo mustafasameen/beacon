@@ -1,0 +1,261 @@
+"""The run record: every fetch that was attempted and every choice that was made.
+
+Two ideas carry the rest of the system.
+
+**Fail closed.** A run whose required sources did not arrive is not a run with slightly
+worse data; it is a run whose answer cannot be attributed. :meth:`Manifest.require_complete`
+raises rather than letting a partial result be read as a whole one.
+
+**A choice is data.** Any point where the pipeline could have done something else is
+recorded with the alternatives it did not take, so a later stage can re-run the pipeline
+under those alternatives and measure how far the answer moves. A choice that is never
+recorded cannot be varied, and so is invisible to the sensitivity analysis. This is the
+single most common way an audit understates its own uncertainty.
+"""
+
+from __future__ import annotations
+
+import json
+import platform
+import sys
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from beacon.errors import ManifestIncomplete
+
+
+class ChoiceKind(str, Enum):
+    """How a choice can legitimately be settled.
+
+    The distinction is between what a rule can decide and what only a person can, and it
+    is what the routing gate acts on. It follows the standard separation in sensitivity
+    auditing between the parts of a model that are mechanisable and the parts that encode
+    a position about what matters.
+    """
+
+    #: A published standard, a specification, or a documented convention settles it.
+    #: Example: a GeoJSON payload is WGS84 by specification, so its CRS is not a choice.
+    RULE = "rule"
+
+    #: Technically contested. Experts disagree, but evidence could in principle settle it,
+    #: and measurement is informative. Example: which join predicate relates a raster
+    #: hazard surface to tract polygons.
+    TECHNICAL = "technical"
+
+    #: Value-laden. No measurement settles it because it encodes what the user is trying
+    #: to protect. Example: whether to weight immediate life safety above long-term
+    #: recovery. These are escalated, never defaulted silently.
+    VALUE = "value"
+
+
+class Settlement(str, Enum):
+    """Who or what actually settled a choice in this run."""
+
+    RULE = "rule"
+    MEASUREMENT = "measurement"
+    HUMAN = "human"
+    #: Nothing settled it. A default was applied. Always reported.
+    DEFAULT = "default"
+
+
+@dataclass
+class Fetch:
+    """One attempt to acquire one source."""
+
+    source: str
+    url: str
+    ok: bool
+    seconds: float
+    http_status: int | None = None
+    #: What the body actually parsed as, not what the status code implied. Several public
+    #: endpoints answer an unauthenticated or malformed request with HTTP 200 and an HTML
+    #: error page, which a status-code-only check records as a success.
+    body_type: str | None = None
+    n_records: int | None = None
+    from_cache: bool = False
+    attempts: int = 1
+    error: str | None = None
+    #: Set when the source is not essential and the pipeline may proceed without it.
+    optional: bool = False
+    #: Set when a later attempt recovered everything this one failed to get. The attempt is
+    #: kept rather than deleted, because how often an endpoint fails is itself a result the
+    #: paper reports, but it no longer blocks the run. Without this, a stage that correctly
+    #: recovers from a transient server error still reports the run incomplete, and a run that
+    #: says "incomplete" while holding complete data trains everyone to ignore the flag.
+    recovered: bool = False
+
+
+@dataclass
+class Choice:
+    """One point where the pipeline could have done something else.
+
+    ``alternatives`` is the reason this class exists. A choice recorded without its
+    alternatives tells a reader what happened but gives the sensitivity stage nothing to
+    vary, so the choice silently drops out of the uncertainty estimate.
+    """
+
+    stage: str
+    name: str
+    taken: Any
+    alternatives: list[Any]
+    kind: ChoiceKind
+    settled_by: Settlement
+    rationale: str
+    #: The decision as a question a non-specialist would recognise, written by whoever recorded
+    #: the choice. ``name`` is an identifier the code needs; this is what a person reads. Empty
+    #: when nobody wrote one, in which case a reader falls back to the identifier and sees
+    #: something like "loss_weight", which is nobody's idea of a question.
+    question: str = ""
+    #: Populated by the measurement stage: how far the priority set moves when this
+    #: choice alone is varied, and how far it moves including its interactions.
+    first_order: float | None = None
+    total_effect: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.alternatives:
+            raise ValueError(
+                f"choice {self.stage}.{self.name!r} recorded with no alternatives; "
+                "a choice with no stated alternatives cannot be varied and will be "
+                "invisible to the sensitivity analysis"
+            )
+        if self.kind is ChoiceKind.VALUE and self.settled_by is Settlement.MEASUREMENT:
+            raise ValueError(
+                f"choice {self.stage}.{self.name!r} is value-laden and cannot be settled "
+                "by measurement; route it to a person or record it as a default"
+            )
+
+
+@dataclass
+class Manifest:
+    """The complete record of one run."""
+
+    prompt: str
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    fetches: list[Fetch] = field(default_factory=list)
+    choices: list[Choice] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    #: Stage the run halted at, if it halted. ``None`` means it was never interrupted.
+    stopped_at: str | None = None
+    #: Set by the OUTPUTS stage once a priority set has actually been produced.
+    delivered: bool = False
+    environment: dict[str, str] = field(
+        default_factory=lambda: {
+            "python": sys.version.split()[0],
+            "platform": platform.platform(),
+        }
+    )
+
+    # -- recording ---------------------------------------------------------------
+
+    def record_fetch(self, fetch: Fetch) -> Fetch:
+        self.fetches.append(fetch)
+        return fetch
+
+    def record_choice(self, choice: Choice) -> Choice:
+        self.choices.append(choice)
+        return choice
+
+    def mark_recovered(self, source: str) -> int:
+        """Mark this source's failed attempts as recovered, returning how many were marked.
+
+        Called by a stage that retried and got everything. The failures stay in the record and
+        stay visible in the fetch table; they simply stop blocking completion.
+        """
+        marked = 0
+        for fetch in self.fetches:
+            if fetch.source == source and not fetch.ok and not fetch.recovered:
+                fetch.recovered = True
+                marked += 1
+        return marked
+
+    def note(self, message: str) -> None:
+        self.notes.append(message)
+
+    # -- reading -----------------------------------------------------------------
+
+    @property
+    def failures(self) -> list[Fetch]:
+        """Required fetches that did not succeed."""
+        return [f for f in self.fetches if not f.ok and not f.optional and not f.recovered]
+
+    @property
+    def sources_complete(self) -> bool:
+        """True when every required source arrived.
+
+        This says nothing about whether the run finished. A run that halted at the first
+        stage has attempted no fetches, so it has no failures and this is vacuously true.
+        Use :attr:`status` for anything a person will read.
+        """
+        return not self.failures
+
+    @property
+    def status(self) -> str:
+        """One line a reader can act on, which ``sources_complete`` alone is not.
+
+        A run that stalled before fetching anything has no failures yet, so a bare
+        "complete: yes" would be misleading. This checks ``stopped_at`` and ``delivered`` too.
+        """
+        if self.stopped_at is not None:
+            return f"halted at {self.stopped_at}"
+        if not self.sources_complete:
+            n = len(self.failures)
+            return f"incomplete: {n} required source{'s' if n != 1 else ''} missing"
+        if not self.delivered:
+            return "incomplete: no priority set was produced"
+        return "delivered"
+
+    def require_complete(self) -> None:
+        """Raise unless every required source arrived.
+
+        Called before a priority set is returned. Without this check, a result with
+        missing sources still looks whole to whoever reads it next.
+        """
+        if self.failures:
+            detail = "; ".join(f"{f.source}: {f.error or 'failed'}" for f in self.failures)
+            raise ManifestIncomplete(
+                f"run {self.run_id} is missing {len(self.failures)} required source(s): {detail}"
+            )
+
+    def choices_of_kind(self, kind: ChoiceKind) -> list[Choice]:
+        return [c for c in self.choices if c.kind is kind]
+
+    @property
+    def escalated(self) -> list[Choice]:
+        """Choices that were put to a person."""
+        return [c for c in self.choices if c.settled_by is Settlement.HUMAN]
+
+    @property
+    def defaulted(self) -> list[Choice]:
+        """Choices nothing settled. These are the quiet risk in any run."""
+        return [c for c in self.choices if c.settled_by is Settlement.DEFAULT]
+
+    # -- serialisation -----------------------------------------------------------
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "prompt": self.prompt,
+            "started_at": self.started_at,
+            "environment": self.environment,
+            "status": self.status,
+            "sources_complete": self.sources_complete,
+            "delivered": self.delivered,
+            "stopped_at": self.stopped_at,
+            "fetches": [asdict(f) for f in self.fetches],
+            "choices": [
+                {**asdict(c), "kind": c.kind.value, "settled_by": c.settled_by.value}
+                for c in self.choices
+            ],
+            "notes": self.notes,
+        }
+
+    def write(self, path: str | Path) -> Path:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.to_dict(), indent=2, default=str))
+        return path

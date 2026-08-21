@@ -1,0 +1,967 @@
+"""A Chainlit view of the agent, for a planner who wants to keep talking to it.
+
+One transcript, never cleared, that keeps growing: a greeting, the agent narrating and acting
+while it works, an inline question or two if the request genuinely needs a person, a report
+written in the agent's own voice once verification has run, and then -- this is the point -- the
+same agent, the same workspace, the same tool belt, still there to answer whatever comes next.
+"Why is that tract so high" or "what if we dropped the unpopulated ones" gets answered by writing
+and running code against the data that is already staged, not by a canned response.
+
+That last property is what selects Chainlit here. A framework whose script reruns top to bottom
+on every interaction has nowhere obvious to keep a live agent sitting between reruns; Chainlit's
+session model holds one alive for as long as the browser tab is. ``beacon.ui.app`` is a Streamlit
+viewer that renders a finished run directory as a page, and serves a different purpose.
+
+The mechanical problem this file solves to make that possible: the agent loop
+(:class:`~beacon.agent.runtime.AgentRuntime`) is synchronous and blocking -- one Anthropic call
+can take a while, ``run_code`` shells out to a subprocess, and ``ask_person`` has to sit and wait
+for a human -- and it drives its progress and question hooks (``on_say``, ``on_tool_call``,
+``ask_person``'s ``answerer``) as plain synchronous callbacks. Chainlit is async throughout: every
+UI action is a coroutine that has to run on the one event loop the frontend is talking to. Calling
+the loop directly from an ``async def on_message`` would freeze that loop for the whole run --
+minutes, sometimes -- and no other message, question answer, or page update could get through
+until it finished.
+
+The fix is the pair Chainlit ships for exactly this: the whole blocking run goes into a worker
+thread via ``cl.make_async`` (``asyncio.to_thread`` under it), and every synchronous callback that
+needs to touch the UI calls back onto the *main* loop with ``cl.run_sync``, which blocks the
+worker thread until that coroutine finishes and hands back its result. This is what lets
+``ask_person`` behave as a real, blocking question: the tool handler calls ``answerer(payload)``
+synchronously, ``answerer`` calls ``cl.run_sync`` on a coroutine that sends a
+``cl.AskActionMessage`` and awaits the click, and the agent thread does not resume until a person
+has actually answered. Context (which session, which page) rides along automatically -- Chainlit's
+context is carried on Python's own ``contextvars``, and ``asyncer``/``anyio`` snapshot those into
+the worker thread and back, so ``cl.Message(...).send()`` called from inside a callback lands on
+the right person's page without this file ever passing a session handle around by hand.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Callable
+
+import chainlit as cl
+
+from beacon.agent import progress as agent_progress
+from beacon.agent.analyst import AnalysisFailed, build_tools
+from beacon.agent.orchestrate import (
+    _unit_word,
+    result_meta_of,
+    run_everything,
+    write_outputs,
+)
+from beacon.agent.preflight import Preflight
+from beacon.agent.runtime import AgentRuntime, AgentRuntimeError
+from beacon.agent.toolbelt import GAP_KINDS
+from beacon.agent.workspace import Workspace
+from beacon.manifest import Manifest, Settlement
+from beacon.sandbox import ExecutionSandbox
+
+#: The model this UI talks to, overridable with ``BEACON_MODEL``. A gateway that publishes its
+#: own model names can be pointed at by setting that variable rather than editing this file --
+#: which is what the previous hard-coded value was for, except it left the shipped default
+#: invalid against the API itself. Read alongside ``ANTHROPIC_BASE_URL`` / ``ANTHROPIC_API_KEY``
+#: from the environment by :class:`AgentRuntime` itself; none of the three is read or printed here.
+MODEL = os.environ.get("BEACON_MODEL", "claude-sonnet-5")
+
+#: 40, not AgentRuntime's own default of 12: the analyst loop carries nine tools and a
+#: real run walks resolve_region, several fetches, several inspects, one or more run_code
+#: attempts and a handful of record_choice calls before it is done. examples/invariance_sweep.py
+#: found the same thing driving this same loop for real and settled on the same number.
+MAX_STEPS = 40
+
+#: Matches examples/invariance_sweep.py and app.py's own what-if sandbox: generous enough for a
+#: geopandas join over a county's tracts and a few hundred sweep replays without being unbounded.
+SANDBOX_TIMEOUT = 300.0
+
+#: One line. An earlier version explained the whole system before the planner had asked it
+#: anything -- what it ranks, that it stops to ask, that assumptions can be changed afterwards.
+#: All true, all better demonstrated than announced: it does stop and ask, and the what-if
+#: control appears beside the answer. The starters below carry the capability instead.
+GREETING = "I'm BEACON. What hazard are you looking at, and where?"
+
+#: Sent once the outputs are on screen, not in the greeting. Inviting follow-up before there is
+#: anything to follow up on is a promise made to someone who has nothing to ask about yet; the
+#: same words land as an offer once a person is looking at a ranking they may disagree with.
+FOLLOW_UP_INVITATION = (
+    "I'm not done here -- keep talking to me. Ask why a place ranked where it did, or what "
+    "changes if you drop an assumption, and I'll go back into the data to answer it rather "
+    "than guessing."
+)
+
+#: Offered as buttons under the greeting. Chosen to span the two axes rather than to list
+#: hazards: an area unit, two facility units and a network unit, across three hazards. Each has
+#: been run end to end, so a starter cannot offer something the system cannot do.
+STARTERS: list[tuple[str, str]] = [
+    (
+        "Flood risk, Harris County TX",
+        "Prioritise census tracts in Harris County, TX for flood mitigation investment, "
+        "balancing expected economic loss against social vulnerability.",
+    ),
+    (
+        "Hospitals and earthquakes, San Bernardino CA",
+        "Which hospitals in San Bernardino County, California are most exposed to earthquake "
+        "risk? I want the facilities themselves ranked, not the neighbourhoods they sit in.",
+    ),
+    (
+        "Schools and wildfire, Butte County CA",
+        "Which schools in Butte County, California are most exposed to wildfire risk? Rank the "
+        "facilities themselves.",
+    ),
+    (
+        "Roads and flooding, Harris County TX",
+        "Which road segments in Harris County, Texas are most exposed to flooding? I need the "
+        "roads themselves ranked, not the neighbourhoods they run through.",
+    ),
+]
+
+#: The system prompt for a follow-up turn, once an analysis has already been delivered. Reuses
+#: the same tool belt as the original run (see ``beacon.agent.analyst.build_tools``) -- the
+#: difference from the analyst's own SYSTEM prompt is entirely about what the agent is *for* at
+#: this point: answering a question against work already done, not producing a new ranking.
+FOLLOWUP_SYSTEM = """\
+You are the same spatial risk analyst, continuing a conversation with the planner after already \
+delivering an analysis. Nothing has been reset: every layer you fetched, every choice you \
+recorded, and the ranking you produced are still sitting in your workspace exactly as you left \
+them.
+
+You have the same tools as before -- list_sources, describe_source, resolve_region, fetch, \
+inspect, run_code, record_choice, ask_person. Use them for real rather than answering from \
+memory: beacon_ws.load("result") gives you the result you already produced (unit and score), \
+beacon_ws.layers() lists everything else still staged. If the planner asks why a place ranked \
+where it did, load the layers and look at that place's actual values rather than speculating. If \
+they ask a what-if, write and run the code that answers it.
+
+This is a follow-up question, not a new commission. You do not need to call \
+beacon_ws.save_result again unless they actually want a revised result -- most follow-ups are \
+questions about the answer you already gave, not requests for a different one. If you do produce \
+a materially revised ranking, save it and say plainly that it replaces the earlier one.
+
+Answer the way you did before: second person, plain language, no section headings or tables \
+unless a table is genuinely the clearest way to show something. Say what you found, not what you \
+did to find it.
+"""
+
+_REGION_NOTE = re.compile(r"region resolved:\s*([^(]+?)\s*\(")
+
+
+# ---------------------------------------------------------------------------------------------
+# small pure helpers
+# ---------------------------------------------------------------------------------------------
+
+
+def _region_name(manifest: Manifest) -> str | None:
+    """The canonical place name resolve_region recorded, if the run ever called it."""
+    for note in manifest.notes:
+        match = _REGION_NOTE.search(note)
+        if match:
+            return match.group(1).strip()
+    return None
+
+
+def _narrative(full_run: Any) -> str:
+    """The step-5 report: what verification found, in the agent's own voice.
+
+    Deliberately not generated by another model call -- the numbers here (the robust core, the
+    effect sizes, the noise floor) only exist because :func:`beacon.agent.orchestrate.run_everything`
+    ran the sweep and the gate *after* the agent's own loop finished, specifically so the agent
+    never sees or scores its own uncertainty. Composing this from those numbers directly, rather
+    than asking a model to summarise them, keeps that separation intact and keeps every number
+    traceable to the run that produced it.
+    """
+    v = full_run.verified
+    ranking = full_run.analyst.ranking
+    region = _region_name(full_run.manifest) or "the area you asked about"
+    units = _unit_word(full_run)
+    # This continues the agent's own account rather than restating it. The agent has just said,
+    # in its own words, what it found and what it was unsure about; opening here with "I ranked
+    # 1,115 census tracts in Harris County" repeats what the reader has read, in a flatter
+    # register, and the two together read as two different speakers. What follows is only what
+    # the agent cannot know: how far the answer moved when its own calls were varied.
+    headline = str(result_meta_of(full_run).get("headline", "")).strip()
+    lines: list[str] = [headline] if headline else []
+    if not v.configurations:
+        lines.append(f"That ranking covers {len(ranking):,} {units} in {region}.")
+
+    if v.configurations:
+        everywhere = v.selected_at_least(1.0)
+        half = v.selected_at_least(0.5)
+        if v.units_seen and len(everywhere) == len(v.units_seen):
+            lines.append(
+                f"To check that, I reran the analysis {v.configurations} times over "
+                f"{len(ranking):,} {units} -- once for every combination of "
+                f"the calls I said I could reasonably have made differently -- and the top "
+                f"{v.k} did not move at all -- nothing about this answer turns on those "
+                "judgement calls."
+            )
+        else:
+            lines.append(
+                f"I reran that analysis {v.configurations} times, once for every combination of "
+                f"the calls I said I could reasonably have made differently. {len(everywhere)} "
+                f"of the top {v.k} come up whatever I assume; {max(len(half) - len(everywhere), 0)} "
+                "more show up in at least half of those reruns. The rest depend on which "
+                "alternative you'd actually pick."
+            )
+    if v.failed_configurations:
+        lines.append(
+            f"{v.failed_configurations} of those reruns could not be computed at all, and are "
+            "left out rather than counted as having selected nothing."
+        )
+
+    above = v.sensitivity.above_floor()
+    if v.floor_measured:
+        if above:
+            named = ", ".join(e.choice.replace("_", " ") for e in above)
+            lines.append(
+                f"Against this county's own noise floor ({v.sensitivity.noise_floor:.3f} -- how "
+                "far the ranking moves if you just resample the input data, no decision "
+                f"changed at all), {named} moved the answer by more than that. Everything else "
+                "I decided moved it less than the data's own uncertainty does."
+            )
+        else:
+            lines.append(
+                "None of the judgement calls I made moved the answer more than resampling this "
+                f"county's own data does (noise floor {v.sensitivity.noise_floor:.3f}) -- so "
+                "whatever you think of my choices, they are not what is driving this ranking."
+            )
+    else:
+        lines.append(
+            "I could not measure this county's own noise floor, so treat the effect sizes above "
+            "as provisional rather than settled."
+        )
+
+    human = [c for c in full_run.manifest.choices if c.settled_by is Settlement.HUMAN]
+    if human:
+        bits = "; ".join(f"{c.question or c.name.replace('_', ' ')} -- you said {c.taken!r}" for c in human)
+        lines.append(f"You settled {len(human)} of those calls yourself: {bits}.")
+
+    one = units[:-1] if units.endswith("s") else units
+    lines.append(
+        f"Ask me anything about this -- why a specific {one} ranked where it did, what changes "
+        "if you drop an assumption, whether a different weighting would move the top of the "
+        "list -- and I'll go back into the data to answer it."
+    )
+    return "\n\n".join(lines)
+
+
+# ---------------------------------------------------------------------------------------------
+# UI plumbing: everything below is what runs on the worker thread, and the small async
+# helpers it calls back onto the main loop through cl.run_sync (see the module docstring).
+# ---------------------------------------------------------------------------------------------
+
+
+def _send(content: str, elements: list | None = None) -> None:
+    cl.run_sync(cl.Message(content=content, author="BEACON", elements=elements or []).send())
+
+
+def _send_error(reason: str) -> None:
+    """A run failed. Say so, in the conversation, with the reason -- never a blank screen."""
+    _send(f"That didn't work: {reason}")
+
+
+async def _tool_step(parent_id: str, headline: str, record: Any) -> Any:
+    """One tool call, rendered as a Step nested under the message that preceded it.
+
+    Returns the step so a consecutive repeat of the same call can relabel it with a count
+    instead of adding another row.
+    """
+    is_code = record.name == "run_code"
+    # The context manager is what closes the step. Sending one without it leaves every step open,
+    # and the client then shows the task as still running after the run has finished: the send
+    # button stays a stop button and the next question stops the task instead of asking it.
+    async with cl.Step(
+        name=headline,
+        type="tool",
+        parent_id=parent_id,
+        language="python" if is_code else None,
+    ) as step:
+        if is_code and isinstance(record.input, dict):
+            step.input = record.input.get("code", "")
+        else:
+            step.input = record.input or {}
+        step.output = record.output
+        step.is_error = bool(record.is_error)
+    return step
+
+
+def _make_callbacks() -> tuple[Callable[[str], None], Callable[[Any], None]]:
+    """Build a fresh ``(on_say, on_tool_call)`` pair for one agent run.
+
+    Every tool call nests as a Step under the most recent thing the agent said -- the message
+    ``on_say`` most recently sent. Most real runs open with a tool call before they say
+    anything (resolve_region first, narration second), so a placeholder message is created
+    lazily the first time a tool call arrives with nothing to nest under yet.
+    """
+    state: dict[str, Any] = {
+        "parent_id": None,
+        "index": 0,
+        "started": time.monotonic(),
+        "last_headline": None,
+        "repeat": 1,
+    }
+
+    def on_say(text: str) -> None:
+        message = cl.run_sync(cl.Message(content=text, author="BEACON").send())
+        state["parent_id"] = message.id
+        state["last_headline"] = None
+
+    def on_tool_call(record: Any) -> None:
+        state["index"] += 1
+        if state["parent_id"] is None:
+            placeholder = cl.run_sync(
+                cl.Message(content="Getting started.", author="BEACON").send()
+            )
+            state["parent_id"] = placeholder.id
+        elapsed = round(time.monotonic() - state["started"], 1)
+        # Step.headline, never the raw tool name -- "Looking up the county", not "resolve_region".
+        headline = agent_progress.Step(
+            index=state["index"], seconds=elapsed, tool=record.name,
+            ok=not record.is_error, detail="",
+        ).headline
+        # Band a run of the same call into one line. Four consecutive "Noting a judgement call"
+        # rows carry less than one row saying it happened four times, and they push everything
+        # a person actually wants to read off the screen. Only an unbroken run bands: anything
+        # said or done in between starts a new row, so the count never spans a gap it would
+        # misrepresent.
+        # Band an unbroken run of the same call, without touching a step that is already closed.
+        # `cl.Step`'s context manager closes it on exit, and updating it afterwards left the
+        # client believing a task was still running: after the run finished the send button
+        # stayed a stop button, and the next question stopped the task instead of asking it.
+        # So the count goes on the step at the moment it is created -- a repeat replaces the
+        # previous line rather than editing it.
+        if headline == state.get("last_headline"):
+            state["repeat"] += 1
+        else:
+            state["last_headline"] = headline
+            state["repeat"] = 1
+        label = headline if state["repeat"] == 1 else f"{headline} ({state['repeat']}x)"
+        cl.run_sync(_tool_step(state["parent_id"], label, record))
+
+    return on_say, on_tool_call
+
+
+def _button_label(index: int, option: object, limit: int = 44) -> str:
+    """A short, numbered, unambiguous label for one answer button.
+
+    Chainlit renders an action's label inside a button, so a long option is cut wherever the
+    width runs out -- *"Prioritize vulnerability: 70% social vulnerability, 30% floo"* was a real
+    one. The number of the option is what disambiguates, since two options often share an
+    opening phrase ("Use FEMA flood zone..." twice), and the full text of every option is listed
+    in the message above the buttons, so nothing is hidden behind a tooltip a person may not
+    hover.
+
+    The label is cut at a natural break -- a dash, a colon, an opening parenthesis -- and
+    otherwise at a word boundary, never mid-word.
+    """
+    text = str(option).strip()
+    separators = (" -- ", " — ", " - ", ": ", " (", ", ")
+    candidates = [text]
+    for separator in separators:
+        head, found, _ = text.partition(separator)
+        if found and head:
+            candidates.append(head.strip())
+
+    # A split can land inside a parenthetical -- ", " turns "designation (A, AE, VE, X) at..."
+    # into "designation (A", which is both longer and worse than splitting at " (".
+    candidates = [c for c in candidates if c.count("(") == c.count(")")]
+    fitting = [c for c in candidates if len(c) <= limit]
+    if fitting:
+        text = max(fitting, key=len)
+    else:
+        shortest = min(candidates, key=len)
+        cut = shortest[:limit].rsplit(" ", 1)[0] or shortest[:limit]
+        text = f"{cut.rstrip(' ,;:-(')}…"
+
+    return f"{index}. {text}"
+
+
+def _numbered_options(options: list) -> str:
+    """Every option in full, numbered to match its button."""
+    return "\n".join(f"{i}. {option}" for i, option in enumerate(options, start=1))
+
+
+async def _ask_person(payload: dict[str, Any]) -> Any:
+    """Put an ask_person question to whoever is looking at the page, and wait for an answer.
+
+    Withholds ``payload["recommended"]`` until after the question is answered. Showing it first
+    anchors the answer toward it (Echterhoff et al., CHI 2022) -- see
+    ``beacon.hitl.present.render_question`` for the same reasoning applied to the terminal HITL
+    panel, which this mirrors on purpose so a person gets the same fair question either way.
+    """
+    question = str(payload.get("question", ""))
+    options = list(payload.get("options", []))
+    explanation = GAP_KINDS.get(str(payload.get("gap_kind", "")), "")
+    why = str(payload.get("why", ""))
+
+    lines = [f"**{question}**"]
+    if explanation:
+        lines.append(f"_{explanation}_")
+    if why:
+        lines.append(why)
+    lines.append(_numbered_options(options))
+    content = "\n\n".join(lines)
+
+    actions = [
+        cl.Action(
+            name="ask_person_choice",
+            payload={"i": i},
+            label=_button_label(i + 1, option),
+            tooltip=str(option),
+        )
+        for i, option in enumerate(options)
+    ]
+    response = await cl.AskActionMessage(content=content, actions=actions, timeout=1800).send()
+
+    if response is None:
+        await cl.Message(
+            content="Nobody answered in time, so I'll go with my own read and say plainly in "
+            "the record that nobody was actually asked.",
+            author="BEACON",
+        ).send()
+        return None
+
+    chosen = options[response["payload"]["i"]]
+    recommended = payload.get("recommended")
+    if chosen == recommended:
+        reveal = f"**You said `{chosen!r}`.** That's what I would have picked too."
+    else:
+        reveal = f"**You said `{chosen!r}`.** I would have picked `{recommended!r}` -- yours is what I'll use."
+    await cl.Message(content=reveal, author="BEACON").send()
+    return chosen
+
+
+def _make_answerer() -> Callable[[dict[str, Any]], Any]:
+    def answerer(payload: dict[str, Any]) -> Any:
+        return cl.run_sync(_ask_person(payload))
+
+    return answerer
+
+
+def _present_gate_tradeoffs(full_run: Any) -> None:
+    """Show the value-laden calls the sweep measured, rather than blocking on them.
+
+    These used to be asked, one modal question at a time, after the analysis was finished. Two
+    reasons that was wrong, and the second is measured rather than argued.
+
+    A question this late cannot change how the work was done -- it can only change a number that
+    already exists, which is exploration, not clarification. And Gulati et al. (arXiv:2605.07937)
+    inject clarifications at controlled points across four frontier models and 6,000+ runs and
+    find that "deferring any clarification type past mid-trajectory degrades performance below
+    never asking at all", with goal clarification losing nearly all its value after 10% of
+    execution. They also find over-asking in 52% of unscripted sessions, which is what a run
+    asking three modal questions about one decision looks like from the outside.
+
+    So the request-level questions stay where they are -- before any data, raised by the agent
+    through ``ask_person`` -- and what the sweep found is *presented* here with the control to
+    change it. That is the same interaction the call asks for, "allowing emergency planners ...
+    to guide scenario assumptions and trade-off exploration", without interrupting to ask
+    something the person can now answer by looking.
+    """
+    verified = full_run.verified
+    escalations = list(verified.escalations)
+    if not escalations:
+        return
+
+    by_name = {c.name: c for c in full_run.manifest.choices}
+    floor = verified.sensitivity.noise_floor
+    effects = {e.choice: e for e in verified.sensitivity.effects}
+
+    lines = [
+        f"**{len(escalations)} judgement call{'s' if len(escalations) != 1 else ''} shaped this "
+        "answer, and no measurement settles "
+        f"{'them' if len(escalations) != 1 else 'it'}.**",
+        "",
+        "I went with my own reading. Each is listed with what it cost, so you can see whether "
+        "it is worth revisiting -- and the button under the answer re-runs the analysis with "
+        "any of them changed.",
+        "",
+    ]
+    for decision in escalations:
+        choice = by_name.get(decision.choice)
+        if choice is None:
+            continue
+        asked = choice.question or _pretty(choice.name)
+        effect = effects.get(choice.name)
+        if effect is None:
+            cost = "its effect was not measured"
+        elif effect.total_effect > floor:
+            cost = (
+                f"moved the answer by {effect.total_effect:.3f}, "
+                f"{effect.total_effect / floor:.1f}x this run's noise floor ({floor:.3f})"
+            )
+        else:
+            cost = (
+                f"moved the answer by {effect.total_effect:.3f}, at or below the noise floor "
+                f"({floor:.3f}) -- less than resampling the data changes it"
+            )
+        lines.append(f"- **{asked}**")
+        lines.append(f"  - I took **{choice.taken}** — {cost}")
+
+        # What each alternative would actually have selected. Rows joined with single newlines
+        # into one block: `lines` is joined the same way here, but a table assembled row by row
+        # into a blank-line-joined list renders as literal pipe characters, which is what the
+        # question panel used to do.
+        consequence = verified.consequences.get(decision.choice)
+        if consequence is not None and consequence.per_alternative:
+            options = [choice.taken, *[a for a in choice.alternatives if a != choice.taken]]
+            base = set(consequence.per_alternative.get(options[0], []))
+            rows = [
+                "",
+                "  | instead | selected | new | dropped |",
+                "  |---|---:|---:|---:|",
+            ]
+            for index, option in enumerate(options, start=1):
+                label = _button_label(index, option)
+                if option in consequence.per_alternative:
+                    got = set(consequence.per_alternative[option])
+                    rows.append(
+                        f"  | {label} | {len(got)} | {len(got - base)} | {len(base - got)} |"
+                    )
+                elif option in consequence.uncomputable:
+                    rows.append(f"  | {label} | could not be computed | -- | -- |")
+            lines.append("\n".join(rows))
+
+    _send("\n".join(lines))
+
+
+#: Chainlit infers a file's MIME type from its extension and does not recognise `.geojson`.
+#: The inference returns null, the frontend calls `.startsWith` on it, and the whole message
+#: fails to render -- the outputs of a completed run replaced by "Cannot read properties of null
+#: (reading 'startsWith')". Declaring the type is the fix; guessing is what broke.
+_MIME_BY_SUFFIX: dict[str, str] = {
+    ".csv": "text/csv",
+    ".geojson": "application/geo+json",
+    ".json": "application/json",
+    ".md": "text/markdown",
+    ".png": "image/png",
+}
+
+
+def _mime_for(path: Path) -> str:
+    """The MIME type for an output file. Falls back to a type, never to nothing."""
+    return _MIME_BY_SUFFIX.get(Path(path).suffix.lower(), "application/octet-stream")
+
+
+def _attach_outputs(written: dict[str, Path]) -> list[Any]:
+    elements: list[Any] = []
+    for key in ("map", "frequency_map"):
+        path = written.get(key)
+        if path:
+            elements.append(cl.Image(name=Path(path).name, path=str(path), display="inline"))
+    for key, path in written.items():
+        if key.startswith("alternatives:") and path:
+            elements.append(cl.Image(name=Path(path).name, path=str(path), display="inline"))
+    for key in ("ranking", "geojson", "priority", "sweep", "manifest", "report"):
+        path = written.get(key)
+        if path:
+            elements.append(
+                cl.File(name=Path(path).name, path=str(path), mime=_mime_for(path))
+            )
+    return elements
+
+
+# ---------------------------------------------------------------------------------------------
+# the two things a message can trigger: a fresh analysis, or a follow-up against one already run
+# ---------------------------------------------------------------------------------------------
+
+
+def _missing_api_key() -> bool:
+    return not os.environ.get("ANTHROPIC_API_KEY")
+
+
+def _sweep_narrator() -> Any:
+    """Say what the sweep is doing while it does it.
+
+    The sweep makes no tool calls, so the progress feed -- which hooks tool calls -- shows
+    nothing for its entire duration. On one run that was three and a half minutes of a screen
+    that looked finished, after the agent had stopped talking. A person cannot tell that from a
+    hang, and the first thing they do is stop the task.
+
+    Reports at the start and then sparingly: a line per configuration would be its own kind of
+    noise, and the point is to show the wait is expected and bounded, not to count.
+    """
+    state = {"announced": False}
+
+    def report(done: int, total: int) -> None:
+        if not state["announced"]:
+            state["announced"] = True
+            _send(
+                f"Now I'm re-running the analysis {total} times -- once for each combination of "
+                "the judgement calls I made -- to see how much of that answer depends on them. "
+                "This is the slow part and it makes no noise; I'll be back with the outputs."
+            )
+            return
+        if total >= 20 and done in (total // 2, total - 1):
+            _send(f"Still going: {done} of {total} re-runs done.")
+
+    return report
+
+
+def _run_initial(prompt: str) -> None:
+    """Checkpoints 1-5: run the agent, verify it, ask what needs asking, report what held up."""
+    if _missing_api_key():
+        _send_error(
+            "ANTHROPIC_API_KEY isn't set in this environment, so I can't reach the model. Set "
+            "it (and ANTHROPIC_BASE_URL, if a gateway sits in front of it) and restart the app."
+        )
+        return
+
+    workdir = Path(cl.user_session.get("workdir"))
+    manifest = Manifest(prompt=prompt)
+    cl.user_session.set("manifest", manifest)
+
+    _send(
+        "Starting on that now. This usually takes a few minutes -- I need to find the right "
+        "data, write and test the analysis, then re-run it under every alternative I record to "
+        "see how much of the answer is actually solid."
+    )
+
+    on_say, on_tool_call = _make_callbacks()
+    runtime = AgentRuntime(
+        model=MODEL, max_steps=MAX_STEPS, manifest=manifest, on_say=on_say, on_tool_call=on_tool_call,
+    )
+
+    try:
+        with ExecutionSandbox(timeout=SANDBOX_TIMEOUT, workdir=workdir) as sandbox:
+            workspace = Workspace(workdir)
+            full_run = run_everything(
+                prompt=prompt,
+                runtime=runtime,
+                workspace=workspace,
+                sandbox=sandbox,
+                manifest=manifest,
+                answerer=_make_answerer(),
+                on_sweep_progress=_sweep_narrator(),
+            )
+    except AnalysisFailed as exc:
+        _send_error(str(exc))
+        return
+    except AgentRuntimeError as exc:
+        _send_error(f"I couldn't reach the model: {exc}")
+        return
+    except Exception as exc:  # noqa: BLE001 -- report every failure, never a blank screen
+        traceback.print_exc()
+        _send_error(f"{type(exc).__name__}: {exc}")
+        return
+
+    cl.user_session.set("manifest", full_run.manifest)
+
+    try:
+        _present_gate_tradeoffs(full_run)
+    except Exception:  # noqa: BLE001 -- a broken question panel must not lose the analysis
+        traceback.print_exc()
+        _send_error(
+            "something went wrong while I was asking about a decision above; the analysis "
+            "itself is still fine and I'm writing it up below"
+        )
+
+    try:
+        Workspace(workdir).stage(
+            "result", full_run.analyst.ranking, role="result", source="beacon analysis"
+        )
+    except Exception:  # noqa: BLE001 -- follow-up convenience only; must not lose the report
+        traceback.print_exc()
+
+    written: dict[str, Path] = {}
+    try:
+        written = write_outputs(full_run, workdir)
+    except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
+        _send_error(f"I finished the analysis but could not write the output files: {exc}")
+
+    _send(_narrative(full_run), elements=_attach_outputs(written))
+    cl.user_session.set("full_run", full_run)
+    cl.run_sync(
+        cl.Message(
+            content=FOLLOW_UP_INVITATION,
+            author="BEACON",
+            actions=[
+                cl.Action(
+                    name="what_if",
+                    payload={},
+                    label="What if we'd assumed something else?",
+                    tooltip="Re-run the same analysis with one assumption changed.",
+                )
+            ],
+        ).send()
+    )
+    cl.user_session.set("analysis_done", True)
+
+
+
+def _pretty(name: str) -> str:
+    """A variable name a planner did not choose, said the way they would say it.
+
+    Deliberately a copy of ``beacon.ui.app._pretty`` rather than an import: ``app`` imports
+    Streamlit at module scope, and importing it here would pull Streamlit into the Chainlit
+    process for the sake of one string replacement.
+    """
+    return str(name).replace("_", " ")
+
+
+def _changeable(full_run: Any) -> list:
+    """The assumptions a person can still move after the answer is on screen.
+
+    The test is a *distinct* alternative, not merely a non-empty list. ``Choice`` already
+    refuses to record an empty one, so filtering on that alone keeps everything; but a choice
+    whose alternatives are all equal to the value taken has nothing to offer, and putting it on
+    the menu leads to a second question with no answers on it.
+    """
+    return [c for c in full_run.manifest.choices if _alternatives_to(c)]
+
+
+def _alternatives_to(choice: Any) -> list:
+    """The recorded alternatives that actually differ from what was taken."""
+    return [a for a in choice.alternatives if a != choice.taken]
+
+
+def _what_if(full_run: Any, choice: Any, value: Any) -> None:
+    """Checkpoint 4, in the conversation: swap one assumption and re-run.
+
+    This re-executes the agent's own analysis code with one value changed, rather than asking
+    the model again. That is what makes the difference between the two answers attributable to
+    the change: a second agent run would answer a slightly different question and the diff would
+    confound the two. It also costs a second of sandboxed compute instead of a fresh run.
+
+    The Streamlit view has had this since the beginning as a grid of dropdowns. Here it is two
+    questions and an answer, because that is the grain of a conversation -- and because a
+    planner who is already reading a ranking wants to ask one thing about it, not fill a form.
+    """
+    from beacon.agent.replay import replay_once
+
+    workdir = Path(full_run.workspace.directory)
+    if not workdir.exists():
+        _send_error(
+            f"the working directory for that run is gone ({workdir}), so I cannot re-run the "
+            "analysis against the layers it used."
+        )
+        return
+
+    assignment = {c.name: c.taken for c in _changeable(full_run)}
+    assignment[choice.name] = value
+
+    _send(f"Re-running with **{_pretty(choice.name)}** set to `{value}`.")
+    with ExecutionSandbox(timeout=SANDBOX_TIMEOUT, workdir=workdir) as sandbox:
+        result = replay_once(
+            sandbox=sandbox,
+            workspace=Workspace(workdir),
+            code=full_run.analysis_code,
+            assignment=assignment,
+        )
+
+    if not result.ok:
+        _send_error(
+            "the analysis did not run under that assumption. That is itself worth knowing -- "
+            "it means this option is not merely a different answer but one the analysis cannot "
+            f"produce.\n\n```\n{(result.stderr or 'no output')[-800:]}\n```"
+        )
+        return
+
+    k = full_run.verified.k
+    baseline = set(full_run.analyst.ranking["unit"].astype(str).head(k))
+    now = set(result.top_k(k))
+    entering, leaving = sorted(now - baseline), sorted(baseline - now)
+    unit = _unit_word(full_run)
+
+    if not entering and not leaving:
+        _send(
+            f"Nothing moved. The same {len(baseline)} {unit} are in the top set either way, so "
+            f"this ranking does not depend on {_pretty(choice.name)}."
+        )
+        return
+
+    lines = [
+        f"**{len(now & baseline)} of {len(baseline)} {unit} stay in the top set** either way.",
+        f"- **{len(entering)} newly in:** {', '.join(entering[:8]) or 'none'}"
+        + (f" (+{len(entering) - 8} more)" if len(entering) > 8 else ""),
+        f"- **{len(leaving)} dropped out:** {', '.join(leaving[:8]) or 'none'}"
+        + (f" (+{len(leaving) - 8} more)" if len(leaving) > 8 else ""),
+    ]
+    _send("\n".join(lines))
+
+
+def _offer_what_if(full_run: Any) -> None:
+    """Ask which assumption to move, then which value, then re-run."""
+    choices = _changeable(full_run)
+    if not choices:
+        _send("There are no recorded assumptions with alternatives, so there is nothing to vary.")
+        return
+
+    actions = [
+        cl.Action(
+            name="whatif_choice",
+            payload={"i": i},
+            label=_button_label(i + 1, _pretty(c.name)),
+            tooltip=c.rationale or _pretty(c.name),
+        )
+        for i, c in enumerate(choices)
+    ]
+    listing = "\n".join(f"{i}. {_pretty(c.name)} — currently `{c.taken}`"
+                         for i, c in enumerate(choices, start=1))
+    response = cl.run_sync(
+        cl.AskActionMessage(
+            content="**Which assumption do you want to change?**\n\n" + listing,
+            actions=actions,
+            timeout=1800,
+        ).send()
+    )
+    if response is None:
+        return
+    choice = choices[response["payload"]["i"]]
+
+    options = _alternatives_to(choice)
+    value_actions = [
+        cl.Action(name="whatif_value", payload={"i": i}, label=_button_label(i + 1, o),
+                  tooltip=str(o))
+        for i, o in enumerate(options)
+    ]
+    value_listing = "\n".join(f"{i}. {o}" for i, o in enumerate(options, start=1))
+    answer = cl.run_sync(
+        cl.AskActionMessage(
+            content=(
+                f"**{_pretty(choice.name)}** is currently `{choice.taken}`. "
+                f"What should it be instead?\n\n{value_listing}"
+            ),
+            actions=value_actions,
+            timeout=1800,
+        ).send()
+    )
+    if answer is None:
+        return
+    _what_if(full_run, choice, options[answer["payload"]["i"]])
+
+
+def _run_followup(prompt: str) -> None:
+    """Checkpoint 6: the agent, still here, still with its tools, against the same workspace."""
+    if _missing_api_key():
+        _send_error("ANTHROPIC_API_KEY isn't set in this environment, so I can't reach the model.")
+        return
+
+    workdir = Path(cl.user_session.get("workdir"))
+    manifest: Manifest = cl.user_session.get("manifest")
+
+    on_say, on_tool_call = _make_callbacks()
+    runtime = AgentRuntime(
+        model=MODEL, max_steps=MAX_STEPS, manifest=manifest, on_say=on_say, on_tool_call=on_tool_call,
+    )
+
+    try:
+        # A fresh ExecutionSandbox on the same workdir, same as beacon.ui.app's own what-if:
+        # Workspace(workdir) adopts whatever was already staged there rather than blanking it.
+        with ExecutionSandbox(timeout=SANDBOX_TIMEOUT, workdir=workdir) as sandbox:
+            workspace = Workspace(workdir)
+            # Preflight is satisfied up front. The gate exists so a *new* analysis declares what
+            # the request leaves open before it computes; a follow-up is a question about an
+            # answer that already exists, and has nothing to declare. Left unsatisfied, the
+            # follow-up agent declared open questions it could not ask and every run_code was
+            # refused: one "why did the top school rank there" burned 38 executions in a refusal
+            # loop, apologised for "technical issues", and hit its step cap.
+            tools = build_tools(
+                workspace=workspace, manifest=manifest, sandbox=sandbox, runtime=runtime,
+                answerer=_make_answerer(), preflight=Preflight(declared=True),
+            )
+            result = runtime.run(system=FOLLOWUP_SYSTEM, prompt=prompt, tools=tools)
+    except AgentRuntimeError as exc:
+        _send_error(f"I couldn't reach the model: {exc}")
+        return
+    except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
+        _send_error(f"{type(exc).__name__}: {exc}")
+        return
+
+    if result.refused:
+        _send(f"I'm not able to help with that ({result.refusal_category or 'no reason given'}).")
+        return
+    if result.hit_step_cap:
+        _send(
+            "I hit my own step limit before I finished working through that. Try asking it as "
+            "a smaller, more specific question."
+        )
+
+    # Its own words were already streamed live via on_say, including the final turn -- only
+    # fall back to something here if the whole turn produced no narration at all.
+    if not result.text.strip():
+        _send("Done -- see the steps above for what I found.")
+
+    # If that follow-up produced a revised ranking, re-stage it so the next one sees it.
+    try:
+        workspace = Workspace(workdir)
+        ranking = workspace.read_result()
+        workspace.stage("result", ranking, role="result", source="beacon analysis (revised)")
+    except (FileNotFoundError, ValueError):
+        pass
+    except Exception:  # noqa: BLE001 -- follow-up convenience only
+        traceback.print_exc()
+
+
+# ---------------------------------------------------------------------------------------------
+# Chainlit entry points
+# ---------------------------------------------------------------------------------------------
+
+
+async def _dispatch(prompt: str) -> None:
+    prompt = (prompt or "").strip()
+    if not prompt:
+        return
+    if cl.user_session.get("busy"):
+        await cl.Message(
+            content="Still working on your last message -- I'll get to this right after.",
+            author="BEACON",
+        ).send()
+        return
+
+    cl.user_session.set("busy", True)
+    try:
+        if cl.user_session.get("analysis_done"):
+            await cl.make_async(_run_followup)(prompt)
+        else:
+            await cl.make_async(_run_initial)(prompt)
+    finally:
+        cl.user_session.set("busy", False)
+
+
+@cl.on_chat_start
+async def start() -> None:
+    workdir = Path(tempfile.mkdtemp(prefix="beacon-chat-"))
+    cl.user_session.set("workdir", str(workdir))
+    cl.user_session.set("manifest", None)
+    cl.user_session.set("analysis_done", False)
+    cl.user_session.set("busy", False)
+
+    actions = [
+        cl.Action(name="starter", payload={"prompt": prompt}, label=label)
+        for label, prompt in STARTERS
+    ]
+    await cl.Message(content=GREETING, author="BEACON", actions=actions).send()
+
+
+@cl.on_message
+async def on_message(message: cl.Message) -> None:
+    await _dispatch(message.content)
+
+
+@cl.action_callback("what_if")
+async def on_what_if(action: cl.Action) -> None:
+    """Checkpoint 4 from the conversation, not from a separate dashboard."""
+    full_run = cl.user_session.get("full_run")
+    if full_run is None:
+        await cl.Message(
+            content="I don't have a finished run in this conversation to vary yet.",
+            author="BEACON",
+        ).send()
+        return
+    await cl.make_async(_offer_what_if)(full_run)
+
+
+@cl.action_callback("starter")
+async def on_starter(action: cl.Action) -> None:
+    prompt = str(action.payload.get("prompt", ""))
+    if not prompt:
+        return
+    await cl.Message(content=prompt, author="You", type="user_message").send()
+    await _dispatch(prompt)

@@ -1,0 +1,481 @@
+"""Command-line interface for beacon.
+
+Four subcommands. ``sources`` lists what the source registry knows about. ``check``
+probes those sources live and reports whether each one actually answered, validating
+the parsed body rather than trusting the HTTP status code. ``run`` drives the pipeline
+in :mod:`beacon.pipeline` end to end for a prompt, printing the resolved frame, the
+priority set, and everything the run decided about its own choices. ``manifest`` turns
+a written run record back into something a person can read.
+
+The source registry lives under ``beacon.sources``, which is being built separately and
+may not import cleanly at any given moment. Every use of it here is defensive: import
+failures and interface surprises are reported as a clear message, never a crash.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+from beacon.manifest import Manifest
+from beacon.stages.contracts import Analysis, Decision, Finding, Frame
+
+# ------------------------------------------------------------------------------------
+# small shared helpers
+# ------------------------------------------------------------------------------------
+
+
+def _short(text: str, limit: int = 68) -> str:
+    """Keep a table readable. An error body can run to hundreds of characters."""
+    collapsed = " ".join(str(text).split())
+    return collapsed if len(collapsed) <= limit else collapsed[: limit - 1] + "…"
+
+
+def _print_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
+    """Print a plain fixed-width table. No colour, no box drawing, safe to pipe."""
+    widths = [len(str(h)) for h in headers]
+    str_rows = [[str(cell) for cell in row] for row in rows]
+    for row in str_rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    def fmt(cells: Sequence[str]) -> str:
+        return "  ".join(cell.ljust(width) for cell, width in zip(cells, widths))
+
+    print(fmt(list(headers)))
+    print("  ".join("-" * w for w in widths))
+    for row in str_rows:
+        print(fmt(row))
+
+
+# ------------------------------------------------------------------------------------
+# beacon.sources access -- always defensive, this package is being built concurrently
+# ------------------------------------------------------------------------------------
+
+
+def load_registered_sources() -> list[Any] | None:
+    """Import beacon.sources and return what its registry has registered.
+
+    Returns None, after printing a clear message to stderr, if the sources package
+    cannot be imported yet or its registry does not expose the expected entry point.
+    A failure here must never look like a traceback: the package is under active,
+    concurrent development and may be mid-edit at any given moment.
+    """
+    try:
+        import beacon.sources  # noqa: F401 -- imported for any registration side effect
+        from beacon.sources import registry
+    except Exception as exc:  # noqa: BLE001 -- deliberately broad, see docstring
+        print(f"beacon.sources is not available: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
+
+    try:
+        entries = list(registry.registered())
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"beacon.sources.registry.registered() failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+    return entries
+
+
+# ------------------------------------------------------------------------------------
+# endpoint liveness probing -- shared by `beacon check` and scripts/check_endpoints.py
+# ------------------------------------------------------------------------------------
+
+
+def cmd_sources(args: argparse.Namespace) -> int:
+    """List every registered data source."""
+    try:
+        from beacon.probe import describe_sources
+    except Exception as exc:  # noqa: BLE001
+        print(f"could not load the source registry: {type(exc).__name__}: {exc}")
+        return 1
+
+    import beacon.sources  # noqa: F401  - importing registers every source
+
+    infos = describe_sources()
+    if not infos:
+        print("no sources registered")
+        return 0
+    _print_table(
+        ["name", "needs key", "type", "description"],
+        [
+            [i.name, "yes" if i.requires_key else "no", i.expects, i.description]
+            for i in infos
+        ],
+    )
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    """Probe every registered source for liveness, through the real fetch path."""
+    try:
+        import beacon.sources  # noqa: F401  - importing registers every source
+        from beacon.manifest import Manifest as _Manifest
+        from beacon.probe import probe_all
+    except Exception as exc:  # noqa: BLE001
+        print(f"could not load the source registry: {type(exc).__name__}: {exc}")
+        return 1
+
+    manifest = _Manifest(prompt="beacon check")
+    fetches = probe_all(manifest, timeout=args.timeout)
+    if not fetches:
+        print("no sources registered")
+        return 0
+
+    live = sum(1 for f in fetches if f.ok)
+    blocking = [f for f in fetches if not f.ok and not f.optional]
+    print(f"{live}/{len(fetches)} live\n")
+    _print_table(
+        ["name", "live", "detail", "seconds"],
+        [
+            [
+                f.source,
+                "yes" if f.ok else "no",
+                _short(f"{f.n_records} record(s)" if f.ok else (f.error or "failed")),
+                f"{f.seconds:.2f}",
+            ]
+            for f in fetches
+        ],
+    )
+    if blocking:
+        print(f"\n{len(blocking)} required source(s) unavailable")
+        return 1
+    if live < len(fetches):
+        print(f"\n{len(fetches) - live} optional source(s) unavailable; a run would proceed "
+              "with a stated reduction")
+    return 0
+
+
+# ------------------------------------------------------------------------------------
+# `beacon run` -- printing helpers
+# ------------------------------------------------------------------------------------
+
+_SEVERITY_ORDER = {"blocking": 0, "warning": 1, "note": 2}
+
+
+def _print_frame(frame: Frame) -> None:
+    print("resolved frame:")
+    print(f"  objective: {frame.objective}")
+    print(f"  hazard:    {frame.hazard}")
+    if frame.hazard_detail:
+        print(f"  hazard detail: {frame.hazard_detail}")
+    print(f"  region:    {frame.region}")
+    if frame.definitions:
+        print(f"  definitions:      {', '.join(d.name for d in frame.definitions)}")
+    if frame.required_sources:
+        print(f"  required sources: {', '.join(frame.required_sources)}")
+    if frame.gaps:
+        print("  gaps:")
+        for gap in frame.gaps:
+            print(f"    - {gap}")
+    if frame.conflicts:
+        print("  conflicts:")
+        for conflict in frame.conflicts:
+            print(f"    - {conflict}")
+
+
+def _print_timing(manifest: Manifest) -> None:
+    print()
+    print("stage timing:")
+    timings: dict[str, float | None] = getattr(manifest, "stage_timings", {})
+    if not timings:
+        print("  (no timing recorded)")
+        return
+    _print_table(
+        ["stage", "seconds"],
+        [
+            [name, f"{seconds:.3f}" if seconds is not None else "skipped"]
+            for name, seconds in timings.items()
+        ],
+    )
+
+
+def _print_analysis(analysis: Analysis) -> None:
+    print()
+    print("priority set by definition:")
+    if not analysis.rankings:
+        print("  (no rankings produced)")
+    for ranking in analysis.rankings:
+        print(f"  {ranking.definition} (top {len(ranking.top_k)}):")
+        print(f"    {', '.join(ranking.top_k) if ranking.top_k else '(empty)'}")
+    print()
+    print("robust core (top-k under every definition):")
+    print(f"  {', '.join(analysis.robust_core) if analysis.robust_core else '(none)'}")
+
+
+def _print_decisions(decisions: list[Decision]) -> None:
+    print()
+    print("routing decisions:")
+    if not decisions:
+        print("  (none -- GATE did not run; see manifest notes for why)")
+        return
+    groups: dict[str, list[Decision]] = {"settle": [], "span": [], "ask": []}
+    for decision in decisions:
+        groups.setdefault(decision.route, []).append(decision)
+    for route in ("settle", "span", "ask"):
+        group = groups.get(route, [])
+        if not group:
+            continue
+        print(f"  {route} ({len(group)}):")
+        for decision in group:
+            print(f"    {decision.choice}: {decision.basis}")
+
+
+def _print_findings(findings: list[Finding]) -> None:
+    print()
+    print("critic findings, most severe first:")
+    if not findings:
+        print("  (none)")
+        return
+    ordered = sorted(findings, key=lambda f: _SEVERITY_ORDER.get(f.severity, 99))
+    for finding in ordered:
+        print(f"  [{finding.severity}] {finding.stage}: {finding.message}")
+        if finding.remedy:
+            print(f"      remedy: {finding.remedy}")
+
+
+# ------------------------------------------------------------------------------------
+# subcommands
+# ------------------------------------------------------------------------------------
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Run the agent end to end for a prompt and print what it found.
+
+    This drives :func:`beacon.agent.orchestrate.run_everything` -- the agent writes and executes
+    its own analysis, the run is replayed under its own recorded alternatives, and the result is
+    graded against a measured noise floor. It used to drive the eleven-stage pipeline with the
+    model called only for framing, which meant the command shipped in this repository ran the
+    superseded system rather than the one the work is about.
+
+    An API key is required. There is no offline path any more: the previous ``--no-agent`` flag
+    substituted a hand-built frame so the pipeline could run without a model, and the agent has
+    no equivalent -- writing the analysis is the thing it does.
+    """
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        print(
+            "run failed: ANTHROPIC_API_KEY is not set. This command runs the agent, which writes "
+            "and executes its own analysis, so a model is not optional here. Set the key and "
+            "retry; `beacon sources` and `beacon check` work without one."
+        )
+        return 1
+
+    from beacon.agent.orchestrate import run_everything, write_outputs
+    from beacon.agent.runtime import AgentRuntime
+    from beacon.agent.verify import summarise
+    from beacon.agent.workspace import Workspace
+    from beacon.sandbox import ExecutionSandbox
+
+    out = Path(args.out) if args.out else Path.cwd() / "beacon-run"
+    out.mkdir(parents=True, exist_ok=True)
+    workdir = out / "workspace"
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    manifest = Manifest(prompt=args.prompt)
+    print(f"running: {args.prompt}\n")
+
+    try:
+        with ExecutionSandbox(timeout=300, workdir=workdir) as sandbox:
+            run = run_everything(
+                prompt=args.prompt,
+                runtime=AgentRuntime(),
+                workspace=Workspace(workdir),
+                sandbox=sandbox,
+                manifest=manifest,
+                k=args.top_k,
+            )
+    except Exception as exc:  # noqa: BLE001 -- report every failure, never a raw traceback
+        print(f"run failed: {type(exc).__name__}: {exc}")
+        if manifest.stopped_at:
+            print(f"stopped at: {manifest.stopped_at}")
+        return 1
+
+    # Put the escalated choices to a person. Without this the gate decides what needs asking and
+    # nothing asks it, so every value-laden question is answered by the software.
+    if run.verified.escalations:
+        try:
+            from beacon.hitl import run_hitl
+
+            print()
+            summary = run_hitl(
+                run.manifest,
+                run.verified.decisions,
+                sensitivity=run.verified.sensitivity,
+                consequences=run.verified.consequences,
+                defaults=args.defaults,
+                commit_first=True,
+            )
+            if summary.answered_by_human:
+                rate = summary.agreement_rate
+                print(
+                    f"\nthe agent's proposal matched the person on "
+                    f"{rate:.0%} of the {len(summary.answered_by_human)} question(s) answered"
+                )
+        except Exception as exc:  # noqa: BLE001 - a failed prompt must not lose the run
+            print(f"could not run the human-in-the-loop step: {type(exc).__name__}: {exc}")
+
+    print()
+    print(summarise(run.verified))
+
+    written = write_outputs(run, out)
+    print()
+    print(f"{len(written)} output file(s) written to {out}")
+    for name, path in sorted(written.items()):
+        print(f"  {name:12s} {path.name}")
+    return 0
+
+
+def cmd_manifest(args: argparse.Namespace) -> int:
+    """Read a written manifest and print a human-readable summary of the run."""
+    path: Path = args.path
+    try:
+        raw = path.read_text()
+    except OSError as exc:
+        print(f"could not read {path}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"could not parse {path} as JSON: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"run id:     {data.get('run_id', '?')}")
+    print(f"prompt:     {data.get('prompt', '?')}")
+    print(f"started at: {data.get('started_at', '?')}")
+    print(f"status:     {data.get('status', 'unknown')}")
+
+    fetches = data.get("fetches", [])
+    print()
+    print(f"fetches ({len(fetches)}):")
+    if fetches:
+        headers = ["source", "ok", "http_status", "body_type", "seconds", "optional", "error"]
+        rows = [
+            [
+                f.get("source", ""),
+                "yes" if f.get("ok") else "no",
+                "" if f.get("http_status") is None else str(f.get("http_status")),
+                f.get("body_type") or "",
+                "" if f.get("seconds") is None else f"{f.get('seconds'):.3f}",
+                "yes" if f.get("optional") else "no",
+                f.get("error") or "",
+            ]
+            for f in fetches
+        ]
+        _print_table(headers, rows)
+    else:
+        print("  (none recorded)")
+
+    choices = data.get("choices", [])
+    print()
+    print(f"choices ({len(choices)}):")
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for choice in choices:
+        groups.setdefault(choice.get("settled_by", "unknown"), []).append(choice)
+
+    order = ["rule", "measurement", "human", "default"]
+    remaining = {k: v for k, v in groups.items() if k not in order}
+    for settled_by in [*order, *remaining]:
+        group = groups.get(settled_by, [])
+        if not group:
+            continue
+        label = f"settled by {settled_by}"
+        if settled_by == "default":
+            label = "DEFAULTED -- nothing decided these"
+        print(f"  {label} ({len(group)}):")
+        for choice in group:
+            print(
+                f"    [{choice.get('kind')}] {choice.get('stage')}.{choice.get('name')}: "
+                f"took {choice.get('taken')!r} over {choice.get('alternatives')!r}"
+            )
+            rationale = choice.get("rationale", "")
+            if rationale:
+                print(f"        {rationale}")
+
+    notes = data.get("notes", [])
+    if notes:
+        print()
+        print("notes:")
+        for note in notes:
+            print(f"  - {note}")
+
+    return 0
+
+
+# ------------------------------------------------------------------------------------
+# entry point
+# ------------------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="beacon",
+        description="BEACON -- turn a disaster-risk request into a priority set, "
+        "and measure how much of it its own choices decided.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_sources = subparsers.add_parser("sources", help="list every registered source")
+    p_sources.set_defaults(func=cmd_sources)
+
+    p_check = subparsers.add_parser("check", help="probe every registered source for liveness")
+    p_check.add_argument(
+        "--timeout", type=float, default=10.0, help="per-source timeout in seconds (default: 10.0)"
+    )
+    p_check.set_defaults(func=cmd_check)
+
+    p_run = subparsers.add_parser("run", help="run the agent end to end for a prompt")
+    p_run.add_argument("prompt", help="the natural-language disaster-risk request")
+    p_run.add_argument(
+        "--defaults",
+        action="store_true",
+        help=(
+            "accept the agent's recommendation for every escalated choice without asking. "
+            "Recorded as a default rather than a human decision, because nobody was asked"
+        ),
+    )
+    p_run.add_argument(
+        "--top-k",
+        type=int,
+        default=20,
+        dest="top_k",
+        metavar="N",
+        help="size of the priority set per definition (default: 20)",
+    )
+    p_run.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="directory to write the run's manifest into",
+    )
+    p_run.set_defaults(func=cmd_run)
+
+    p_manifest = subparsers.add_parser("manifest", help="summarise a written manifest")
+    p_manifest.add_argument("path", type=Path, metavar="PATH", help="path to a manifest JSON file")
+    p_manifest.set_defaults(func=cmd_manifest)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 -- last-resort safety net, never a raw traceback
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

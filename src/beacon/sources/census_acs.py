@@ -1,0 +1,159 @@
+"""American Community Survey demographic estimates from the Census Bureau's ACS API.
+
+The ACS is the Census Bureau's continuously updated survey of population and housing
+characteristics the decennial census does not ask about every ten years: income, poverty,
+disability, vehicle access, language spoken at home, and the other variables that most
+vulnerability and exposure indices, including this package's SVI source, are themselves built
+from. Pulling ACS directly, rather than relying only on a pre-built index like SVI, is what lets
+a pipeline ask a different question than the one SVI's fixed sixteen variables already answer.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, ClassVar
+
+from beacon.errors import AcquisitionError
+from beacon.sources.base import Payload, Source
+from beacon.sources.registry import register
+
+DEFAULT_YEAR = 2022
+DEFAULT_DATASET = "acs/acs5"
+#: NAME is the human-readable geography label the API always accepts; B01003_001E is total
+#: population, present in every ACS release, which makes it a safe default when a caller has not
+#: said which variables they actually want.
+DEFAULT_VARIABLES = ("NAME", "B01003_001E")
+
+
+@register
+class AmericanCommunitySurvey(Source):
+    """ACS 5-year estimates, tract level, for a given state and, optionally, county.
+
+    Requires a Census API key, read from the ``CENSUS_API_KEY`` environment variable at
+    construction time rather than at fetch time. A keyless request to ``api.census.gov`` does not
+    fail loudly: it answers with HTTP 200 and an HTML page titled "Missing Key", a few kilobytes
+    long, which would otherwise only surface three retries later as a generic "body is not JSON"
+    error from the base class. Checking for the key before any network call turns that into an
+    immediate, specific error naming the actual missing piece.
+
+    ``build_request`` requires ``state``, a two-digit state FIPS code, and accepts an optional
+    ``county`` three-digit FIPS code (every tract in the state if omitted), an optional
+    ``variables`` sequence of ACS variable codes (default: total population only), and optional
+    ``year`` and ``dataset`` overrides (default 2022 and ``"acs/acs5"``). Every request is scoped
+    to ``for=tract:*``; there is no path in this class for county- or state-level aggregates.
+
+    The response body is the ACS API's usual array-of-arrays: a header row of variable and
+    geography codes followed by one row per tract with no field names attached. ``parse`` zips
+    each data row against the header into a dictionary before returning it, because the raw shape
+    is a well-known source of off-by-one bugs for anyone new to this API and there is no reason
+    to make a caller of this package redo that step. There is no geometry in the response, so
+    ``epsg`` is left ``None``; join the returned tract FIPS codes against the ``GEOID`` field from
+    :class:`~beacon.sources.tigerweb.CensusTracts` for geometry.
+    """
+
+    name = "census_acs"
+    description = "American Community Survey 5-year demographic estimates, tract level."
+    expects = "json"
+    requires_key = True
+    #: The run proceeds without this source. A reviewer re-running this repository will not have
+    #: a Census key, and the CDC SVI service already supplies tract-level vulnerability together
+    #: with its own margin-of-error fields, which is what the noise floor is computed from. ACS
+    #: adds raw variables and finer control, so losing it narrows the analysis rather than
+    #: preventing it. The reduction is stated in the run record rather than passed over.
+    optional = True
+    probe_params = {"state": "48", "county": "201"}
+
+    #: What build_request (and parse, which re-reads year/dataset to build the echoed url)
+    #: actually consult in **params. Declared for the same reason as
+    #: beacon/sources/cms_hospitals.py::Hospitals.PARAMETERS: without this, describe_source
+    #: falls back to introspecting fetch's signature, whose only named parameter is
+    #: 'manifest', and an agent choosing how to scope a query gets told nothing truthful about
+    #: what this source actually accepts.
+    PARAMETERS: ClassVar[dict[str, str]] = {
+        "state": (
+            "Two-digit Census state FIPS code, e.g. '48' for Texas. Required -- "
+            "build_request raises ValueError without it; there is no nationwide default "
+            "because a nationwide tract-level query is prohibitively large."
+        ),
+        "county": (
+            "Three-digit county FIPS code within the state, e.g. '201' for Harris County. "
+            "Optional; every tract in the state is returned if omitted, which can be well "
+            "over a thousand rows for a large state -- a county-scale analysis should "
+            "always pass this."
+        ),
+        "year": (
+            "Four-digit ACS release year, e.g. 2022. Defaults to DEFAULT_YEAR (2022) if "
+            "omitted."
+        ),
+        "dataset": (
+            "ACS API dataset path segment, e.g. 'acs/acs5'. Defaults to 'acs/acs5' (5-year "
+            "estimates), the only vintage this class has been exercised against; every "
+            "query here is tract-level (for=tract:*) regardless of this value, so a "
+            "substitute dataset should be checked against the Census API's own "
+            "documentation for tract-level availability before relying on it."
+        ),
+        "variables": (
+            "Sequence of ACS variable codes to request, e.g. ('NAME', 'B01003_001E'). "
+            "Defaults to DEFAULT_VARIABLES (NAME and total population, B01003_001E) if "
+            "omitted; each additional code adds one more column to every returned tract row."
+        ),
+    }
+
+    #: Harris County, TX, in this source's own keyword arguments rather than a WHERE clause --
+    #: this source takes state/county FIPS directly as separate parameters, not a query
+    #: string, so the working example is the parameter pair itself, matching probe_params
+    #: above.
+    COUNTY_FILTER_EXAMPLE: str | None = "state='48', county='201'"
+
+    def __init__(self, cache_dir: str | Path | None = None) -> None:
+        api_key = os.environ.get("CENSUS_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "AmericanCommunitySurvey requires the CENSUS_API_KEY environment variable to be "
+                "set. A keyless request does not fail at the HTTP layer: api.census.gov answers "
+                "it with HTTP 200 and an HTML 'Missing Key' page, which would only be caught "
+                "later as an opaque body-parsing error. Set CENSUS_API_KEY before constructing "
+                "this source."
+            )
+        self._api_key = api_key
+        super().__init__(cache_dir=cache_dir)
+
+    def build_request(self, **params: Any) -> tuple[str, dict[str, Any]]:
+        state = params.get("state")
+        if not state:
+            raise ValueError(
+                "AmericanCommunitySurvey.build_request requires a 'state' FIPS code; there is no "
+                "sensible default because a nationwide tract query is prohibitively large"
+            )
+        county = params.get("county")
+        year = params.get("year", DEFAULT_YEAR)
+        dataset = params.get("dataset", DEFAULT_DATASET)
+        variables = params.get("variables", DEFAULT_VARIABLES)
+
+        url = f"https://api.census.gov/data/{year}/{dataset}"
+        geo_filter = f"state:{state}+county:{county}" if county else f"state:{state}"
+        query = {
+            "get": ",".join(variables),
+            "for": "tract:*",
+            "in": geo_filter,
+            "key": self._api_key,
+        }
+        return url, query
+
+    def parse(self, body: Any, **params: Any) -> Payload:
+        if not isinstance(body, list) or len(body) < 1:
+            raise AcquisitionError(
+                f"{self.name} returned a JSON body that is not a non-empty array: {body!r}"
+            )
+        header, *rows = body
+        records = [dict(zip(header, row)) for row in rows]
+        year = params.get("year", DEFAULT_YEAR)
+        dataset = params.get("dataset", DEFAULT_DATASET)
+        return Payload(
+            data=records,
+            source=self.name,
+            url=f"https://api.census.gov/data/{year}/{dataset}",
+            body_type="json",
+            n_records=len(records),
+        )
