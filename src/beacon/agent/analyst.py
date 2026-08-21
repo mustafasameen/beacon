@@ -172,8 +172,16 @@ scattered ones are twelve separate problems. That difference changes what the an
 edge, strung along a river or a fault, spread evenly? Say which, and say what it implies.
 
 You have geopandas, shapely and pyproj: `sjoin_nearest`, `.distance`, `.touches`, `.buffer`, \
-`dissolve` and `unary_union` are all available and none of them needs a new library. One or two \
-sentences of this in your write-up is worth more than another column in the table.
+`dissolve` and `unary_union` are all available and none of them needs a new library.
+
+**Compute it or do not say it.** Every spatial statement you make must come from a number your \
+code produced in the same run, and the code must print that number so it appears in your \
+output. Do not write a count of clusters, a distance, or a direction that you did not calculate \
+from the geometry column -- and never put such a value into a print statement as literal text, \
+which makes an invented number look like a computed one. If you did not run the operation, the \
+honest write-up says nothing about the pattern. Asked to describe spatial pattern without \
+computing it, a language model will produce a fluent and entirely fictional answer; that is a \
+measured failure of this exact instruction, not a hypothetical.
 
 Rules that matter:
 
