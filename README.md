@@ -45,10 +45,12 @@ to a person.
 The deliverable is therefore not a single map. It is a result under each competing definition,
 the core that survives all of them, and a plain statement of what was decided by whom.
 
-Today an answer is an ordered set of places or assets — tracts, hospitals, road segments — because
-that is what the sweep compares between configurations. Widening that to other answer shapes is
-work in progress, not a property of the agent: asked for one, it will happily propose separate
-maps of two dimensions rather than a single ranking.
+An answer is an ordered set of places or assets — tracts, hospitals, road segments — because that
+is what the sweep compares between configurations. When the question weighs two goods against
+each other, the result also carries the raw quantities behind the score, and the system computes
+the units no weighting can dismiss and the curve showing where the answer changes as the balance
+moves. Answers that are not a set of units at all — a route, a boundary, a per-phase table — are
+work in progress rather than a property of the agent.
 
 ## Install
 
@@ -138,10 +140,11 @@ census tract appears in every one and only twelve appear in at least half.
 
 ![BEACON architecture](docs/figure1-architecture.svg)
 
-The agent holds nine tools; the five that define how it works are drawn above. It reads a source's
+The agent holds eight tools; the five that define how it works are drawn above. It reads a source's
 handbook before spending a call on it, records each judgement call with the alternatives it
 rejected, runs its own code in a sandbox that the fetched data enters and the model's context
-does not, and draws the figures that answer the question rather than a fixed set chosen for it. Nothing it holds can reach the check: the replay, the variance decomposition and the
+does not, and draws the figures that answer the question rather than a fixed set chosen for it.
+Nothing it holds can reach the check: the replay, the variance decomposition, the critic and the
 gate run outside the loop, on the record the agent leaves behind.
 
 BEACON is an agent with a tool belt, not a fixed sequence. Given a request it resolves the region,
@@ -155,6 +158,7 @@ it ranks follows from what was asked: census tracts, hospitals, schools, shelter
 | **Bind every judgement call** | A decision recorded with alternatives must be read by the analysis through `beacon_ws.choice`. Code that hard-codes an answer is refused, because an answer that cannot be varied drops silently out of the uncertainty that gets reported |
 | **Replay under every alternative** | The same code is re-executed across the combinations of those choices. Where the full product is too large, choices are screened one at a time first and the complete product is taken over the ones that move the answer |
 | **Grade against measured noise** | Effects are compared against the movement produced by resampling the input data inside its own published margins. An effect smaller than that has not been shown to be an effect |
+| **Show what the weighting decides** | When a result declares the competing quantities behind its score, the frontier and the full weight curve are computed from them. A ranking reports one position in a disagreement; the curve says which units no weighting can dismiss, and where the answer actually changes |
 | **Check independently** | A critic reads the run record and the outputs rather than the reasoning that produced them, and reports what it finds — including choices the analysis never read, and ties that the priority-set cutoff split arbitrarily |
 
 The same analysis also exists as an eleven-stage deterministic pipeline. The stages live in
@@ -197,7 +201,8 @@ src/beacon/
   sandbox/         kernel-enforced isolation for generated code
   stages/          contracts, region alignment, variance decomposition,
                    critic and gate -- reused by the agent as tools
-  analysis/        the trade-off frontier and what stays stable across it
+  analysis/        the trade-off frontier, the weight sweep and what stays
+                   stable across it
   ui/              a conversational view (Chainlit) and a run view (Streamlit)
   manifest.py      the run record: every fetch attempted, every choice made,
                    and the alternatives each choice did not take

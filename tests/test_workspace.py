@@ -366,8 +366,8 @@ def test_malformed_objectives_are_refused_with_a_message_naming_the_fix(
     """Refused rather than reported, unlike headline and geometry_from.
 
     Those only make a run thinner. A frontier built from the wrong column, or with a direction
-    inverted, is a confident wrong answer about what the analysis traded away -- which is the
-    class rule 40 reserves refusal for.
+    inverted, is a confident wrong answer about what the analysis traded away, and a refusal is
+    warranted only for that class.
     """
     workspace = Workspace(tmp_path)
     workspace.stage("tracts", _tracts())
@@ -385,12 +385,11 @@ def test_malformed_objectives_are_refused_with_a_message_naming_the_fix(
 # The harness failure modes, applied to the new argument
 # --------------------------------------------------------------------------------------
 #
-# Rule 41: never ship a constraint you have not run once against the real subject. Two required
-# arguments once passed a 538-test suite and broke a working agent inside a minute. No live run
-# is available here, so the next best thing is to write down the shapes a model actually
-# produces and assert that each is either accepted or answered with a message naming the fix.
-# The failure that keeps recurring is not the agent being wrong -- it is the agent being told
-# it is wrong in words that do not say what to write instead, so it retries the same thing.
+# A validated argument is a behavioural change to something the suite does not control: every
+# test here calls the function correctly, and the caller that matters does not. So each shape a
+# model plausibly writes is enumerated and asserted to be either accepted or answered with a
+# message naming the fix. An argument refused in words that do not say what to write instead
+# leaves the caller with nothing to do but retry the same thing.
 
 
 @pytest.mark.parametrize(

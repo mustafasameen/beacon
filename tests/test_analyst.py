@@ -439,3 +439,63 @@ def test_choices_recorded_before_any_result_are_untouched():
     })
 
     assert [c.name for c in manifest.choices] == ["early"]
+
+
+# --------------------------------------------------------------------------------------
+# Definitions: the contested words the rubric asks the agent to operationalize
+# --------------------------------------------------------------------------------------
+
+
+def test_the_prompt_makes_the_agent_state_its_definition_before_fetching():
+    """A contested word is given a stated reading, recorded as a value choice, before any fetch.
+
+    The ordering is the substance. A definition chosen after the data is in hand is a
+    justification for what was already done, and the reading determines which sources are worth
+    pulling in the first place.
+    """
+    from beacon.agent.analyst import SYSTEM
+
+    assert "before you \\\nfetch" in SYSTEM or "before you fetch" in SYSTEM.replace("\\\n", "")
+    flat = SYSTEM.replace("\\\n", "")
+    assert "record it with record_choice as a VALUE choice" in flat
+    # The three axes a reader could disagree along, each named.
+    for axis in ("Which construct", "Which instrument", "Whose reference population"):
+        assert axis in flat, f"the prompt must name the {axis!r} axis"
+
+
+def test_the_prompt_carries_no_borrowed_numbers_or_named_indices():
+    """The instructions state the rule; they carry no figures and name no index.
+
+    A number in the prompt is a number the agent did not compute. Repeated into a report about a
+    county where it was never measured, it is indistinguishable from a finding, which is the
+    failure the instructions elsewhere forbid. Naming particular indices would also settle, in
+    the harness, a question the agent is supposed to answer from the sources it reads.
+    """
+    from beacon.agent.analyst import SYSTEM
+
+    flat = SYSTEM.replace("\\\n", "")
+    for borrowed in ("0.46", "0.64", "SoVI", "BRIC", "compelling evidence", "median age"):
+        assert borrowed not in flat, f"{borrowed!r} is evidence for the rule, not the rule"
+
+
+def test_the_agent_is_pointed_at_the_sources_rather_than_at_its_own_recall():
+    """The rule has to survive a request about something other than social vulnerability.
+
+    Whatever instruments exist for a construct is a fact about the roster, discoverable with
+    describe_source and inspect. Naming them in the prompt would both date it and cap it.
+    """
+    from beacon.agent.analyst import SYSTEM
+
+    flat = SYSTEM.replace("\\\n", "")
+    assert "describe_source and inspect will tell" in flat
+    assert "better basis than any general knowledge" in flat
+
+
+def test_raw_components_are_preferred_over_a_blended_composite():
+    """The same instruction the objectives argument depends on: a composite that already blends
+    two things cannot show what it traded away between them."""
+    from beacon.agent.analyst import SYSTEM
+
+    flat = SYSTEM.replace("\\\n", "")
+    assert "double-count" in flat
+    assert "raw components" in flat.lower()

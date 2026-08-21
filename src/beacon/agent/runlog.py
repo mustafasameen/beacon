@@ -4,19 +4,17 @@
 program: one JSON object per line, so a directory of runs can be concatenated and swept for
 patterns without parsing prose.
 
-The distinction matters because of what was lost without it. Every defect found in this system
-so far came from watching a live run -- a source reporting its parameter list as ``["manifest"]``,
-a docstring shadowed so the agent never learned a source had no coordinates, an error naming a
-symptom instead of the API. Each was found by reading terminal output that no longer exists,
-because nothing wrote it down. The call's prescribed Results section asks for a "discussion of
-failure cases"; without this file the only source for that discussion is memory.
+The distinction matters because of what a run otherwise leaves behind. A run's tool calls, the
+errors they returned and the recoveries the agent attempted exist only in the process's terminal
+output, which is gone as soon as it exits. Those are the record a failure analysis reads, and
+they are not reconstructible from the ranking, the report or the manifest.
 
 **JSON Lines, not one document.** A run that dies mid-loop still leaves every line before the
 failure valid and parseable, which is exactly the run whose record is most worth having. A single
 JSON object would be truncated and unreadable in that case.
 
-**Tool output is capped, and says so.** One observed run put 81,406 characters through a single
-tool result. The cap is generous enough that a traceback survives whole -- tracebacks are the
+**Tool output is capped, and says so.** A single tool result can run to tens of thousands of
+characters. The cap is generous enough that a traceback survives whole -- tracebacks are the
 point -- and every truncation is marked, so a count of failures is never quietly a count of
 short failures.
 """

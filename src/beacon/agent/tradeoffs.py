@@ -1,12 +1,9 @@
 """The trade-off curve for an agent run, when the analysis declared competing objectives.
 
-:mod:`beacon.analysis.tradeoff` has implemented the non-dominated set, the weight sweep and the
-switch-point summary since the pipeline days, tested and unused on this path: it was reachable
-from ``stages/s06_analyze.py`` and from nothing under ``agent/``. The challenge text names the
-capability twice -- "Pareto optimization across competing priorities" in its encouraged-HITL list,
-and a trade-off analysis again in the Results section it prescribes -- so a system that had it
-built and unwired was claiming it on the strength of code the entry point could not reach. This
-module is the wire.
+:mod:`beacon.analysis.tradeoff` implements the non-dominated set, the weight sweep and the
+switch-point summary against a plain mapping of unit to objective scores. This module is what
+connects those to an agent run: it reads the competing quantities the analysis declared through
+``save_result`` and returns the frontier and the curve computed from them.
 
 **Deterministic, like the sweep, and for the same reason.** The agent declares which columns are
 in tension; everything after that is computed. Asking the model to produce a frontier would put a

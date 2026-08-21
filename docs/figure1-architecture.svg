@@ -145,7 +145,7 @@
 <text x="246" y="480" font-style="italic" class="s" fill="#5f7a72">The prompt advises; the tools enforce.</text>
 
 <!-- ============ ARROW: agent -> check, with boundary glyph ============ -->
-<text x="709" y="268" text-anchor="middle" class="s" font-size="10" fill="#5f7a72">a ranking</text>
+<text x="709" y="268" text-anchor="middle" class="s" font-size="10" fill="#5f7a72">a result</text>
 <text x="709" y="280" text-anchor="middle" class="s" font-size="10" fill="#5f7a72">+ choices</text>
 <path d="M676,293 L740,293" stroke="#2b3440" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
 <circle cx="709" cy="293" r="11" fill="#fbfcfc" stroke="#d7dde2" stroke-width="1.1"/>
@@ -156,41 +156,50 @@
 <text x="709" y="318" text-anchor="middle" class="s" font-size="10.5" fill="#8b97a3">handoff only</text>
 
 <!-- ============ CHECK PANEL ============ -->
-<rect x="742" y="64" width="366" height="330" rx="16" fill="url(#ev)" stroke="#e8cdb0" stroke-width="1.2"/>
+<rect x="742" y="64" width="366" height="336" rx="16" fill="url(#ev)" stroke="#e8cdb0" stroke-width="1.2"/>
 <circle cx="770" cy="92" r="5" fill="#b4703a"/>
 <text x="786" y="97" class="zt" fill="#8a5326">The check</text>
 <text x="764" y="118" font-size="11.5" font-weight="600" fill="#8a5326">deterministic — no tool reaches any of this</text>
 
 <g transform="translate(764,140)">
-  <rect width="322" height="64" rx="9" fill="#ffffff" stroke="#f0ddc4" stroke-width="1" filter="url(#sh)"/>
-  <g class="ico" stroke="#b4703a" transform="translate(15,18)">
+  <rect width="322" height="56" rx="9" fill="#ffffff" stroke="#f0ddc4" stroke-width="1" filter="url(#sh)"/>
+  <g class="ico" stroke="#b4703a" transform="translate(15,15)">
     <path d="M3 11a8 8 0 1 1 3 6"/><path d="M3 5v6h6"/></g>
-  <text x="52" y="27" class="hero-t" fill="#3d2a17">Replay</text>
-  <text x="52" y="45" class="hero-s" fill="#6b543c">the agent's own code, once per combination</text>
+  <text x="52" y="24" class="hero-t" fill="#3d2a17">Replay</text>
+  <text x="52" y="41" class="hero-s" fill="#6b543c">the agent's own code, once per combination</text>
 </g>
 
-<g transform="translate(764,214)">
-  <rect width="322" height="64" rx="9" fill="#ffffff" stroke="#f0ddc4" stroke-width="1" filter="url(#sh)"/>
-  <g class="ico" stroke="#b4703a" transform="translate(15,17)">
+<g transform="translate(764,204)">
+  <rect width="322" height="56" rx="9" fill="#ffffff" stroke="#f0ddc4" stroke-width="1" filter="url(#sh)"/>
+  <g class="ico" stroke="#b4703a" transform="translate(15,14)">
     <path d="M2 18V8M8 18V3M14 18v-7M20 18v-12"/>
     <path d="M0 11h22" stroke-width="1.2" stroke-dasharray="1.5 2.5"/></g>
-  <text x="52" y="27" class="hero-t" fill="#3d2a17">Variance decomposition</text>
-  <text x="52" y="45" class="hero-s" fill="#6b543c">an effect per choice, against a measured floor</text>
+  <text x="52" y="24" class="hero-t" fill="#3d2a17">Variance decomposition</text>
+  <text x="52" y="41" class="hero-s" fill="#6b543c">an effect per choice, against a measured floor</text>
 </g>
 
-<g transform="translate(764,288)">
-  <rect width="322" height="64" rx="9" fill="#ffffff" stroke="#f0ddc4" stroke-width="1" filter="url(#sh)"/>
-  <g class="ico" stroke="#b4703a" transform="translate(15,17)">
+<g transform="translate(764,268)">
+  <rect width="322" height="56" rx="9" fill="#ffffff" stroke="#f0ddc4" stroke-width="1" filter="url(#sh)"/>
+  <g class="ico" stroke="#b4703a" transform="translate(15,14)">
+    <path d="M11 1.5l8.5 4v6c0 5-3.6 8.6-8.5 10-4.9-1.4-8.5-5-8.5-10v-6z"/>
+    <path d="M7.5 11l2.5 2.5 5-5.5"/></g>
+  <text x="52" y="24" class="hero-t" fill="#3d2a17">Critic</text>
+  <text x="52" y="41" class="hero-s" fill="#6b543c">reads the record cold — never the reasoning</text>
+</g>
+
+<g transform="translate(764,332)">
+  <rect width="322" height="56" rx="9" fill="#ffffff" stroke="#f0ddc4" stroke-width="1" filter="url(#sh)"/>
+  <g class="ico" stroke="#b4703a" transform="translate(15,14)">
     <path d="M11 2v16"/><path d="M3 7h16"/><path d="M6 7l-3 6h6z"/><path d="M16 7l3 6h-6z"/></g>
-  <text x="52" y="27" class="hero-t" fill="#3d2a17">Gate</text>
-  <text x="52" y="45" class="hero-s" fill="#6b543c">a rule settles it, measurement spans it, a value asks</text>
+  <text x="52" y="24" class="hero-t" fill="#3d2a17">Gate</text>
+  <text x="52" y="41" class="hero-s" fill="#6b543c">a rule settles it, measurement spans it, a value asks</text>
 </g>
 
 <path d="M676,470 C700,470 710,462 736,455" fill="none" stroke="#b4703a" stroke-width="1.3"
       stroke-dasharray="4 3" marker-end="url(#amber)"/>
 <!-- The person is an actor, not a component: outside the agent and outside the check,
      reached by two separate routes. Same dark card as the request: same human. -->
-<path d="M925,352 L925,410" stroke="#b4703a" stroke-width="1.3" fill="none"
+<path d="M925,388 L925,410" stroke="#b4703a" stroke-width="1.3" fill="none"
       stroke-dasharray="4 3" marker-end="url(#amber)"/>
 <rect x="742" y="414" width="366" height="74" rx="12" fill="#2b3440"/>
 <g class="ico" stroke="#ffffff" transform="translate(764,436)">
@@ -200,61 +209,72 @@
 <text x="800" y="475" class="s" font-size="10" fill="#aebbc7">the gate — at the end, for what only values settle</text>
 
 <!-- ============ ARROWS: check -> outputs ============ -->
-<path d="M1108,293 L1160,293" stroke="#2b3440" stroke-width="1.6" marker-end="url(#a)" fill="none"/>
-<path d="M1108,451 L1136,451 L1136,320 L1160,320" stroke="#9aa5b1" stroke-width="1.3" fill="none"
+<path d="M1108,296 L1160,296" stroke="#2b3440" stroke-width="1.6" marker-end="url(#a)" fill="none"/>
+<path d="M1108,451 L1136,451 L1136,428 L1160,428" stroke="#9aa5b1" stroke-width="1.3" fill="none"
       stroke-dasharray="4 3" marker-end="url(#ag)"/>
 
 <!-- ============ OUTPUTS ============ -->
+<!-- Titled in the challenge text's own words: "risk maps, ranked intervention lists,
+     structured reports". Matching its vocabulary rather than inventing ours means a reader
+     checking the requirement against the figure finds the requirement. -->
 <circle cx="1170" cy="92" r="5" fill="#2b3440"/>
 <text x="1184" y="97" font-size="13" font-weight="700" letter-spacing=".04em" fill="#2b3440">OUTPUTS</text>
 
 <g transform="translate(1168,104)">
-  <rect width="204" height="192" rx="10" fill="#ffffff" stroke="#dde4ea" stroke-width="1.1" filter="url(#sh2)"/>
+  <rect width="204" height="120" rx="10" fill="#ffffff" stroke="#dde4ea" stroke-width="1.1" filter="url(#sh2)"/>
   <path d="M4 3.5h196" stroke="#2f7d6d" stroke-width="3"/>
   <path d="M102 3.5h98" stroke="#b4703a" stroke-width="3"/>
-  <text x="18" y="30" font-size="14" font-weight="700" fill="#1c242e">Figures</text>
-
-  <!-- abstract choropleth glyph -->
-  <g transform="translate(55,44) scale(0.78)">
-    <path d="M0 0 L42 0 L38 36 L0 40 Z" fill="#2b3440" fill-opacity="0.16" stroke="#ffffff" stroke-width="1.4"/>
-    <path d="M42 0 L84 0 L80 34 L38 36 Z" fill="#2b3440" fill-opacity="0.36" stroke="#ffffff" stroke-width="1.4"/>
-    <path d="M84 0 L120 0 L120 32 L80 34 Z" fill="#2b3440" fill-opacity="0.55" stroke="#ffffff" stroke-width="1.4"/>
-    <path d="M0 40 L38 36 L34 72 L0 72 Z" fill="#2b3440" fill-opacity="0.28" stroke="#ffffff" stroke-width="1.4"/>
-    <path d="M38 36 L80 34 L86 72 L34 72 Z" fill="#2b3440" fill-opacity="0.72" stroke="#ffffff" stroke-width="1.4"/>
-    <path d="M80 34 L120 32 L120 72 L86 72 Z" fill="#2b3440" fill-opacity="0.46" stroke="#ffffff" stroke-width="1.4"/>
-    <path d="M0 0 L120 0 L120 72 L0 72 Z" fill="none" stroke="#9aa5b1" stroke-width="1.6"/>
-    <path d="M36 34 L84 32 L90 74 L32 74 Z" fill="none" stroke="#5c6773" stroke-width="1.6" stroke-dasharray="3 2.5"/>
+  <text x="16" y="27" font-size="13.5" font-weight="700" fill="#1c242e">Risk maps</text>
+  <g transform="translate(60,38) scale(0.52)">
+    <path d="M0 0 L42 0 L38 36 L0 40 Z" fill="#2b3440" fill-opacity="0.16" stroke="#ffffff" stroke-width="1.8"/>
+    <path d="M42 0 L84 0 L80 34 L38 36 Z" fill="#2b3440" fill-opacity="0.36" stroke="#ffffff" stroke-width="1.8"/>
+    <path d="M84 0 L120 0 L120 32 L80 34 Z" fill="#2b3440" fill-opacity="0.55" stroke="#ffffff" stroke-width="1.8"/>
+    <path d="M0 40 L38 36 L34 72 L0 72 Z" fill="#2b3440" fill-opacity="0.28" stroke="#ffffff" stroke-width="1.8"/>
+    <path d="M38 36 L80 34 L86 72 L34 72 Z" fill="#2b3440" fill-opacity="0.72" stroke="#ffffff" stroke-width="1.8"/>
+    <path d="M80 34 L120 32 L120 72 L86 72 Z" fill="#2b3440" fill-opacity="0.46" stroke="#ffffff" stroke-width="1.8"/>
+    <path d="M0 0 L120 0 L120 72 L0 72 Z" fill="none" stroke="#9aa5b1" stroke-width="2"/>
+    <path d="M36 34 L84 32 L90 74 L32 74 Z" fill="none" stroke="#5c6773" stroke-width="2" stroke-dasharray="4 3"/>
   </g>
-
-  <!-- ranked-bars glyph, paired beneath -->
-  <g transform="translate(76,120)">
-    <rect x="0" y="0" width="52" height="6" rx="3" fill="#2b3440" fill-opacity="0.75"/>
-    <rect x="0" y="10" width="38" height="6" rx="3" fill="#2b3440" fill-opacity="0.55"/>
-    <rect x="0" y="20" width="25" height="6" rx="3" fill="#2b3440" fill-opacity="0.35"/>
-  </g>
-  <text x="18" y="160" class="s" font-size="10.5" fill="#6b7684">drawn by the agent for the</text>
-  <text x="18" y="174" class="s" font-size="10.5" fill="#6b7684">question it was asked</text>
+  <text x="16" y="105" class="s" font-size="10" fill="#6b7684">the agent&#8217;s own, for this question</text>
 </g>
 
-<g transform="translate(1168,312)">
-  <rect width="204" height="164" rx="10" fill="#ffffff" stroke="#dde4ea" stroke-width="1.1" filter="url(#sh2)"/>
+<g transform="translate(1168,236)">
+  <rect width="204" height="120" rx="10" fill="#ffffff" stroke="#dde4ea" stroke-width="1.1" filter="url(#sh2)"/>
   <path d="M4 3.5h196" stroke="#2f7d6d" stroke-width="3"/>
   <path d="M102 3.5h98" stroke="#b4703a" stroke-width="3"/>
-  <text x="18" y="30" font-size="14" font-weight="700" fill="#1c242e">An account</text>
-
-  <!-- receipt / provenance glyph -->
-  <g transform="translate(64,44)">
-    <path d="M0 0 H70 V78 L63 86 L56 78 L49 86 L42 78 L35 86 L28 78 L21 86 L14 78 L7 86 L0 78 Z"
-          fill="#fbfaf8" stroke="#c9d0d6" stroke-width="1.3"/>
-    <rect x="8" y="14" width="46" height="3" rx="1.5" fill="#9aa5b1"/>
-    <rect x="8" y="25" width="38" height="3" rx="1.5" fill="#9aa5b1"/>
-    <rect x="8" y="36" width="50" height="3" rx="1.5" fill="#9aa5b1"/>
-    <rect x="8" y="47" width="30" height="3" rx="1.5" fill="#9aa5b1"/>
-    <rect x="8" y="58" width="42" height="3" rx="1.5" fill="#9aa5b1"/>
-    <circle cx="63" cy="10" r="12" fill="#ffffff" stroke="#2b3440" stroke-width="1.6"/>
-    <path d="M57.5 10l4 4 7-7.5" fill="none" stroke="#2b3440" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="16" y="27" font-size="13.5" font-weight="700" fill="#1c242e">Ranked lists</text>
+  <g transform="translate(24,42)">
+    <rect x="0" y="0" width="58" height="6" rx="3" fill="#2b3440" fill-opacity="0.75"/>
+    <rect x="0" y="12" width="43" height="6" rx="3" fill="#2b3440" fill-opacity="0.55"/>
+    <rect x="0" y="24" width="28" height="6" rx="3" fill="#2b3440" fill-opacity="0.35"/>
   </g>
-  <text x="18" y="152" class="s" font-size="10.5" fill="#6b7684">report, manifest, sweep, choices</text>
+  <!-- the trade-off curve: what a different weighting would have picked instead -->
+  <g transform="translate(112,36)">
+    <path d="M2 34 L2 2" stroke="#9aa5b1" stroke-width="1.1"/>
+    <path d="M2 34 L58 34" stroke="#9aa5b1" stroke-width="1.1"/>
+    <path d="M6 6 C18 9 26 16 32 22 C38 28 46 30 55 31" fill="none" stroke="#b4703a" stroke-width="1.6"/>
+    <circle cx="6" cy="6" r="2" fill="#b4703a"/><circle cx="32" cy="22" r="2" fill="#b4703a"/>
+    <circle cx="55" cy="31" r="2" fill="#b4703a"/>
+  </g>
+  <text x="16" y="105" class="s" font-size="10" fill="#6b7684">with the trade-off frontier</text>
+</g>
+
+<g transform="translate(1168,368)">
+  <rect width="204" height="120" rx="10" fill="#ffffff" stroke="#dde4ea" stroke-width="1.1" filter="url(#sh2)"/>
+  <path d="M4 3.5h196" stroke="#2f7d6d" stroke-width="3"/>
+  <path d="M102 3.5h98" stroke="#b4703a" stroke-width="3"/>
+  <text x="16" y="27" font-size="13.5" font-weight="700" fill="#1c242e">Structured reports</text>
+  <g transform="translate(70,36) scale(0.62)">
+    <path d="M0 0 H70 V78 L63 86 L56 78 L49 86 L42 78 L35 86 L28 78 L21 86 L14 78 L7 86 L0 78 Z"
+          fill="#fbfaf8" stroke="#c9d0d6" stroke-width="1.8"/>
+    <rect x="8" y="14" width="46" height="4" rx="2" fill="#9aa5b1"/>
+    <rect x="8" y="27" width="38" height="4" rx="2" fill="#9aa5b1"/>
+    <rect x="8" y="40" width="50" height="4" rx="2" fill="#9aa5b1"/>
+    <rect x="8" y="53" width="30" height="4" rx="2" fill="#9aa5b1"/>
+    <circle cx="58" cy="16" r="12" fill="#ffffff" stroke="#2b3440" stroke-width="2"/>
+    <path d="M52 16 l4 4 l8 -9" fill="none" stroke="#2b3440" stroke-width="2.4"/>
+  </g>
+  <text x="16" y="105" class="s" font-size="10" fill="#6b7684">manifest, sweep, transcript</text>
 </g>
 
 </svg>

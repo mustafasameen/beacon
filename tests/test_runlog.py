@@ -73,7 +73,7 @@ def test_every_line_is_independently_parseable(tmp_path):
 
 
 def test_a_long_tool_result_is_shortened_visibly():
-    """One observed run put 81,406 characters through a single tool result.
+    """A single tool result can run to tens of thousands of characters.
 
     Marked rather than silently cut, so a count of failures is never quietly a count of short
     ones, and both ends survive -- a traceback's last line is the one that names the error.
