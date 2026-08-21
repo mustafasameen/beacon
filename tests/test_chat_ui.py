@@ -349,3 +349,24 @@ def test_an_error_never_puts_a_key_on_screen(monkeypatch):
     assert "44897cdef7b9f4e759a8378d38afedac6f0d494fcdf3fe2773b00a91cb0422f8" not in body
     assert "sk-hPdT..." in body, "enough of the key to identify which one, and no more"
     assert "ANTHROPIC_API_KEY" in body, "a 401 should say what to check"
+
+
+def test_a_figure_the_agent_draws_in_a_follow_up_is_found(tmp_path):
+    """Asked for a map, the agent writes one and says so -- and it has to reach the screen.
+
+    Only the first run ever attached its outputs, so a follow-up that drew a figure produced a
+    file nobody saw. Observed live on 21 Aug: asked for a map with the top 20 highlighted, the
+    agent wrote priority_map_top20.png, said it had, and the chat showed nothing.
+    """
+    from beacon.ui.chat import _figures_in
+
+    (tmp_path / "priority_map.png").write_bytes(b"x")
+    before = _figures_in(tmp_path)
+
+    (tmp_path / "priority_map_top20.png").write_bytes(b"y")
+    (tmp_path / "ranking.csv").write_text("unit,score\n")
+
+    new = _figures_in(tmp_path) - before
+    assert {p.name for p in new} == {"priority_map_top20.png"}, (
+        "only the newly drawn figure, and only figures"
+    )

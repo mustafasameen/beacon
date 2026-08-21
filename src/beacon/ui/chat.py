@@ -599,6 +599,11 @@ def _mime_for(path: Path) -> str:
     return _MIME_BY_SUFFIX.get(Path(path).suffix.lower(), "application/octet-stream")
 
 
+def _figures_in(workdir: Path) -> set[Path]:
+    """Every image sitting in the run's working directory, by path."""
+    return {p for p in Path(workdir).glob("*.png") if p.is_file()}
+
+
 def _attach_outputs(written: dict[str, Path]) -> list[Any]:
     elements: list[Any] = []
     for key in ("map", "frequency_map"):
@@ -918,6 +923,8 @@ def _run_followup(prompt: str) -> None:
         model=MODEL, max_steps=MAX_STEPS, manifest=manifest, on_say=on_say,
         on_tool_call=on_tool_call, should_stop=stop_flag.is_set,
     )
+    # Anything the agent draws during the follow-up is new relative to this.
+    before = _figures_in(workdir)
 
     try:
         # A fresh ExecutionSandbox on the same workdir, same as beacon.ui.app's own what-if:
@@ -966,6 +973,20 @@ def _run_followup(prompt: str) -> None:
     # fall back to something here if the whole turn produced no narration at all.
     if not result.text.strip():
         _send("Done -- see the steps above for what I found.")
+
+    # Asked for a map, the agent writes one into its workspace and says it has -- and nothing
+    # appeared, because only the first run ever attached its outputs. A figure a person asked
+    # for and cannot see is the same to them as one that was never drawn.
+    drawn = [p for p in _figures_in(workdir) if p not in before]
+    if drawn:
+        _send(
+            "Here " + ("is" if len(drawn) == 1 else "are") + " the figure"
+            + ("" if len(drawn) == 1 else "s") + " from that:",
+            elements=[
+                cl.Image(name=p.name, path=str(p), display="inline")
+                for p in sorted(drawn)
+            ],
+        )
 
     # If that follow-up produced a revised ranking, re-stage it so the next one sees it.
     try:
