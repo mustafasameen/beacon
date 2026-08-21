@@ -1,0 +1,139 @@
+"""A machine-readable record of one run, written for analysis rather than for reading.
+
+:mod:`beacon.agent.transcript` renders a run for a person. This writes the same run for a
+program: one JSON object per line, so a directory of runs can be concatenated and swept for
+patterns without parsing prose.
+
+The distinction matters because of what was lost without it. Every defect found in this system
+so far came from watching a live run -- a source reporting its parameter list as ``["manifest"]``,
+a docstring shadowed so the agent never learned a source had no coordinates, an error naming a
+symptom instead of the API. Each was found by reading terminal output that no longer exists,
+because nothing wrote it down. The call's prescribed Results section asks for a "discussion of
+failure cases"; without this file the only source for that discussion is memory.
+
+**JSON Lines, not one document.** A run that dies mid-loop still leaves every line before the
+failure valid and parseable, which is exactly the run whose record is most worth having. A single
+JSON object would be truncated and unreadable in that case.
+
+**Tool output is capped, and says so.** One observed run put 81,406 characters through a single
+tool result. The cap is generous enough that a traceback survives whole -- tracebacks are the
+point -- and every truncation is marked, so a count of failures is never quietly a count of
+short failures.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+#: Per-field character cap. Chosen to hold a full Python traceback and a wide frame's column
+#: listing, the two things most worth having intact, without letting one pathological result
+#: dominate a directory of runs.
+MAX_FIELD_CHARS = 20_000
+
+
+def _clip(value: Any) -> Any:
+    """Return ``value`` JSON-ready, marking it when it had to be shortened."""
+    if isinstance(value, str) and len(value) > MAX_FIELD_CHARS:
+        return {
+            "truncated": True,
+            "original_chars": len(value),
+            "head": value[: MAX_FIELD_CHARS // 2],
+            "tail": value[-MAX_FIELD_CHARS // 2 :],
+        }
+    if isinstance(value, dict):
+        return {str(k): _clip(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clip(v) for v in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return _clip(str(value))
+
+
+def events_for(run: Any, model: str | None = None) -> list[dict[str, Any]]:
+    """Build the event list for one :class:`~beacon.agent.orchestrate.FullRun`.
+
+    Separated from writing so the shape can be tested without a filesystem, and so a caller
+    that wants to ship these somewhere other than a file does not have to read one back.
+    """
+    analyst = run.analyst
+    result = analyst.result
+    manifest = run.manifest
+
+    events: list[dict[str, Any]] = []
+
+    tool_calls = list(getattr(result, "tool_calls", []) or [])
+    failures = [c for c in tool_calls if getattr(c, "is_error", False)]
+
+    events.append(
+        {
+            "event": "run",
+            "run_id": getattr(manifest, "run_id", None),
+            "prompt": getattr(manifest, "prompt", None),
+            "model": model,
+            "steps": getattr(result, "steps", None),
+            "hit_step_cap": getattr(result, "hit_step_cap", None),
+            "refused": getattr(result, "refused", None),
+            "refusal_category": getattr(result, "refusal_category", None),
+            "stopped": getattr(result, "stopped", None),
+            "tool_calls": len(tool_calls),
+            "tool_failures": len(failures),
+            # Recorded per run because it is the number a sweep over many runs is most likely
+            # to group by: which tools fail, and how often, is the harness question.
+            "failed_tools": sorted({str(getattr(c, "name", "?")) for c in failures}),
+            "result_meta": _clip(dict(getattr(analyst, "result_meta", {}) or {})),
+        }
+    )
+
+    for index, call in enumerate(tool_calls):
+        events.append(
+            {
+                "event": "tool_call",
+                "index": index,
+                "name": getattr(call, "name", None),
+                "tool_use_id": getattr(call, "tool_use_id", None),
+                "is_error": bool(getattr(call, "is_error", False)),
+                "input": _clip(getattr(call, "input", None)),
+                "output": _clip(getattr(call, "output", None)),
+            }
+        )
+
+    for index, message in enumerate(list(getattr(result, "messages", []) or [])):
+        events.append(
+            {
+                "event": "message",
+                "index": index,
+                "role": (message or {}).get("role") if isinstance(message, dict) else None,
+                "content": _clip((message or {}).get("content"))
+                if isinstance(message, dict)
+                else _clip(message),
+            }
+        )
+
+    events.append({"event": "final_text", "text": _clip(getattr(result, "text", ""))})
+
+    # Choices last: they are the smallest section and the one most often read on its own, so a
+    # reader tailing the file finds them without scrolling back through the message history.
+    for choice in list(getattr(manifest, "choices", []) or []):
+        events.append(
+            {
+                "event": "choice",
+                "name": getattr(choice, "name", None),
+                "taken": _clip(getattr(choice, "taken", None)),
+                "alternatives": _clip(list(getattr(choice, "alternatives", []) or [])),
+                "kind": str(getattr(choice, "kind", "")),
+                "settled_by": str(getattr(choice, "settled_by", "")),
+            }
+        )
+
+    return events
+
+
+def write_run_log(run: Any, directory: str | Path, model: str | None = None) -> Path:
+    """Write ``transcript.jsonl`` into ``directory`` and return its path."""
+    path = Path(directory) / "transcript.jsonl"
+    with path.open("w", encoding="utf-8") as handle:
+        for event in events_for(run, model=model):
+            handle.write(json.dumps(event, default=str) + "\n")
+    return path

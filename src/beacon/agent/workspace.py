@@ -126,7 +126,7 @@ def choice(name, default=None):
 
 
 def save_result(frame, unit_column, score_column, what, units, geometry_from="__unset__",
-                headline="__unset__"):
+                headline="__unset__", objectives="__unset__"):
     """Hand back the result this run produced, whatever its unit of analysis is.
 
     ``unit_column`` names the column identifying each thing being scored -- a census tract's
@@ -166,10 +166,34 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
     GEOID back to "census tracts" put the assumption this function exists to remove into its own
     fallback. You know what you scored; say so.
 
+    ``objectives`` is how you say the answer balances competing things rather than measuring one.
+    Give it when the request weighs two goals against each other -- economic loss against social
+    vulnerability, immediate life-safety against long-term recovery -- and the single score you
+    ranked by is a blend of them. It is a list of at least two entries, each naming the plain
+    words for the objective, the column holding its raw value, and whether a higher value is
+    better or worse:
+
+        objectives=[
+            {"name": "economic loss", "column": "EAL_VALT", "direction": "max"},
+            {"name": "social vulnerability", "column": "RPL_THEMES", "direction": "max"},
+        ]
+
+    Use the RAW columns, not the blended score: the point is to recover what the blend traded
+    away. ``direction`` is "max" when a higher value means higher priority and "min" when it
+    means lower, and it has no default because a frontier computed with a direction inverted is
+    wrong in a way that still looks like an answer.
+
+    What it buys: the system computes the non-dominated set and the full weight sweep from these
+    columns, so the run delivers a trade-off curve alongside the ranking, and every position a
+    person could take on the weighting maps to a selection that was actually computed. Without
+    it the run reports one weighting and cannot say what a different one would have chosen.
+
     The unit is a parameter and not a constant on purpose. This function used to be
     ``save_ranking`` and required a GEOID, which meant the only answer the system could give was
     a ranking of census tracts -- so a request about hospitals, road segments or shelters had
-    nowhere to put its answer, no matter what the prompt said.
+    nowhere to put its answer, no matter what the prompt said. ``objectives`` widens the same
+    seam one step further: the answer shape was still one set of units carrying one scalar, so a
+    trade-off curve -- named twice in the challenge text -- had nowhere to go.
     """
     if unit_column not in frame.columns:
         raise ValueError(
@@ -203,11 +227,114 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
             "leave it out entirely if these units genuinely have no location."
         )
 
+    # Validated strictly, unlike headline and geometry_from above. Those only make a run
+    # thinner; a frontier built from the wrong column, or with a direction inverted, is a
+    # confident wrong answer about what the analysis traded away.
+    if objectives == "__unset__":
+        objectives = None
+    if objectives is not None:
+        if isinstance(objectives, dict):
+            raise ValueError(
+                "objectives is a LIST, not a mapping, because each entry needs a direction as "
+                "well as a column. Instead of {'loss': 'EAL_VALT'} write "
+                "[{'name': 'loss', 'column': 'EAL_VALT', 'direction': 'max'}, ...], using "
+                "'max' when a higher value means higher priority and 'min' when a lower one "
+                "does. Got: %r" % (objectives,)
+            )
+        if not isinstance(objectives, (list, tuple)) or len(objectives) < 2:
+            raise ValueError(
+                "objectives must be a list of at least two entries -- a trade-off needs "
+                "something to trade against. Got: %r" % (objectives,)
+            )
+        cleaned = []
+        seen_columns = []
+        for entry in objectives:
+            # A three-item sequence says the same thing unambiguously, and is a natural way to
+            # write it. Accepted rather than refused: the shape is not in doubt, and the whole
+            # cost of refusing is a step spent rewriting something that was already clear.
+            if isinstance(entry, (list, tuple)) and len(entry) == 3:
+                entry = {
+                    "name": entry[0], "column": entry[1], "direction": entry[2]
+                }
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    "each objective is a dict with 'name', 'column' and 'direction', or a "
+                    "(name, column, direction) triple. Got: %r" % (entry,)
+                )
+            missing = [k for k in ("name", "column", "direction") if not entry.get(k)]
+            if missing:
+                raise ValueError(
+                    "objective %r is missing %s. Every objective needs the plain-words name, "
+                    "the column holding its RAW value, and 'max' if a higher value means higher "
+                    "priority or 'min' if it means lower."
+                    % (entry.get("name") or entry, ", ".join(missing))
+                )
+            # Synonyms are unambiguous, so they are translated rather than refused. Only a
+            # direction whose MEANING is unclear is an error, because that is the one that
+            # silently inverts a frontier.
+            direction = str(entry["direction"]).strip().lower()
+            direction = {
+                "max": "max", "maximize": "max", "maximise": "max", "higher": "max",
+                "high": "max", "desc": "max", "descending": "max", "more": "max",
+                "min": "min", "minimize": "min", "minimise": "min", "lower": "min",
+                "low": "min", "asc": "min", "ascending": "min", "less": "min",
+            }.get(direction, direction)
+            if direction not in ("max", "min"):
+                raise ValueError(
+                    "objective %r has direction %r, which could mean either thing. Use 'max' "
+                    "if a HIGHER value means higher priority, or 'min' if a LOWER value does. "
+                    "There is no default because a frontier with a direction inverted is wrong "
+                    "in a way that still looks like an answer."
+                    % (entry["name"], entry["direction"])
+                )
+            entry = dict(entry, direction=direction)
+            if entry["column"] not in frame.columns:
+                raise ValueError(
+                    "objective %r names column %r, which is not in the frame; got: %s"
+                    % (entry["name"], entry["column"], list(frame.columns))
+                )
+            # The blended score under two names makes every unit non-dominated, so the frontier
+            # comes back holding everything and reads as a rich answer. Named specifically
+            # because it is the mistake the instruction to "use the RAW columns" is guarding
+            # against, and a generic message would not connect the two.
+            if entry["column"] == score_column:
+                raise ValueError(
+                    "objective %r names %r, which is the column you ranked by. Objectives are "
+                    "the RAW quantities the score blends, not the blend -- pointing one at the "
+                    "score makes every unit non-dominated and the frontier meaningless. Name "
+                    "the underlying column instead." % (entry["name"], score_column)
+                )
+            if entry["column"] in seen_columns:
+                raise ValueError(
+                    "objective %r reuses column %r, which another objective already names. Two "
+                    "objectives reading the same column cannot trade against each other."
+                    % (entry["name"], entry["column"])
+                )
+            seen_columns.append(entry["column"])
+            cleaned.append(
+                {
+                    "name": str(entry["name"]).strip(),
+                    "column": entry["column"],
+                    "direction": entry["direction"],
+                }
+            )
+        objectives = cleaned
+
     out = frame[[unit_column, score_column]].rename(
         columns={unit_column: "unit", score_column: "score"}
     )
     out = out.dropna(subset=["score"]).sort_values("score", ascending=False)
     out.to_csv(os.path.join(_HERE, "result.csv"), index=False)
+
+    # A separate file rather than extra columns on result.csv: everything downstream reads
+    # result.csv expecting exactly unit and score, and widening it would have every reader
+    # guess which columns are the answer.
+    if objectives:
+        wanted = [unit_column] + [o["column"] for o in objectives]
+        wide = frame[wanted].rename(columns={unit_column: "unit"})
+        wide = wide.rename(columns={o["column"]: o["name"] for o in objectives})
+        wide.dropna().to_csv(os.path.join(_HERE, "objectives.csv"), index=False)
+
     with open(os.path.join(_HERE, "result_meta.json"), "w") as handle:
         json.dump(
             {
@@ -217,6 +344,7 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
                 "units": str(units).strip(),
                 "geometry_from": str(geometry_from).strip() if geometry_from else None,
                 "headline": str(headline).strip(),
+                "objectives": objectives,
             },
             handle,
         )
@@ -461,6 +589,22 @@ class Workspace:
             return dict(json.loads(path.read_text()))
         except (OSError, json.JSONDecodeError):
             return {"unit_column": "unit", "score_column": "score", "what": "score"}
+
+    def read_objectives(self) -> pd.DataFrame | None:
+        """The raw per-unit values on each competing objective, or ``None`` if none were given.
+
+        ``None`` is the ordinary case and not a failure: most requests measure one thing. It is
+        distinguished from an empty frame, which would mean objectives were declared and no unit
+        had values on all of them -- a real problem worth reporting rather than a run that simply
+        did not trade anything off.
+        """
+        path = self.directory / "objectives.csv"
+        if not path.exists():
+            return None
+        try:
+            return pd.read_csv(path, dtype={"unit": str})
+        except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError):
+            return None
 
     def clear_result(self) -> None:
         """Delete any result left by a previous execution. See :meth:`clear_ranking`."""

@@ -68,6 +68,9 @@ class FullRun:
     workspace: Workspace
     analysis_code: str
     floor_detail: dict[str, Any] | None = None
+    #: The frontier and weight curve, when the analysis declared competing objectives. ``None``
+    #: is the ordinary case -- most requests measure one thing -- and is not a failure.
+    tradeoff: Any = None
 
 
 def region_fips_from(manifest: Manifest) -> str:
@@ -224,6 +227,23 @@ def run_everything(
         unit_word=plural,
     )
 
+    # Computed here rather than in write_outputs so an interface can show the curve without
+    # first writing files, and wrapped because a run with a delivered ranking must not be lost
+    # to a frontier that could not be built.
+    trade = None
+    try:
+        from beacon.agent import tradeoffs
+
+        trade = tradeoffs.compute(
+            workspace.read_objectives(),
+            list(dict(analyst.result_meta).get("objectives") or []),
+            k=verified.k,
+        )
+    except Exception as exc:  # noqa: BLE001
+        manifest.notes.append(
+            f"tradeoff: the frontier could not be computed ({type(exc).__name__}: {exc})"
+        )
+
     return FullRun(
         analyst=analyst,
         sweep=sweep,
@@ -232,6 +252,7 @@ def run_everything(
         workspace=workspace,
         analysis_code=code,
         floor_detail=detail,
+        tradeoff=trade,
     )
 
 
@@ -623,6 +644,20 @@ def _report(run: FullRun) -> str:
         "",
         "An effect below the floor moved the ranking less than resampling the input data",
         "within its own published margins does.",
+    ]
+
+    # The trade-off, when the analysis declared one. Placed after the choices and before the
+    # statistical stability section for the reason transcript.py sets out: a weighting between
+    # competing goods is a position about what matters, not uncertainty about a fact, and it is
+    # the one thing on the page a reader is entitled to decide for themselves.
+    trade = getattr(run, "tradeoff", None)
+    if trade is not None and getattr(trade, "objectives", None):
+        from beacon.agent import tradeoffs
+
+        lines += ["", "## What the weighting decides", ""]
+        lines += tradeoffs.summarise(trade, unit_word=_unit_word(run))
+
+    lines += [
         "",
         "## How stable the answer is",
         "",
@@ -722,7 +757,48 @@ def _report(run: FullRun) -> str:
     return "\n".join(lines)
 
 
-def write_outputs(run: FullRun, out_dir: str | Path) -> dict[str, Path]:
+def _write_tradeoff_curve(trade: Any, path: Path) -> Path | None:
+    """Plot what each weighting achieves on both objectives.
+
+    Achieved totals rather than the weight itself on both axes: the question a person moving a
+    slider is asking is "what do I give up", and that is only visible when both quantities are
+    shown against each other. A weight-versus-score plot answers the easier question of how the
+    blended number moves, which nobody needs to decide anything.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    names = [str(o["name"]) for o in trade.objectives]
+    if len(names) != 2 or len(trade.sweep) < 2:
+        return None
+
+    xs = [point.achieved.get(names[0], 0.0) for point in trade.sweep]
+    ys = [point.achieved.get(names[1], 0.0) for point in trade.sweep]
+
+    figure, axes = plt.subplots(figsize=(6.5, 5))
+    axes.plot(xs, ys, "-o", markersize=4, linewidth=1.4, color="#1f4e79")
+    # The ends are what a reader orients by: each is one objective pursued alone.
+    axes.annotate(
+        f"all weight on\n{names[1]}", (xs[0], ys[0]), fontsize=8,
+        xytext=(6, 0), textcoords="offset points", va="center",
+    )
+    axes.annotate(
+        f"all weight on\n{names[0]}", (xs[-1], ys[-1]), fontsize=8,
+        xytext=(-6, 0), textcoords="offset points", ha="right", va="center",
+    )
+    axes.set_xlabel(f"total {names[0]} in the selected set")
+    axes.set_ylabel(f"total {names[1]} in the selected set")
+    axes.set_title(f"What each weighting buys, at a fixed budget of {len(trade.sweep[0].selected)}")
+    axes.grid(alpha=0.25, linewidth=0.6)
+    figure.tight_layout()
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+    return path
+
+
+def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -> dict[str, Path]:
     """Write what a person can open without the process that produced it.
 
     The ranking as a table and as geometry, a map, the full sweep record, the manifest, and a
@@ -835,5 +911,46 @@ def write_outputs(run: FullRun, out_dir: str | Path) -> dict[str, Path]:
     manifest_path = directory / f"manifest-{run.manifest.run_id}.json"
     manifest_path.write_text(json.dumps(run.manifest.to_dict(), indent=2, default=str))
     written["manifest"] = manifest_path
+
+    # Every defect found in this system so far was found by watching a live run, and none of
+    # those runs left a record -- the terminal output they were read from is long gone. The
+    # call's Results section asks for a "discussion of failure cases"; this is its source.
+    # Wrapped because a run that produced a real answer must not lose it to a logging failure.
+    # The frontier and the curve it implies. Written before the transcript so a run that fails
+    # to log still ships the analysis products.
+    trade = getattr(run, "tradeoff", None)
+    if trade is not None and getattr(trade, "sweep", None):
+        try:
+            import pandas as _pd
+
+            names = [str(o["name"]) for o in trade.objectives]
+            rows = [
+                {
+                    "weight_on_" + names[0].replace(" ", "_"): point.weight,
+                    **{f"achieved_{n.replace(' ', '_')}": point.achieved.get(n) for n in names},
+                    "selected": "|".join(point.selected),
+                }
+                for point in trade.sweep
+            ]
+            curve_path = directory / "tradeoff.csv"
+            _pd.DataFrame(rows).to_csv(curve_path, index=False)
+            written["tradeoff"] = curve_path
+
+            png = _write_tradeoff_curve(trade, directory / "tradeoff_curve.png")
+            if png:
+                written["tradeoff_curve"] = png
+        except Exception as exc:  # noqa: BLE001
+            run.manifest.notes.append(
+                f"tradeoff: the curve could not be written ({type(exc).__name__}: {exc})"
+            )
+
+    try:
+        from beacon.agent.runlog import write_run_log
+
+        written["transcript"] = write_run_log(run, directory, model=model)
+    except Exception as exc:  # noqa: BLE001
+        run.manifest.notes.append(
+            f"transcript: the run log could not be written ({type(exc).__name__}: {exc})"
+        )
 
     return written

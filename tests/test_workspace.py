@@ -273,3 +273,209 @@ def test_an_analysis_that_will_not_say_what_the_score_means_is_refused(tmp_path)
 
     assert not result.ok
     assert "say what the score is" in result.stderr
+
+
+# --------------------------------------------------------------------------------------
+# Competing objectives: the channel a trade-off curve comes back through
+# --------------------------------------------------------------------------------------
+
+
+def _save_with(objectives: str) -> str:
+    """Generated code that ranks the fixture and declares ``objectives``."""
+    return (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "t['score'] = t['svi'] * 0.5 + (t['eal'] / t['eal'].max()) * 0.5\n"
+        "beacon_ws.save_result(t, 'GEOID', 'score', 'a blend', 'tracts', geometry_from=None,\n"
+        f"    headline='a headline that says something', objectives={objectives})\n"
+    )
+
+
+def test_declared_objectives_round_trip_as_raw_columns(tmp_path):
+    """The frontier is computed from the raw columns, so those are what must survive.
+
+    Saving the blended score under two names would produce a frontier where every unit is
+    non-dominated, which looks like a rich answer and means nothing.
+    """
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts(), role="boundary", source="tigerweb")
+
+    code = _save_with(
+        "[{'name': 'social vulnerability', 'column': 'svi', 'direction': 'max'},"
+        " {'name': 'economic loss', 'column': 'eal', 'direction': 'max'}]"
+    )
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(code)
+    assert result.ok, result.stderr
+
+    objectives = workspace.read_objectives()
+    assert objectives is not None
+    assert set(objectives.columns) == {"unit", "social vulnerability", "economic loss"}
+    # Raw values, not the blend.
+    assert sorted(objectives["economic loss"]) == [10.0, 50.0, 500.0]
+
+    declared = workspace.result_meta()["objectives"]
+    assert [o["direction"] for o in declared] == ["max", "max"]
+
+
+def test_no_objectives_is_the_ordinary_case_and_not_an_error(tmp_path):
+    """Most requests measure one thing. ``None`` distinguishes that from a failed computation."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    code = (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "beacon_ws.save_result(t, 'GEOID', 'svi', 'a score', 'tracts')\n"
+    )
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(code)
+
+    assert result.ok, result.stderr
+    assert workspace.read_objectives() is None
+    assert workspace.result_meta()["objectives"] is None
+
+
+@pytest.mark.parametrize(
+    ("objectives", "expected"),
+    [
+        (
+            "[{'name': 'only one', 'column': 'svi', 'direction': 'max'}]",
+            "at least two",
+        ),
+        (
+            "[{'name': 'a', 'column': 'svi', 'direction': 'max'},"
+            " {'name': 'b', 'column': 'eal'}]",
+            "direction",
+        ),
+        (
+            "[{'name': 'a', 'column': 'svi', 'direction': 'max'},"
+            " {'name': 'b', 'column': 'eal', 'direction': 'sideways'}]",
+            "could mean either thing",
+        ),
+        (
+            "[{'name': 'a', 'column': 'svi', 'direction': 'max'},"
+            " {'name': 'b', 'column': 'not_a_column', 'direction': 'max'}]",
+            "not in the frame",
+        ),
+    ],
+)
+def test_malformed_objectives_are_refused_with_a_message_naming_the_fix(
+    tmp_path, objectives, expected
+):
+    """Refused rather than reported, unlike headline and geometry_from.
+
+    Those only make a run thinner. A frontier built from the wrong column, or with a direction
+    inverted, is a confident wrong answer about what the analysis traded away -- which is the
+    class rule 40 reserves refusal for.
+    """
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(_save_with(objectives))
+
+    assert not result.ok
+    assert expected in result.stderr
+    # Nothing half-written: a refused declaration must not leave a partial frontier behind.
+    assert workspace.read_objectives() is None
+
+
+# --------------------------------------------------------------------------------------
+# The harness failure modes, applied to the new argument
+# --------------------------------------------------------------------------------------
+#
+# Rule 41: never ship a constraint you have not run once against the real subject. Two required
+# arguments once passed a 538-test suite and broke a working agent inside a minute. No live run
+# is available here, so the next best thing is to write down the shapes a model actually
+# produces and assert that each is either accepted or answered with a message naming the fix.
+# The failure that keeps recurring is not the agent being wrong -- it is the agent being told
+# it is wrong in words that do not say what to write instead, so it retries the same thing.
+
+
+@pytest.mark.parametrize(
+    ("objectives", "accepted"),
+    [
+        # Unambiguous alternative spellings: translated, not refused.
+        ("[('loss', 'eal', 'max'), ('vulnerability', 'svi', 'max')]", True),
+        ("[{'name': 'a', 'column': 'eal', 'direction': 'maximize'},"
+         " {'name': 'b', 'column': 'svi', 'direction': 'maximise'}]", True),
+        ("[{'name': 'a', 'column': 'eal', 'direction': 'higher'},"
+         " {'name': 'b', 'column': 'svi', 'direction': 'LOWER'}]", True),
+        # Genuinely ambiguous or wrong: refused.
+        ("{'loss': 'eal', 'vulnerability': 'svi'}", False),
+        ("[{'name': 'a', 'column': 'eal', 'direction': 'up'},"
+         " {'name': 'b', 'column': 'svi', 'direction': 'down'}]", False),
+    ],
+)
+def test_objective_shapes_a_model_actually_writes(tmp_path, objectives, accepted):
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(_save_with(objectives))
+
+    assert result.ok is accepted, result.stderr
+    if accepted:
+        assert workspace.read_objectives() is not None
+    else:
+        # Whatever else it says, it must contain the literal the agent should write.
+        assert "'max'" in result.stderr and "'min'" in result.stderr
+
+
+def test_pointing_an_objective_at_the_blended_score_is_named_as_such(tmp_path):
+    """The mistake that produces a frontier holding everything, which reads as a rich answer."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            _save_with(
+                "[{'name': 'blend', 'column': 'score', 'direction': 'max'},"
+                " {'name': 'vulnerability', 'column': 'svi', 'direction': 'max'}]"
+            )
+        )
+
+    assert not result.ok
+    assert "the column you ranked by" in result.stderr
+    assert "RAW" in result.stderr
+
+
+def test_two_objectives_reading_one_column_cannot_trade(tmp_path):
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            _save_with(
+                "[{'name': 'a', 'column': 'svi', 'direction': 'max'},"
+                " {'name': 'b', 'column': 'svi', 'direction': 'min'}]"
+            )
+        )
+
+    assert not result.ok
+    assert "already names" in result.stderr
+
+
+def test_objectives_survive_the_fence_and_whitespace_paths(tmp_path):
+    """The formatting defects that cost three separate rounds must not reappear here.
+
+    A markdown fence, a BOM and trailing prose each defeated ``run_code`` once, and each time
+    the agent was told something that did not name the real problem. This asserts the new
+    argument rides through the same unfencing path rather than reintroducing a shape check.
+    """
+    from beacon.agent.tools import _unfence
+
+    body = _save_with(
+        "[{'name': 'a', 'column': 'eal', 'direction': 'max'},"
+        " {'name': 'b', 'column': 'svi', 'direction': 'max'}]"
+    )
+    fenced = "﻿Here is the analysis:\n\n```python\n" + body + "```\n\nThat should do it."
+    assert _unfence(fenced).strip() == body.strip()
+
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(_unfence(fenced))
+    assert result.ok, result.stderr
+    assert workspace.read_objectives() is not None

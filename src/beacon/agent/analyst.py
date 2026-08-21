@@ -99,6 +99,16 @@ those, to measure how much each decision actually moved the ranking. A value wri
 literal cannot be varied, so it is reported as having had no effect -- which is not the same \
 as having had none. Write the analysis so it still runs correctly for every alternative you \
 list, because every one of them will be run.
+5b. If the request weighs two goods against each other -- economic loss against social \
+vulnerability, immediate life-safety against long-term recovery, cost against coverage -- pass \
+objectives= to save_result naming the RAW column behind each one and whether higher means \
+higher priority. Do this whenever your score is a blend of two things, which is most of the \
+time when someone asks what to prioritise. It costs you one argument. What it buys is the set \
+of units no weighting can dismiss, and the curve showing where the answer changes as the \
+balance moves -- neither of which your single ranking can show, because a ranking reports one \
+position in a disagreement as though it settled it. Use the raw columns, never the blended \
+score: the point is to recover what the blend traded away.
+
 6. record_choice for every decision you made that a reasonable analyst could have made \
 differently, with the alternatives you did not take. Record one decision as one choice. If two \
 values move together -- a pair of weights that must sum to one, a threshold and the units it is \

@@ -662,3 +662,96 @@ def test_the_agent_s_figures_survive_a_run_whose_geometry_cannot_be_matched():
     assert registered < branch, (
         "the agent's figures must be registered before, and outside, the geometry branch"
     )
+
+
+# --------------------------------------------------------------------------------------
+# The run log and the trade-off curve
+# --------------------------------------------------------------------------------------
+
+
+def test_the_transcript_is_written_after_the_analysis_products(tmp_path):
+    """A logging failure must never cost a run its answer.
+
+    Ordering plus the try/except is the whole guarantee: everything a reader opens is already on
+    disk before the record of how it got there is attempted.
+    """
+    import inspect
+
+    from beacon.agent import orchestrate
+
+    source = inspect.getsource(orchestrate.write_outputs)
+    assert source.index('written["report"]') < source.index("write_run_log"), (
+        "the report must be written before the transcript is attempted"
+    )
+    after = source.partition("write_run_log")[2]
+    assert "except Exception" in source.partition("write_run_log")[0][-400:] or (
+        "except Exception" in after[:400]
+    ), "the transcript write must be wrapped"
+
+
+def test_the_tradeoff_curve_is_drawn_from_achieved_totals_on_both_objectives(tmp_path):
+    """Both objectives on the axes, not weight against a blended score.
+
+    The question a person moving a slider asks is "what do I give up", and that is only visible
+    when the two quantities are shown against each other. Weight-against-score answers the
+    easier question of how the blend moves, which decides nothing.
+    """
+    import pandas as pd
+
+    from beacon.agent import tradeoffs
+    from beacon.agent.orchestrate import _write_tradeoff_curve
+
+    frame = pd.DataFrame(
+        {
+            "unit": ["a", "b", "c", "d"],
+            "economic loss": [500.0, 10.0, 50.0, 100.0],
+            "social vulnerability": [0.2, 0.9, 0.1, 0.5],
+        }
+    )
+    trade = tradeoffs.compute(
+        frame,
+        [
+            {"name": "economic loss", "column": "eal", "direction": "max"},
+            {"name": "social vulnerability", "column": "svi", "direction": "max"},
+        ],
+        k=2,
+    )
+
+    path = _write_tradeoff_curve(trade, tmp_path / "tradeoff_curve.png")
+    assert path is not None and path.exists()
+    assert path.stat().st_size > 0
+
+
+def test_no_curve_is_drawn_for_a_single_point_or_three_objectives(tmp_path):
+    """A figure implying a trade-off that was never computed is worse than no figure."""
+    from beacon.agent.orchestrate import _write_tradeoff_curve
+    from beacon.agent.tradeoffs import TradeOff
+
+    two = [
+        {"name": "a", "column": "x", "direction": "max"},
+        {"name": "b", "column": "y", "direction": "max"},
+    ]
+    assert _write_tradeoff_curve(TradeOff(objectives=two, frontier=[]), tmp_path / "a.png") is None
+
+    three = two + [{"name": "c", "column": "z", "direction": "min"}]
+    assert (
+        _write_tradeoff_curve(TradeOff(objectives=three, frontier=[]), tmp_path / "b.png") is None
+    )
+
+
+def test_the_report_puts_the_weighting_before_the_statistical_stability(tmp_path):
+    """A weighting between competing goods is a position about what matters, not uncertainty.
+
+    transcript.py sets out why: Ash et al. found conventional outputs rated more useful than
+    confidence figures, which is why the statistics sit late -- but that is a finding about
+    *statistical* uncertainty and is not a reason to demote the one thing a planner is entitled
+    to decide.
+    """
+    import inspect
+
+    from beacon.agent import orchestrate
+
+    source = inspect.getsource(orchestrate._report)
+    assert source.index("## What the weighting decides") < source.index(
+        "## How stable the answer is"
+    )
