@@ -33,6 +33,11 @@ literature/
 # the UI settings (the stylesheet below, among them) that the app is meant to run with.
 .chainlit/*
 !.chainlit/config.toml
+# Anchored patterns above only match at the repo root. Chainlit writes a fresh
+# .chainlit/ into whatever directory it is started from, and 24 generated translation
+# files reached a commit that way.
+**/.chainlit/
+
 .files/
 
 # local editor and tooling config
