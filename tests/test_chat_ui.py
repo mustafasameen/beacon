@@ -370,14 +370,14 @@ def test_an_error_never_puts_a_key_on_screen(monkeypatch):
     monkeypatch.setattr(chat, "_send", lambda text, **_k: said.append(text))
 
     chat._send_error(
-        "API request failed (status 401): Received API Key = sk-hPdTabc123XYZmgiQ, Key Hash "
+        "API request failed (status 401): Received API Key = sk-EXAMPLEnotarealkey, Key Hash "
         "(Token) =44897cdef7b9f4e759a8378d38afedac6f0d494fcdf3fe2773b00a91cb0422f8."
     )
 
     body = said[0]
-    assert "sk-hPdTabc123XYZmgiQ" not in body
+    assert "sk-EXAMPLEnotarealkey" not in body
     assert "44897cdef7b9f4e759a8378d38afedac6f0d494fcdf3fe2773b00a91cb0422f8" not in body
-    assert "sk-hPdT..." in body, "enough of the key to identify which one, and no more"
+    assert "sk-EXAM..." in body, "enough of the key to identify which one, and no more"
     assert "ANTHROPIC_API_KEY" in body, "a 401 should say what to check"
 
 
