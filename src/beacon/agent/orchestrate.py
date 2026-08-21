@@ -701,6 +701,20 @@ def write_outputs(run: FullRun, out_dir: str | Path) -> dict[str, Path]:
     # figure of ours is written below.
     drawn_by_agent = sorted(p for p in directory.glob("*.png") if p.is_file())
 
+    # Registered before and outside the geometry branch. Nested inside it, a run whose units
+    # could not be matched to a staged layer -- which is a fact about OUR map, not about the
+    # agent's -- silently showed none of the figures the agent drew. One live run produced
+    # three good ones and displayed nothing.
+    if drawn_by_agent:
+        written["map"] = drawn_by_agent[0]
+        for extra, path in enumerate(drawn_by_agent[1:], start=2):
+            written[f"figure {extra}"] = path
+        run.manifest.notes.append(
+            "map: the agent drew "
+            + ", ".join(p.name for p in drawn_by_agent)
+            + "; the default priority map was not drawn"
+        )
+
     geometry = _geometry_for(run)
     if geometry is not None:
         joined = geometry.merge(ranking, on="unit", how="left")
@@ -718,16 +732,7 @@ def write_outputs(run: FullRun, out_dir: str | Path) -> dict[str, Path]:
             # question; a fixed choropleth produced regardless is the harness deciding the
             # output, which is the thing this run is supposed to demonstrate the agent doing.
             # The fallback stays because a run must never end with no figure at all.
-            if drawn_by_agent:
-                written["map"] = drawn_by_agent[0]
-                for extra, path in enumerate(drawn_by_agent[1:], start=2):
-                    written[f"figure {extra}"] = path
-                run.manifest.notes.append(
-                    "map: the agent drew "
-                    + ", ".join(p.name for p in drawn_by_agent)
-                    + "; the default priority map was not drawn"
-                )
-            else:
+            if not drawn_by_agent:
                 png = _write_map(
                     joined, directory / "priority_map.png", run.manifest.prompt, run.verified.k
                 )

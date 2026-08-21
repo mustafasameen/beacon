@@ -642,3 +642,23 @@ def test_agent_figures_are_collected_before_any_of_ours_are_written(tmp_path):
     assert source.index("drawn_by_agent = ") < source.index("_write_frequency_map("), (
         "the glob must run before we write any figure of our own"
     )
+
+
+def test_the_agent_s_figures_survive_a_run_whose_geometry_cannot_be_matched():
+    """Whether OUR map can be drawn says nothing about whether the agent's should be shown.
+
+    Live on 21 Aug: a run declared `unit_column="tract_id"`, no staged layer carried both that
+    column and geometry, so `_geometry_for` returned None -- and because the agent-figure
+    handling sat inside `if geometry is not None`, three figures it had drawn were never
+    registered and the chat displayed nothing at all.
+    """
+    import inspect
+
+    from beacon.agent import orchestrate
+
+    source = inspect.getsource(orchestrate.write_outputs)
+    registered = source.index('written["map"] = drawn_by_agent[0]')
+    branch = source.index("geometry = _geometry_for(run)")
+    assert registered < branch, (
+        "the agent's figures must be registered before, and outside, the geometry branch"
+    )
