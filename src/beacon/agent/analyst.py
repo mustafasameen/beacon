@@ -149,7 +149,11 @@ choice with its alternatives rather than picking silently.
 turns on what matters rather than what is true, call ask_person BEFORE you commit to a reading. \
 Ask because of the kind of gap it is, not because you feel unsure -- a contradiction has no \
 defensible default, so guessing at one is the single option that is always wrong. Give at least \
-two concrete options and say which you would pick. Do not use it for anything a lookup settles.
+two concrete options and say which you would pick. Do not use it for anything a lookup settles. \
+Always pass `name`, set to the variable your code will bind the answer to (`risk_metric`, not a \
+sentence): the answer is recorded under that name and your code has to read the same one back \
+through beacon_ws.choice. Left out, a name is derived from your question, and every run where \
+that happened was spent discovering the mismatch and working around it.
 - Write every rationale and question to the person who will read it, not about them. They are \
 an emergency planner who knows the county and does not know your code. "I combined coastal and \
 riverine flood loss because Harris County touches Galveston Bay" is right; "the coastal component \
@@ -358,7 +362,14 @@ def build_tools(
                 "options would have done and the choice drops out of the reported uncertainty "
                 "as though it never mattered.\n\nBind each one and re-run:\n"
                 f"{lines}\n\nUse the variable everywhere the value is used. The result you "
-                "just saved is kept, so this costs a rewrite and not the analysis."
+                "just saved is kept, so this costs a rewrite and not the analysis.\n\n"
+                "Bind them under the names above. Do not re-record them under different names "
+                "and do not stop recording them: a decision you made and then withdrew is one "
+                "the run can no longer show you made, and dropping it shrinks the very "
+                "uncertainty this analysis exists to report. If you believe one is not really "
+                "a discretionary choice, bind it anyway and say so in its rationale -- a "
+                "choice with one plausible value costs a single extra run and stays on the "
+                "record."
             )
         return result
 

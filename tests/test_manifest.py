@@ -131,3 +131,57 @@ def test_write_round_trips_through_json(tmp_path):
     assert reloaded["choices"][0]["name"] == "definition"
     assert reloaded["choices"][0]["kind"] == "rule"
     assert reloaded["choices"][0]["settled_by"] == "rule"
+
+
+def test_one_decision_recorded_under_two_names_is_counted_once():
+    """ask_person names it from the question; the code binds its own name; both got recorded.
+
+    Appended blindly that is two sweep factors for one decision, so the design doubles and each
+    effect is measured against a partner that is really itself. Seen live on 21 Aug: a run
+    carried both `asked_which_measure_of_earthquake_risk` and `risk_metric`.
+    """
+    from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    common = dict(
+        stage="analyst", taken="ERQK_EALT", alternatives=["ERQK_EALB"],
+        kind=ChoiceKind.TECHNICAL, settled_by=Settlement.DEFAULT, rationale="because",
+    )
+    manifest.record_choice(Choice(name="asked_which_measure_of_earthquake_risk", **common))
+    manifest.record_choice(Choice(name="risk_metric", **common))
+
+    assert len(manifest.choices) == 1, "one decision must be one factor in the sweep"
+    assert manifest.choices[0].name == "risk_metric", "the name the code binds is the one kept"
+    assert any("counted once" in n for n in manifest.notes), "the merge must be on the record"
+
+
+def test_two_genuinely_different_decisions_are_both_kept():
+    """Collapsing must key on the decision, not merely on there being two of them."""
+    from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(Choice(
+        stage="analyst", name="risk_metric", taken="ERQK_EALT", alternatives=["ERQK_EALB"],
+        kind=ChoiceKind.TECHNICAL, settled_by=Settlement.DEFAULT, rationale="because"))
+    manifest.record_choice(Choice(
+        stage="analyst", name="capacity_weighting", taken="beds", alternatives=["none"],
+        kind=ChoiceKind.VALUE, settled_by=Settlement.HUMAN, rationale="because"))
+
+    assert len(manifest.choices) == 2
+    assert {c.name for c in manifest.choices} == {"risk_metric", "capacity_weighting"}
+
+
+def test_re_recording_the_same_name_replaces_rather_than_duplicates():
+    """The agent re-records a choice after fixing its code; that is one decision, not two."""
+    from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(Choice(
+        stage="analyst", name="weight", taken="0.5", alternatives=["0.2"],
+        kind=ChoiceKind.VALUE, settled_by=Settlement.DEFAULT, rationale="because"))
+    manifest.record_choice(Choice(
+        stage="analyst", name="weight", taken="0.5", alternatives=["0.2", "0.8"],
+        kind=ChoiceKind.VALUE, settled_by=Settlement.DEFAULT, rationale="because"))
+
+    assert len(manifest.choices) == 1
+    assert set(manifest.choices[0].alternatives) == {"0.2", "0.8"}, "the later record wins"

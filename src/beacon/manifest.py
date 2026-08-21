@@ -129,6 +129,10 @@ class Choice:
             )
 
 
+#: The prefix ``ask_person`` uses when the agent gives it no name of its own.
+_ASKED_PREFIX = "asked_"
+
+
 @dataclass
 class Manifest:
     """The complete record of one run."""
@@ -157,6 +161,50 @@ class Manifest:
         return fetch
 
     def record_choice(self, choice: Choice) -> Choice:
+        """Record a decision, collapsing a re-record of one already here.
+
+        Two names for one decision is the common way this goes wrong: ``ask_person`` records
+        the answer under a name derived from the question, the analysis binds it under the name
+        the code uses, and the agent -- told by the binding gate that something it recorded was
+        never read -- records it again. Appended blindly, that is two factors in the sweep for
+        one decision, so the design doubles and every effect is reported against a partner that
+        is really itself.
+
+        Same stage, same value taken, same alternatives means the same decision. The later name
+        wins, because that is the one the code binds, and the merge is noted rather than done
+        quietly.
+        """
+        def same_decision(existing: Choice) -> bool:
+            """One of the pair must be an ``ask_person`` slug, and only one.
+
+            Value-and-alternatives alone is too loose: two unrelated decisions can share both
+            (a pair of yes/no calls, two weights that happen to sit at the same number), and
+            merging those would lose a real factor -- worse than the duplicate it fixes. The
+            case actually seen is narrow and recognisable, so match it and nothing else.
+            """
+            slugged = existing.name.startswith(_ASKED_PREFIX), choice.name.startswith(
+                _ASKED_PREFIX
+            )
+            if slugged[0] == slugged[1]:
+                return False
+            return (
+                existing.stage == choice.stage
+                and str(existing.taken) == str(choice.taken)
+                and {str(a) for a in existing.alternatives}
+                == {str(a) for a in choice.alternatives}
+            )
+
+        for index, existing in enumerate(self.choices):
+            if existing.name == choice.name or same_decision(existing):
+                if existing.name != choice.name:
+                    self.notes.append(
+                        f"choice: {choice.name!r} is the same decision as {existing.name!r} "
+                        f"(same value and alternatives) -- kept as {choice.name!r}, "
+                        "counted once"
+                    )
+                self.choices[index] = choice
+                return choice
+
         self.choices.append(choice)
         return choice
 
