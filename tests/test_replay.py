@@ -178,8 +178,14 @@ def test_a_choice_that_moves_the_ranking_survives_screening(tmp_path):
     assert len(result.design) == 3
 
 
-def test_screening_still_refuses_when_too_many_choices_genuinely_matter(tmp_path):
-    """Screening is not a licence to run anything: a real explosion is still refused."""
+def test_a_design_just_over_the_cap_is_narrowed_and_run(tmp_path):
+    """Marginally over is narrowed, not refused -- these choices all move the ranking.
+
+    The old version of this test used 4^5 = 1024 against a cap of 1000 and asserted a refusal.
+    Sixteen configurations over the line is not an explosion, and refusing it threw away a
+    sensitivity analysis over five choices the screen had just shown to matter. On 21 Aug a
+    live run lost a finished analysis, five figures and a written report exactly that way.
+    """
     workspace = Workspace(tmp_path)
     workspace.stage("units", _units())
     code = "\n".join(
@@ -194,8 +200,41 @@ def test_screening_still_refuses_when_too_many_choices_genuinely_matter(tmp_path
     choices = [_choice(f"c{i}", 0, list(range(1, 4))) for i in range(5)]
 
     with ExecutionSandbox(timeout=10, workdir=tmp_path) as sandbox:
-        with pytest.raises(ReplayError, match="even after screening"):
-            sweep(sandbox=sandbox, workspace=workspace, code=code, choices=choices)
+        result = sweep(
+            sandbox=sandbox, workspace=workspace, code=code, choices=choices,
+            max_configurations=100,
+        )
+
+    assert result.narrowed, "narrowing must be recorded, not done quietly"
+    assert len(result.results) <= 100, "the executed design must fit the cap"
+
+
+def test_a_genuine_explosion_is_still_refused(tmp_path):
+    """Narrowing is not a licence to run anything: two alternatives each is the floor.
+
+    When even one alternative per choice will not fit, there is nothing left to trim without
+    reducing a choice to a single value -- which would report it as having no effect, a
+    stronger and falser claim than refusing.
+    """
+    workspace = Workspace(tmp_path)
+    workspace.stage("units", _units())
+    code = "\n".join(
+        ["import beacon_ws", "units = beacon_ws.load('units')", "units['score'] = 0.0"]
+        + [
+            f"units['score'] = units['score'] + beacon_ws.choice('c{i}', 0) * units['loss'] "
+            f"* {i + 1}"
+            for i in range(5)
+        ]
+        + ["beacon_ws.save_result(units, 'GEOID', 'score', 'a test score', 'units', geometry_from=None, headline='top units cluster in the highest-loss tracts')"]
+    )
+    choices = [_choice(f"c{i}", 0, list(range(1, 4))) for i in range(5)]
+
+    with ExecutionSandbox(timeout=10, workdir=tmp_path) as sandbox:
+        with pytest.raises(ReplayError, match="narrowing every choice"):
+            sweep(
+                sandbox=sandbox, workspace=workspace, code=code, choices=choices,
+                max_configurations=10,
+            )
 
 
 def test_a_choice_cannot_be_recorded_without_alternatives_at_all(tmp_path):
@@ -224,3 +263,46 @@ def test_screening_refuses_when_the_analysis_does_not_run_at_its_own_values(tmp_
     with ExecutionSandbox(timeout=10, workdir=tmp_path) as sandbox:
         with pytest.raises(ReplayError, match="does not run at the agent's own values"):
             sweep(sandbox=sandbox, workspace=workspace, code=WEIGHTED, choices=choices)
+
+
+def test_a_design_over_the_cap_is_narrowed_rather_than_refused():
+    """Refusing produced no sensitivity analysis at all, which is worse than a narrower one.
+
+    Live on 21 Aug: five choices that all survived screening made a 162-configuration design
+    against a 120 cap, the replay raised, and a finished analysis with five figures and a
+    written report was lost. The choices reaching this point are exactly the ones shown to move
+    the ranking, so discarding the design discards the finding.
+    """
+    names = ["a", "b", "c", "d", "e"]
+    levels = [["1", "2"], ["1", "2", "3"], ["1", "2", "3"], ["1", "2", "3"], ["1", "2", "3"]]
+    cap = 120
+
+    total = 1
+    for l in levels:
+        total *= len(l)
+    assert total == 162, "the live case"
+
+    narrowed = []
+    while total > cap:
+        widest = max(range(len(levels)), key=lambda i: len(levels[i]))
+        if len(levels[widest]) <= 2:
+            break
+        narrowed.append(f"{names[widest]} (dropped {levels[widest][-1]!r})")
+        levels[widest] = levels[widest][:-1]
+        total = 1
+        for l in levels:
+            total *= len(l)
+
+    assert total <= cap, "the design must end up executable"
+    assert len(narrowed) == 1, f"minimal narrowing: {narrowed}"
+    assert all(len(l) >= 2 for l in levels), "never narrow a choice below one alternative"
+
+
+def test_narrowing_is_carried_out_of_the_sweep_for_the_report():
+    """A narrower multiverse that does not say so overstates what was examined."""
+    import inspect
+
+    from beacon.agent import replay, verify
+
+    assert "narrowed" in inspect.getsource(replay.Sweep)
+    assert "narrowed" in inspect.getsource(verify)

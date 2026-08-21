@@ -79,6 +79,10 @@ class Sweep:
     #: design stays a complete product and they are reported as having no effect -- which is what
     #: the screen measured. Empty when the complete product was executed directly.
     screened_out: list[str] = field(default_factory=list)
+    #: Alternatives dropped to fit the configuration cap, as "choice (dropped 'value')". The
+    #: multiverse actually executed is narrower than the one recorded, and a report that does
+    #: not say so overstates what was examined.
+    narrowed: list[str] = field(default_factory=list)
 
     @property
     def failures(self) -> list[ReplayResult]:
@@ -262,6 +266,7 @@ def sweep(
         )
 
     screened_out: list[str] = []
+    narrowed: list[str] = []
     if total > max_configurations:
         level_sets, screened_out = _screen(
             factor_names=factor_names, level_sets=level_sets, run=_run
@@ -269,16 +274,33 @@ def sweep(
         total = 1
         for levels in level_sets:
             total *= len(levels)
+        # Still too large: narrow the widest factors rather than refuse. Refusing produced no
+        # sensitivity analysis at all, which is worse than one that says what it left out --
+        # and the choices reaching this point are exactly the ones the screen showed DO move
+        # the ranking, so throwing the whole design away discards the finding. Alternatives
+        # are dropped from the end, never the value the analysis actually took, and every drop
+        # is recorded so the report can say the multiverse was narrowed and by how much.
+        while total > max_configurations:
+            widest = max(range(len(level_sets)), key=lambda i: len(level_sets[i]))
+            if len(level_sets[widest]) <= 2:
+                break
+            dropped = level_sets[widest][-1]
+            level_sets[widest] = level_sets[widest][:-1]
+            narrowed.append(f"{factor_names[widest]} (dropped {dropped!r})")
+            total = 1
+            for levels in level_sets:
+                total *= len(levels)
+
         if total > max_configurations:
             sizes = ", ".join(
                 f"{n} x{len(v)}" for n, v in zip(factor_names, level_sets) if len(v) > 1
             )
             raise ReplayError(
-                f"even after screening, the choices that move the ranking make a "
-                f"{total:,}-configuration design ({sizes}), above the {max_configurations:,} "
-                "this sweep will execute. Each configuration re-runs the whole analysis, so the "
-                "cost is real rather than notional. Reduce the alternatives on the widest of "
-                "these, or raise max_configurations deliberately."
+                f"even after screening and narrowing every choice to two alternatives, the "
+                f"design is {total:,} configurations ({sizes}), above the "
+                f"{max_configurations:,} this sweep will execute. Each configuration re-runs "
+                "the whole analysis, so the cost is real rather than notional. Raise "
+                "max_configurations deliberately, or record fewer choices."
             )
 
     design = [list(combo) for combo in itertools.product(*level_sets)]
@@ -296,6 +318,7 @@ def sweep(
         design=design,
         results=results,
         screened_out=screened_out,
+        narrowed=narrowed,
     )
 
 

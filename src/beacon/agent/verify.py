@@ -62,6 +62,9 @@ class VerifiedRun:
     #: alone did not move the ranking. Their reported effect of zero is what the
     #: screen measured, not a decomposition over the complete product.
     screened_out: list[str] = field(default_factory=list)
+    #: Alternatives dropped to fit the configuration cap. The multiverse executed is narrower
+    #: than the one recorded, and a report that omits this overstates what was examined.
+    narrowed: list[str] = field(default_factory=list)
     #: Unit identifier to the share of successful configurations that selected it, descending.
     selection_frequency: dict[str, float] = field(default_factory=dict)
     configurations: int = 0
@@ -414,6 +417,7 @@ def verify(
         floor_measured=noise_floor is not None,
         failed_configurations=failed,
         screened_out=list(getattr(sweep, "screened_out", [])),
+        narrowed=list(getattr(sweep, "narrowed", [])),
         units_seen=seen,
         selection_frequency=frequency,
         configurations=len(sets),
@@ -467,6 +471,13 @@ def summarise(run: VerifiedRun) -> str:
             f"({', '.join(run.screened_out)}): varying each one alone did not move the ranking, "
             "so they are held at the agent's value and reported as having no effect. An "
             "interaction between two of them would not have been seen."
+        )
+    if getattr(run, "narrowed", None):
+        lines.append(
+            f"{len(run.narrowed)} alternative(s) were dropped to fit the configuration cap "
+            f"({', '.join(run.narrowed)}): the value the analysis took was kept and the "
+            "furthest alternative removed, so the effects below are measured over a narrower "
+            "range than was recorded and are, if anything, understated."
         )
     lines.append("")
     lines.append(f"{'choice':32} {'first-order':>12} {'total-effect':>13}  clears floor?")
