@@ -1304,3 +1304,58 @@ def test_a_gateway_model_name_is_never_rewritten(monkeypatch):
 
     monkeypatch.setenv("BEACON_MODEL", "claude-4.5-sonnet")
     assert config.model() == "claude-4.5-sonnet"
+
+
+def test_a_fence_with_a_closing_remark_after_it_is_still_stripped():
+    """The shape a long cell actually arrives in, and the one that broke a live run.
+
+    Stripping only an outer pair left the fence in place whenever anything followed the closing
+    one. On 21 Aug the run meant to verify spatial reasoning died in a retry loop on exactly
+    this -- "there seems to be a persistent formatting issue" -- never executed its spatial
+    analysis, and exhausted the gateway budget.
+    """
+    from beacon.agent.tools import _unfence
+
+    assert _unfence("```python\nimport geopandas\nprint(1)\n```\nThat should work.") == (
+        "import geopandas\nprint(1)"
+    )
+
+
+def test_a_fence_that_does_not_start_the_string_is_still_stripped():
+    """A preamble before the fence left the whole thing untouched."""
+    from beacon.agent.tools import _unfence
+
+    assert _unfence("Here is the code:\n```python\nprint(1)\n```") == "print(1)"
+
+
+def test_only_the_first_fenced_block_is_taken():
+    """Two blocks is one cell too many; run the first rather than concatenating both."""
+    from beacon.agent.tools import _unfence
+
+    assert _unfence("```python\nprint(1)\n```\n```python\nprint(2)\n```") == "print(1)"
+
+
+def test_unparseable_code_is_named_precisely_rather_than_passed_to_the_sandbox(tmp_path):
+    """The invariant is that the argument parses; the fence is only one way it fails.
+
+    `_unfence` was fixed three times, once per observed shape, and the next shape got through
+    each time. Testing the requirement instead of the symptom is what stops that: whatever
+    arrives, either it compiles or the agent is told exactly what did not, on which line, with
+    the offending first line quoted back.
+    """
+    import pytest
+
+    from beacon.agent.tools import ToolError, make_run_code_tool
+
+    class _Sandbox:
+        def run(self, code):  # pragma: no cover - must never be reached
+            raise AssertionError("unparseable code must not reach the sandbox")
+
+    tool = make_run_code_tool(sandbox=_Sandbox(), manifest=None)
+
+    with pytest.raises(ToolError) as caught:
+        tool.handler({"code": "Here is my analysis:\n\ndef broken(:\n    pass"})
+
+    message = str(caught.value)
+    assert "not valid Python" in message
+    assert "line" in message, "the agent needs to be told where"

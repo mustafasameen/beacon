@@ -342,16 +342,27 @@ def _unfence(code: str) -> str:
     Python, so nothing that would otherwise have run is changed by removing it.
     """
     text = code.strip().lstrip(_INVISIBLE).strip()
-    fence = next((f for f in ("```", "~~~") if text.startswith(f)), None)
-    if fence is None:
-        return code
     lines = text.splitlines()
-    lines = lines[1:]  # the opening fence, with or without a language tag
-    while lines and lines[-1].strip() == "":
-        lines.pop()
-    if lines and lines[-1].strip().startswith(fence):
-        lines.pop()
-    return "\n".join(lines)
+    opens = [
+        i for i, line in enumerate(lines)
+        if line.strip().lstrip(_INVISIBLE).startswith(("```", "~~~"))
+    ]
+    if not opens:
+        return code
+
+    # Take the FIRST fenced block wherever it starts, not only a fence in column one of line
+    # one. Stripping just the outer pair left the fence in place whenever anything followed the
+    # closing one -- "```python\ncode\n```\nThat should work." -- and that is the shape a long
+    # cell arrives in, because the model adds a closing remark. The run that was meant to verify
+    # spatial reasoning died in a retry loop on exactly this, never diagnosed it ("there seems
+    # to be a persistent formatting issue"), and burned the remaining budget.
+    start = opens[0]
+    fence = lines[start].strip().lstrip(_INVISIBLE)[:3]
+    body = lines[start + 1:]
+    closing = next(
+        (i for i, line in enumerate(body) if line.strip().startswith(fence)), len(body)
+    )
+    return "\n".join(body[:closing]).strip()
 
 
 def make_run_code_tool(
@@ -379,6 +390,23 @@ def make_run_code_tool(
         if not isinstance(code, str) or not code.strip():
             raise ToolError("run_code requires a non-empty 'code' string of Python source.")
         code = _unfence(code)
+        # Check the invariant rather than trusting the cleanup. _unfence has now been fixed
+        # three times, each time for the one shape that had just been seen -- a fence at the
+        # start, a fence behind a byte-order mark, a fence with a closing remark after it --
+        # and each time the next shape got through. Parsing is the actual requirement, so test
+        # for it here: if this still is not Python, say so precisely instead of letting the
+        # sandbox return a bare SyntaxError at line 1, which reads as a broken sandbox and
+        # cost one run six retries and its whole budget.
+        try:
+            compile(code, "<submitted>", "exec")
+        except SyntaxError as exc:
+            first = (code.strip().splitlines() or [""])[0][:80]
+            raise ToolError(
+                f"the 'code' argument is not valid Python: {exc.msg} at line {exc.lineno}. "
+                f"Its first line is {first!r}. Send the Python source alone -- no markdown "
+                "fence, no prose before or after it, nothing that is not code. If the source "
+                "itself is what is wrong, fix the line named above and resend."
+            ) from exc
         result = run_with_repair(
             sandbox,
             code,
