@@ -102,17 +102,21 @@ differently, with the alternatives you did not take. Record one decision as one 
 values move together -- a pair of weights that must sum to one, a threshold and the units it is \
 expressed in -- they are a single decision and must be recorded as a single choice whose levels \
 are the coherent combinations, not as separate choices. Recorded separately they get varied \
-independently, which both produces combinations that make no sense (two weights of 0.7) and \
-multiplies the work: six choices with four or five levels each is two thousand runs of your \
-analysis, and most of them meaningless. List at most TWO alternatives per choice, and make \
-them SPAN the plausible range rather than sit next to what you took. If you took 0.5 on a \
+independently, which produces combinations that make no sense, like two weights of 0.7.
+
+Record all of them. Completeness is what is being asked of you here: a decision you leave \
+unrecorded is one the run reports as having had no effect, which is a stronger claim than \
+saying nothing, and it is the claim a reader will act on. Do not hold decisions back to keep \
+the work down -- the number of runs is capped and the ones that turn out not to move the \
+ranking are screened out before the full design is built, so the cost of an extra choice is \
+paid by the system and not by you.
+
+What you do control is the WIDTH of each one. List at most TWO alternatives per choice, and \
+make them SPAN the plausible range rather than sit next to what you took. If you took 0.5 on a \
 weight, the useful alternatives are something like 0.2 and 0.8 -- positions a different analyst \
 would actually defend -- not 0.4 and 0.6, which differ from your own answer by less than the \
 data's own uncertainty and tell a reader nothing. Two well-separated alternatives are worth more \
-than five clustered ones. Not every value you can \
-think of. The cost is multiplicative, not additive -- six choices with five alternatives each is \
-over two thousand runs of your analysis, and the extra ones buy almost nothing because the \
-interesting comparison is between genuinely different positions, not between 0.6 and 0.7.
+than five clustered ones.
 Every alternative must be a value your own code can actually use -- the number, the column \
 name, the string your code branches on. Never record advice as an alternative. "Weight toward \
 loss if ROI is the priority, toward vulnerability if equity is" is a sentence, not a value: \
