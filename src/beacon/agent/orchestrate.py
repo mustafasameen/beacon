@@ -340,6 +340,34 @@ def _geometry_for(run: FullRun) -> Any:
             continue
         return frame[[column, "geometry"]].rename(columns={column: "unit"})
 
+    # Last resort: match on the identifiers themselves rather than on what the column is
+    # called. The analysis routinely renames the column it scored -- GEOID becomes `tract_id`,
+    # FACILITY becomes `name` -- and a search keyed on the name then finds nothing, which cost
+    # one live run its geojson, its priority map and its selection-frequency map at once. The
+    # values are the join; the column name is only a label for them.
+    if units:
+        for layer in run.workspace.layers.values():
+            if layer.format != "geoparquet":
+                continue
+            frame = gpd.read_parquet(layer.path)
+            if "geometry" not in frame.columns or not frame.geometry.notna().any():
+                continue
+            for column in frame.columns:
+                if column == "geometry":
+                    continue
+                values = set(frame[column].astype(str))
+                # Most of the units, not merely one: a stray coincidental match on some
+                # unrelated code would draw a map of the wrong places.
+                if len(values & units) >= max(1, len(units) // 2):
+                    run.manifest.note(
+                        f"map: the result's units were matched to layer {layer.name!r} on its "
+                        f"{column!r} column by value, because no layer carried a column named "
+                        f"{unit_column!r}. Pass geometry_from to save_result to say so directly."
+                    )
+                    out = frame[[column, "geometry"]].copy()
+                    out[column] = out[column].astype(str)
+                    return out.rename(columns={column: "unit"})
+
     run.manifest.note(
         f"map: no staged layer carries both a {unit_column!r} column and geometry matching the "
         "result, so no priority map was drawn. Pass geometry_from to save_result to name the "

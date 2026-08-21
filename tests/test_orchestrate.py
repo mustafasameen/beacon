@@ -164,3 +164,52 @@ def test_no_replayable_analysis_is_an_error_not_a_silent_empty_sweep():
 
     with pytest.raises(BeaconError, match="no run_code call both executed"):
         _last_successful_code(analyst)
+
+
+def test_geometry_is_found_when_the_analysis_renamed_the_column(tmp_path, monkeypatch):
+    """The values are the join; the column name is only a label for them.
+
+    Live on 21 Aug: the analysis scored tracts under `tract_id`, every staged layer called it
+    `GEOID`, and the name-keyed search found nothing -- costing that run its geojson, its
+    priority map and its selection-frequency map in one go, while reporting only that no layer
+    "carries a 'tract_id' column".
+    """
+    import geopandas as gpd
+    import pandas as pd
+    from shapely.geometry import Point
+
+    from beacon.agent import orchestrate
+
+    ids = [f"1200{i:03d}" for i in range(10)]
+    layer_frame = gpd.GeoDataFrame(
+        {"GEOID": ids, "other": list(range(10))},
+        geometry=[Point(i, i) for i in range(10)], crs="EPSG:4326",
+    )
+    path = tmp_path / "tracts.parquet"
+    layer_frame.to_parquet(path)
+
+    class _Layer:
+        name, format, fields = "tracts", "geoparquet", ("GEOID", "other")
+    _Layer.path = path
+
+    class _WS:
+        layers = {"tracts": _Layer()}
+
+    class _Manifest:
+        def __init__(self): self.notes = []
+        def note(self, m): self.notes.append(m)
+
+    class _Analyst:
+        ranking = pd.DataFrame({"unit": ids, "score": range(10)})
+
+    class _Run:
+        workspace, manifest, analyst = _WS(), _Manifest(), _Analyst()
+
+    run = _Run()
+    monkeypatch.setattr(orchestrate, "result_meta_of", lambda _r: {"unit_column": "tract_id"})
+
+    geometry = orchestrate._geometry_for(run)
+
+    assert geometry is not None, "renaming the column must not lose the geometry"
+    assert set(geometry["unit"]) >= set(ids)
+    assert any("by value" in n for n in run.manifest.notes), "the fallback must say it was used"
