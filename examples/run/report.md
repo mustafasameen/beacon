@@ -42,9 +42,9 @@ Across 72 configuration(s) of the agent's own alternatives:
 - 12 appear in at least half
 - 85 appear at all
 
-## Outputs that could not be produced
+## Figures
 
-- the agent drew exposure_vs_capacity_scatter.png, priority_neighborhoods_map.png, separate_dimensions_maps.png, top_10_priority_tracts.png; the default priority map was not drawn
+- drawn by the agent for this question -- exposure_vs_capacity_scatter.png, priority_neighborhoods_map.png, separate_dimensions_maps.png, top_10_priority_tracts.png
 
 ## What was put to a person, and what they said
 

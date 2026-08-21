@@ -122,6 +122,13 @@ There is also a Streamlit viewer that renders a finished run's output directory 
 PYTHONPATH=src streamlit run src/beacon/ui/app.py
 ```
 
+## A worked example
+
+[`examples/run/`](examples/run/) holds one real run end to end — the question, the three things
+it stopped to ask a person, the four figures it chose to draw, the full sweep, and the manifest.
+Worth opening for what the sweep found: across 72 configurations of the agent's own choices, no
+census tract appears in every one and only twelve appear in at least half.
+
 ## How it runs
 
 ![BEACON architecture](docs/figure1-architecture.svg)
