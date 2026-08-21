@@ -400,3 +400,31 @@ def test_a_figure_the_agent_draws_in_a_follow_up_is_found(tmp_path):
     assert {p.name for p in new} == {"priority_map_top20.png"}, (
         "only the newly drawn figure, and only figures"
     )
+
+
+def test_the_answer_is_handed_over_before_the_sweep_runs():
+    """The sweep is slow and can fail; it must not be able to take the answer with it.
+
+    Live on 21 Aug: a finished analysis, five agent-drawn figures and a written report were all
+    lost when the replay refused a 162-configuration design against a 120 cap. Nothing had been
+    shown to the planner yet, so the run ended with an error and no answer at all.
+    """
+    import inspect
+
+    from beacon.agent import orchestrate
+
+    source = inspect.getsource(orchestrate.run_everything)
+    handover = source.index("on_analysis_ready(analyst)")
+    sweep = source.index("run_sweep(")
+    assert handover < sweep, "the answer must be delivered before the sweep is started"
+
+
+def test_a_failure_in_delivery_does_not_cost_the_run_its_answer():
+    """Presentation is not allowed to break the analysis it is presenting."""
+    import inspect
+
+    from beacon.agent import orchestrate
+
+    source = inspect.getsource(orchestrate.run_everything)
+    block = source[source.index("on_analysis_ready(analyst)") - 200:]
+    assert "except Exception" in block[:400], "the hook must be wrapped"

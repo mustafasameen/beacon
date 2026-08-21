@@ -697,6 +697,31 @@ def _sweep_narrator() -> Any:
     return report
 
 
+def _deliver_answer(workdir: Path, flush: Any) -> Any:
+    """Hand over the answer and its figures the moment they exist, before the sweep.
+
+    The sweep is minutes of work that can fail -- a design above the configuration cap makes
+    the replay refuse -- and until now a failure there took a finished analysis, its figures
+    and its written report down with it. It is also simply the wrong order to read in: the
+    answer and the figures that explain it belong together, and the sensitivity work belongs
+    after them.
+    """
+
+    def deliver(_analyst: Any) -> None:
+        flush()
+        figures = sorted(_figures_in(workdir))
+        if figures:
+            _send(
+                "Here is what I found, with the figures I drew for it. I'll follow with how "
+                "much of it holds up when the judgement calls are varied.",
+                elements=[
+                    cl.Image(name=p.name, path=str(p), display="inline") for p in figures
+                ],
+            )
+
+    return deliver
+
+
 def _run_initial(prompt: str) -> None:
     """Checkpoints 1-5: run the agent, verify it, ask what needs asking, report what held up."""
     if _missing_api_key():
@@ -735,6 +760,7 @@ def _run_initial(prompt: str) -> None:
                 manifest=manifest,
                 answerer=_make_answerer(),
                 on_sweep_progress=_sweep_narrator(),
+                on_analysis_ready=_deliver_answer(workdir, flush),
             )
     except AnalysisFailed as exc:
         _send_error(str(exc))

@@ -157,6 +157,7 @@ def run_everything(
     measure_noise_floor: bool = True,
     answerer: Any = None,
     on_sweep_progress: Any = None,
+    on_analysis_ready: Any = None,
 ) -> FullRun:
     """Run the agent, replay it under its own alternatives, grade the result.
 
@@ -182,6 +183,19 @@ def run_everything(
         sandbox=sandbox,
         answerer=answerer,
     )
+
+    # The answer exists now. Hand it over before the sweep runs: the sweep is the slow part
+    # and it can fail -- one live run lost a finished analysis, five figures and a written
+    # report because the design came out above the configuration cap and the replay refused.
+    # Delivering the answer first also puts the report and its figures together, ahead of the
+    # sensitivity work, which is the order a reader wants them in.
+    if on_analysis_ready is not None:
+        try:
+            on_analysis_ready(analyst)
+        except Exception:  # noqa: BLE001 -- presentation must never cost the run its answer
+            import traceback
+
+            traceback.print_exc()
 
     code = _last_successful_code(analyst)
     choices = choices_from(manifest, stage="analyst")
