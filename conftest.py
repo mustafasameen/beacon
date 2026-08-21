@@ -38,3 +38,24 @@ def pytest_collection_modifyitems(config, items):  # noqa: ARG001
     for item in items:
         if "network" in item.keywords:
             item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def _neutral_environment(monkeypatch):
+    """Run every test against a clean configuration, whatever the developer's .env holds.
+
+    Importing the chat UI pulls in chainlit, which calls ``load_dotenv()`` -- so a local .env
+    reaches the test process and the suite starts depending on whose machine it runs on. One
+    assertion about the default model passed here and failed on a machine whose .env named a
+    gateway's model, which is the kind of failure that wastes an afternoon and teaches nothing.
+    Tests that care about these values set them explicitly.
+    """
+    for name in (
+        "BEACON_MODEL",
+        "BEACON_API_KEY",
+        "BEACON_BASE_URL",
+        "BEACON_MAX_CONFIGURATIONS",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)

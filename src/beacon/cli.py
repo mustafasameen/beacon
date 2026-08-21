@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
+from beacon import config
 from beacon.manifest import Manifest
 from beacon.stages.contracts import Analysis, Decision, Finding, Frame
 
@@ -259,7 +260,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     substituted a hand-built frame so the pipeline could run without a model, and the agent has
     no equivalent -- writing the analysis is the thing it does.
     """
-    if not os.environ.get("ANTHROPIC_API_KEY"):
+    if config.api_key() is None:
         print(
             "run failed: ANTHROPIC_API_KEY is not set. This command runs the agent, which writes "
             "and executes its own analysis, so a model is not optional here. Set the key and "

@@ -25,12 +25,17 @@ from typing import Any, Callable
 
 import anthropic
 
+from beacon import config
 from beacon.agent.tools import ToolError, ToolSpec
 from beacon.manifest import Manifest
 
 #: The only model this runtime is verified against. Never append a date suffix: the
 #: undated alias is what stays valid as the model is updated.
-DEFAULT_MODEL = "claude-opus-5"
+#: Kept as a name so existing callers still import it, but the value now comes from one place
+#: (:mod:`beacon.config`) rather than being decided here. The CLI defaulted to one model and the
+#: chat UI to another, and only the UI honoured ``BEACON_MODEL``, so setting it changed half the
+#: system.
+DEFAULT_MODEL = config.DEFAULT_MODEL
 
 #: Hard ceiling on loop iterations. Reaching it is always reported on the returned
 #: :class:`AgentResult` (``hit_step_cap=True``) and, when a manifest is attached, written to
@@ -126,7 +131,7 @@ class AgentRuntime:
     def __init__(
         self,
         *,
-        model: str = DEFAULT_MODEL,
+        model: str | None = None,
         max_steps: int = DEFAULT_MAX_STEPS,
         effort: str = "high",
         sandbox: Any = None,
@@ -153,7 +158,10 @@ class AgentRuntime:
         """
         if max_steps < 1:
             raise ValueError(f"max_steps must be at least 1, got {max_steps}")
-        self.model = model
+        # Resolved per runtime, not at import: a default argument is bound when the module
+        # loads, so a BEACON_MODEL set after that -- by a .env read at startup, say -- would
+        # never be seen.
+        self.model = model or config.model()
         self.max_steps = max_steps
         self.effort = effort
         self.sandbox = sandbox
@@ -166,8 +174,8 @@ class AgentRuntime:
         # that awaits it makes the client say the run stopped while the loop keeps calling the
         # model and running code. Asking is the only way to actually stop it.
         self.should_stop = should_stop
-        self.base_url = base_url or os.environ.get("ANTHROPIC_BASE_URL") or None
-        self._api_key = api_key
+        self.base_url = base_url or config.base_url()
+        self._api_key = api_key or config.api_key()
         self._client = client
 
     @property

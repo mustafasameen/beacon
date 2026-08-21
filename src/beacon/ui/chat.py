@@ -57,6 +57,7 @@ from beacon.agent.orchestrate import (
     write_outputs,
 )
 from beacon.agent.preflight import Preflight
+from beacon import config
 from beacon.agent.runtime import AgentRuntime, AgentRuntimeError
 from beacon.agent.toolbelt import GAP_KINDS
 from beacon.agent.workspace import Workspace
@@ -68,7 +69,11 @@ from beacon.sandbox import ExecutionSandbox
 #: which is what the previous hard-coded value was for, except it left the shipped default
 #: invalid against the API itself. Read alongside ``ANTHROPIC_BASE_URL`` / ``ANTHROPIC_API_KEY``
 #: from the environment by :class:`AgentRuntime` itself; none of the three is read or printed here.
-MODEL = os.environ.get("BEACON_MODEL", "claude-sonnet-5")
+#: Resolved by AgentRuntime at construction rather than bound here. A module-level constant is
+#: fixed at import, so a BEACON_MODEL that arrives afterwards -- from a .env read at startup --
+#: would never be seen, and the UI would disagree with `beacon run` about who answered.
+def _model() -> str:
+    return config.model()
 
 #: 40, not AgentRuntime's own default of 12: the analyst loop carries nine tools and a
 #: real run walks resolve_region, several fetches, several inspects, one or more run_code
@@ -299,9 +304,9 @@ def _send_error(reason: str) -> None:
     if "401" in reason or "authentication" in reason.lower():
         reason += (
             "\n\nThat is an authentication failure, not a problem with your question. Check "
-            "`ANTHROPIC_API_KEY` in `.env` -- and if you are going through a gateway, that "
-            "`ANTHROPIC_BASE_URL` and `BEACON_MODEL` match what it expects. `.env.example` "
-            "shows both setups."
+            "`BEACON_API_KEY` (or `ANTHROPIC_API_KEY`) in `.env` -- and if you are going "
+            "through a gateway, that `BEACON_BASE_URL` and `BEACON_MODEL` match what it "
+            "expects. `.env.example` shows both setups."
         )
     _send(f"That didn't work: {reason}")
 
@@ -670,7 +675,7 @@ def _attach_outputs(written: dict[str, Path], delivered: set[str] | None = None)
 
 
 def _missing_api_key() -> bool:
-    return not os.environ.get("ANTHROPIC_API_KEY")
+    return config.api_key() is None
 
 
 def _sweep_narrator() -> Any:
@@ -731,8 +736,7 @@ def _run_initial(prompt: str) -> None:
     """Checkpoints 1-5: run the agent, verify it, ask what needs asking, report what held up."""
     if _missing_api_key():
         _send_error(
-            "ANTHROPIC_API_KEY isn't set in this environment, so I can't reach the model. Set "
-            "it (and ANTHROPIC_BASE_URL, if a gateway sits in front of it) and restart the app."
+            config.missing_key_hint() + " Then restart the app."
         )
         return
 
@@ -751,7 +755,7 @@ def _run_initial(prompt: str) -> None:
     cl.user_session.set("stop_flag", stop_flag)
     delivered: set[str] = set()
     runtime = AgentRuntime(
-        model=MODEL, max_steps=MAX_STEPS, manifest=manifest, on_say=on_say,
+        model=_model(), max_steps=MAX_STEPS, manifest=manifest, on_say=on_say,
         on_tool_call=on_tool_call, should_stop=stop_flag.is_set,
     )
 
@@ -980,7 +984,7 @@ def _offer_what_if(full_run: Any) -> None:
 def _run_followup(prompt: str) -> None:
     """Checkpoint 6: the agent, still here, still with its tools, against the same workspace."""
     if _missing_api_key():
-        _send_error("ANTHROPIC_API_KEY isn't set in this environment, so I can't reach the model.")
+        _send_error(config.missing_key_hint())
         return
 
     workdir = Path(cl.user_session.get("workdir"))
@@ -990,7 +994,7 @@ def _run_followup(prompt: str) -> None:
     stop_flag = threading.Event()
     cl.user_session.set("stop_flag", stop_flag)
     runtime = AgentRuntime(
-        model=MODEL, max_steps=MAX_STEPS, manifest=manifest, on_say=on_say,
+        model=_model(), max_steps=MAX_STEPS, manifest=manifest, on_say=on_say,
         on_tool_call=on_tool_call, should_stop=stop_flag.is_set,
     )
     # Anything the agent draws during the follow-up is new relative to this.

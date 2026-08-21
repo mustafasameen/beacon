@@ -17,6 +17,7 @@ import pandas as pd
 import pytest
 
 import anthropic
+from beacon import config
 from beacon.agent.runtime import AgentResult, AgentRuntime, AgentRuntimeError
 from beacon.agent.tools import (
     ToolError,
@@ -139,7 +140,7 @@ def test_send_uses_model_id_adaptive_thinking_and_effort_output_config() -> None
     runtime.run(system="sys", prompt="hello", tools=[])
 
     call = client.messages.calls[0]
-    assert call["model"] == "claude-opus-5"
+    assert call["model"] == config.DEFAULT_MODEL  # the wiring, not one literal
     assert call["thinking"] == {"type": "adaptive"}
     assert "budget_tokens" not in call["thinking"]
     assert call["output_config"] == {"effort": "high"}
@@ -1262,3 +1263,44 @@ def test_a_tilde_fence_is_stripped_too():
     from beacon.agent.tools import _unfence
 
     assert _unfence("~~~python\nprint(1)\n~~~") == "print(1)"
+
+
+def test_one_default_model_serves_every_entry_point(monkeypatch):
+    """`beacon run` and the chat UI must not disagree about which model they use.
+
+    They did: the CLI defaulted to opus and the chat UI to sonnet, and only the UI read
+    BEACON_MODEL at all -- so setting it changed half the system and left no way to tell which
+    half had answered.
+    """
+    from beacon import config
+    from beacon.agent.runtime import AgentRuntime
+    from beacon.ui import chat
+
+    for name in ("BEACON_MODEL", "BEACON_API_KEY", "BEACON_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+    assert AgentRuntime().model == config.DEFAULT_MODEL
+    assert chat._model() == config.DEFAULT_MODEL
+
+
+def test_beacon_names_win_over_the_sdk_names(monkeypatch):
+    """Both spellings work; BEACON_ wins, so this system can be pointed elsewhere alone."""
+    from beacon import config
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sdk")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://sdk.example")
+    assert config.api_key() == "sdk"
+    assert config.base_url() == "https://sdk.example"
+
+    monkeypatch.setenv("BEACON_API_KEY", "ours")
+    monkeypatch.setenv("BEACON_BASE_URL", "https://ours.example")
+    assert config.api_key() == "ours"
+    assert config.base_url() == "https://ours.example"
+
+
+def test_a_gateway_model_name_is_never_rewritten(monkeypatch):
+    """Gateways publish their own names; passing one through unchanged is the whole point."""
+    from beacon import config
+
+    monkeypatch.setenv("BEACON_MODEL", "claude-4.5-sonnet")
+    assert config.model() == "claude-4.5-sonnet"
