@@ -658,6 +658,31 @@ def _report(run: FullRun) -> str:
                 else f" ({refused[name]} of these were refused by a gate and retried"
             ) + ", which is the gate working rather than a failure)"
         lines.append(f"- {phrase}, {times}{note}")
+    # Which sources to use is a decision with alternatives, made before any of the choices the
+    # sweep varies, and it is not one of them: varying it would mean re-fetching a different
+    # dataset for every configuration. So it is reported rather than measured. Leaving it out
+    # entirely would let a report that accounts for every judgement call omit the first one.
+    used = sorted({f.source for f in run.manifest.fetches if f.ok})
+    if used:
+        try:
+            from beacon.sources import registry as _registry
+
+            available = sorted(_registry.registered())
+        except Exception:  # noqa: BLE001
+            available = []
+        unused = [n for n in available if n not in used]
+        lines += ["", "## Which data it chose, and what it passed over", ""]
+        lines.append(f"Used: {', '.join(used)}.")
+        if unused:
+            lines.append("")
+            lines.append(
+                f"Registered and not used: {', '.join(unused)}. Choosing among these is a "
+                "judgement call like any other, and it is the one the sensitivity analysis "
+                "below does **not** cover -- varying it means fetching a different dataset for "
+                "every configuration rather than re-running the same code. A different source "
+                "here could move the answer by more than anything that was measured."
+            )
+
     lines += ["", "## The choices it made, and what each cost", ""]
     effects = {e.choice: e for e in v.sensitivity.effects}
     floor = v.sensitivity.noise_floor

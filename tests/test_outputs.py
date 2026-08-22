@@ -847,3 +847,23 @@ def test_every_renderer_asks_what_kind_of_answer_it_is_holding():
         "renders an answer as a ranking without checking whether it is one:\n"
         + "\n".join(unaware)
     )
+
+
+def test_the_report_names_the_sources_passed_over_and_says_they_were_not_varied():
+    """Which data to use is the first judgement call and the one the sweep cannot reach.
+
+    Varying it means fetching a different dataset for every configuration rather than re-running
+    the same code, so it is reported instead of measured. Omitting it would let a report that
+    accounts for every judgement call quietly skip the earliest and possibly largest one.
+    """
+    import inspect
+
+    from beacon.agent import orchestrate
+
+    source = inspect.getsource(orchestrate._report)
+    assert "Which data it chose, and what it passed over" in source
+    assert "Registered and not used" in source
+    # It must say plainly that this one is outside the sensitivity analysis.
+    assert "does **not** cover" in source
+    # And it must come before the choices that were measured, not after them as a footnote.
+    assert source.index("Which data it chose") < source.index("The choices it made")
