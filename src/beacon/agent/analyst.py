@@ -418,6 +418,13 @@ def _guard_late_choices(record_choice: ToolSpec, state: dict[str, str]) -> ToolS
     )
 
 
+#: Every call that hands an answer back. Named once so a new answer shape cannot be added
+#: without the binding gate and the replay both learning about it -- they decide which cell is
+#: gated and which is re-executed, and a shape either of them does not recognise produces a
+#: complete analysis that the run then cannot use.
+ANSWER_CALLS = frozenset({"save_result", "save_number"})
+
+
 def _saves_the_answer(code: str) -> bool:
     """Whether this code cell is the one that produces the run's answer.
 
@@ -443,9 +450,8 @@ def _saves_the_answer(code: str) -> bool:
         if not isinstance(node, ast.Call):
             continue
         func = node.func
-        if isinstance(func, ast.Attribute) and func.attr == "save_result":
-            return True
-        if isinstance(func, ast.Name) and func.id == "save_result":
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+        if name in ANSWER_CALLS:
             return True
     return False
 

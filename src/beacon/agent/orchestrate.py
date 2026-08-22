@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from beacon.agent.analyst import result_meta_of, AnalystRun, run_analyst
+from beacon.agent.analyst import ANSWER_CALLS, result_meta_of, AnalystRun, run_analyst
 from beacon.agent.replay import Sweep, choices_from, sweep as run_sweep
 from beacon.agent.runtime import AgentRuntime
 from beacon.agent.verify import VerifiedRun, verify
@@ -287,15 +287,20 @@ def _last_successful_code(analyst: AnalystRun) -> str:
 
     **It must have saved the result.** The agent's later cells are often narration or a summary,
     and its earlier ones are exploratory -- printing shapes, checking a column. Replaying either
-    varies choices in code that produces no ranking. The cell that calls ``save_result`` is by
-    definition the one that produced the answer being varied.
+    varies choices in code that produces no answer. The cell that calls one of
+    :data:`~beacon.agent.analyst.ANSWER_CALLS` is by definition the one that produced the answer
+    being varied.
     """
     code = None
     for record in analyst.result.tool_calls:
         if record.name != "run_code" or not _code_ran(record):
             continue
         candidate = record.input.get("code")
-        if isinstance(candidate, str) and candidate.strip() and "save_result" in candidate:
+        if (
+            isinstance(candidate, str)
+            and candidate.strip()
+            and any(call in candidate for call in ANSWER_CALLS)
+        ):
             code = candidate
     if code is None:
         raise BeaconError(
@@ -423,21 +428,27 @@ def _write_map(joined: Any, out: Path, title: str, top_k: int) -> Path | None:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    # Points carry no boundary: ``.boundary`` of a point is an empty geometry, and plotting a
-    # frame of them raises. A facility ranking is exactly that case, so the top set is marked
-    # with a ring rather than an outline. Without this the whole figure was lost and the run
-    # shipped only the sweep's frequency map -- the diagnostic, with the answer missing.
-    points = bool(joined.geom_type.isin(["Point", "MultiPoint"]).all())
+    # How the top set is marked depends on what the units are, and ``.boundary`` is wrong for
+    # two of the three. A point's boundary is empty and plotting a frame of them raises. A
+    # line's boundary is its two endpoints, so a road ranking would be highlighted as a pair of
+    # dots per segment with the segment itself unmarked. Only a polygon has a boundary that
+    # means what the highlight is trying to say.
+    kinds = set(joined.geom_type.dropna())
+    points = kinds <= {"Point", "MultiPoint"}
+    lines = kinds <= {"LineString", "MultiLineString"}
 
     fig, ax = plt.subplots(figsize=(8, 8))
     joined.plot(ax=ax, column="score", cmap="viridis",
-                linewidth=0 if points else 0.1,
+                linewidth=0 if points else (1.1 if lines else 0.1),
                 edgecolor="none" if points else "#ffffff",
                 markersize=34 if points else None,
                 missing_kwds={"color": "#e6e6e6", "label": "no ranking"}, legend=True)
     top = joined.nlargest(top_k, "score")
     if points:
         top.plot(ax=ax, facecolor="none", edgecolor="#c1121f", linewidth=1.4, markersize=110)
+    elif lines:
+        # Redrawn thicker in the highlight colour: a line has no interior to outline.
+        top.plot(ax=ax, color="#c1121f", linewidth=2.6)
     else:
         top.boundary.plot(ax=ax, color="#c1121f", linewidth=1.1)
     # Wrapped, not cut. The title was sliced at 70 characters, which ended it mid-sentence --

@@ -213,3 +213,67 @@ def test_geometry_is_found_when_the_analysis_renamed_the_column(tmp_path, monkey
     assert geometry is not None, "renaming the column must not lose the geometry"
     assert set(geometry["unit"]) >= set(ids)
     assert any("by value" in n for n in run.manifest.notes), "the fallback must say it was used"
+
+
+# --------------------------------------------------------------------------------------
+# Every way of handing an answer back has to be recognised by everything that looks for one
+# --------------------------------------------------------------------------------------
+
+
+def test_every_answer_call_is_recognised_by_the_gate_and_the_replay():
+    """Two places decide which cell produced the answer, and they must agree with the
+    workspace about what the answer calls are.
+
+    They answer different questions -- which cell to gate for unbound choices, and which cell to
+    re-execute under each configuration -- so they are separate functions, and a shape either one
+    does not know about produces a complete analysis the run cannot then use. The failure is not
+    an exception at the call site: the analysis finishes, the answer is on disk, and the run dies
+    afterwards looking for a cell it does not recognise.
+    """
+    import inspect
+    import re
+
+    from beacon.agent.analyst import ANSWER_CALLS, _saves_the_answer
+    from beacon.agent.orchestrate import _last_successful_code
+    from beacon.agent.workspace import _HELPER
+
+    # The workspace is the authority: whatever it defines as a save_* entry point is an answer.
+    defined = {
+        name for name in re.findall(r"^def (save_\w+)", _HELPER, re.M)
+    }
+    assert defined, "no save_* entry points found in the workspace helper"
+    assert defined == set(ANSWER_CALLS), (
+        f"the workspace defines {sorted(defined)} but ANSWER_CALLS is {sorted(ANSWER_CALLS)}; "
+        "a shape missing here completes its analysis and then cannot be used"
+    )
+
+    for call in ANSWER_CALLS:
+        assert _saves_the_answer(f"import beacon_ws\nbeacon_ws.{call}(x)\n"), (
+            f"the binding gate does not recognise {call}"
+        )
+
+    # The replay selects by substring over the submitted source; it must cover the same set.
+    source = inspect.getsource(_last_successful_code)
+    assert "ANSWER_CALLS" in source, (
+        "the replay hard-codes which call produces the answer instead of reading the shared set"
+    )
+
+
+def test_a_quantity_answer_reaches_the_replay(tmp_path):
+    """The end this break lived at: the analysis runs, the number is saved, and the run then
+    has to be able to find the cell that produced it."""
+    from types import SimpleNamespace
+
+    from beacon.agent.orchestrate import _last_successful_code
+
+    quantity_cell = (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "beacon_ws.save_number(int((t['svi'] > 0.5).sum()), 'tracts above the cut')\n"
+    )
+    analyst = SimpleNamespace(result=SimpleNamespace(tool_calls=[
+        _call("import beacon_ws\nt = beacon_ws.load('tracts')\nprint(t.columns)"),
+        _call(quantity_cell),
+    ]))
+
+    assert _last_successful_code(analyst) == quantity_cell

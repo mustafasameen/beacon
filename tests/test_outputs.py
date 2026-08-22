@@ -13,7 +13,7 @@ from pathlib import Path
 
 import geopandas as gpd
 import pytest
-from shapely.geometry import box
+from shapely.geometry import LineString, Point, box
 
 from beacon.manifest import Choice, ChoiceKind, Fetch, Manifest, Settlement
 from beacon.contracts import (
@@ -615,3 +615,31 @@ def test_the_report_names_the_sources_passed_over_and_says_they_were_not_varied(
     assert "does **not** cover" in source
     # And it must come before the choices that were measured, not after them as a footnote.
     assert source.index("Which data it chose") < source.index("The choices it made")
+
+
+@pytest.mark.parametrize(
+    ("kind", "geometries"),
+    [
+        ("polygons", [box(0, 0, 1, 1), box(1, 0, 2, 1), box(2, 0, 3, 1)]),
+        ("points", [Point(0, 0), Point(1, 1), Point(2, 2)]),
+        ("lines", [LineString([(0, 0), (1, 1)]), LineString([(1, 1), (2, 0)]),
+                   LineString([(2, 0), (3, 2)])]),
+    ],
+)
+def test_the_map_is_drawn_for_every_unit_geometry(tmp_path, kind, geometries):
+    """Behavioural, because the highlight is wrong for two of the three otherwise.
+
+    A point has no boundary and plotting one raises. A line's boundary is its two endpoints, so
+    a road ranking highlighted by boundary marks a pair of dots per segment and leaves the
+    segment itself unmarked -- a figure that looks drawn and shows the wrong thing.
+    """
+    from beacon.agent.orchestrate import _write_map
+
+    joined = gpd.GeoDataFrame(
+        {"unit": ["a", "b", "c"], "score": [3.0, 2.0, 1.0]},
+        geometry=geometries, crs="EPSG:32617",
+    )
+    path = _write_map(joined, tmp_path / f"{kind}.png", "which units are most exposed?", 2)
+
+    assert path is not None and path.exists(), f"no map drawn for {kind}"
+    assert path.stat().st_size > 0
