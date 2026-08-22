@@ -5,7 +5,7 @@ so the contract is deliberately strict about three things.
 
 **Validate the body, never the status code.** ``requests`` reports success for any 2xx. Public
 endpoints routinely answer an unauthenticated or malformed request with HTTP 200 and an HTML
-error page. A check that reads only the status code records that as a success and the pipeline
+error page. A check that reads only the status code records that as a success and the run
 then computes on nothing. Every fetch here asserts that the parsed body is the type the source
 promised.
 
@@ -137,7 +137,7 @@ class Source(ABC):
             return self._validate(response, expected)
 
         # Built fresh per call rather than a class-level @retry decorator, because max_attempts
-        # and max_backoff are instance attributes a caller can change per source (s03_acquire
+        # and max_backoff are instance attributes a caller can change per source (the fetch tool
         # drops max_attempts to 1 mid-run for its paged flood-zone fetch). tenacity's defaults
         # (retry on any Exception; wait_exponential's min=0) reproduce the calibrated
         # min(2 ** (attempt - 1), max_backoff) this replaces exactly: 1s/2s/4s/8s across five

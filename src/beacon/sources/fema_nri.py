@@ -3,9 +3,9 @@
 The National Risk Index (NRI) is FEMA's tract-level model of Expected Annual Loss (EAL): the
 modelled dollar value of loss a tract is projected to sustain per year from natural hazards,
 aggregated across eighteen hazard types and decomposed by building, population and agricultural
-exposure. It is the physical economic-loss half of the trade-off this pipeline is built to weigh
+exposure. It is the physical economic-loss half of the trade-off BEACON is built to weigh
 against social marginalization; CDC/ATSDR SVI already supplies the marginalization side, and
-until this module existed the pipeline had no live economic layer to set against it. EAL is a
+it is the live economic layer set against vulnerability. EAL is a
 modelled quantity, not an observed or insured loss, so its vintage and limitations matter as much
 as its numbers. Both are documented on the class below, instead of leaving a caller to discover
 them by surprise.
@@ -58,7 +58,7 @@ class ExpectedAnnualLoss(ArcGISFeatureSource):
     from EAL, not as something derivable from EAL alone. For a pipeline whose purpose is to weigh
     physical loss against social marginalization as two separate axes, ``RISK_VALUE`` must not be
     used as the loss axis: it already has a marginalization term folded in, and using it would
-    collapse the exact distinction the pipeline exists to keep separate. Use the ``EAL_*`` fields
+    collapse the exact distinction the analysis exists to keep separate. Use the ``EAL_*`` fields
     only.
 
     **Identifiers.** ``TRACTFIPS`` is the eleven-digit tract GEOID (two-digit state, three-digit

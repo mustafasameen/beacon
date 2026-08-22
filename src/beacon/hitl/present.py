@@ -62,8 +62,8 @@ def render_question(
 def _append_consequence(body: Text, question: Question) -> None:
     """Append what each alternative would do to the priority set, if the question has it.
 
-    Appends nothing when ``question.consequence`` is None, so a question built without one
-    renders exactly as it did before this block existed.
+    Appends nothing when ``question.consequence`` is None: a question carrying no consequence
+    renders as itself, without an empty section standing in for one.
     """
     if question.consequence is None:
         return

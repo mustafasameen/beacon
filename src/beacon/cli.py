@@ -2,7 +2,7 @@
 
 Four subcommands. ``sources`` lists what the source registry knows about. ``check``
 probes those sources live and reports whether each one actually answered, validating
-the parsed body rather than trusting the HTTP status code. ``run`` drives the pipeline
+the parsed body rather than trusting the HTTP status code. ``run`` drives the agent
 end to end for a prompt, printing the resolved frame, the
 priority set, and everything the run decided about its own choices. ``manifest`` turns
 a written run record back into something a person can read.
@@ -255,7 +255,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     graded against a measured noise floor.
 
     An API key is required. There is no offline path any more: the previous ``--no-agent`` flag
-    substituted a hand-built frame so the pipeline could run without a model, and the agent has
+    substituted a hand-built frame so a run could proceed without a model, and the agent has
     no equivalent -- writing the analysis is the thing it does.
     """
     if config.api_key() is None:

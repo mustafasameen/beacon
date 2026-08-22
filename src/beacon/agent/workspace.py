@@ -168,8 +168,8 @@ def who_it_serves(units, selected_column, group_columns, population_column=None)
     A ratio above 1 means the group is overrepresented in what was chosen relative to the rest of
     the region. This is a description of the selection, not a judgement about it: a priority set
     for flood risk *should* overrepresent people in floodplains. What it is for is noticing when
-    the answer under-serves a group the request was meant to protect, which is exactly what a
-    priority set built from a mapped floodplain has been shown to do.
+    the answer under-serves a group the request was meant to protect -- a set built from a mapped
+    hazard layer inherits that layer's blind spots, and this measures the answer, not the map.
     """
     missing = [c for c in list(group_columns) + ([population_column] if population_column else [])
                if c not in units.columns]
@@ -1102,7 +1102,7 @@ class Workspace:
 
         A GeoDataFrame is written as GeoParquet and a plain DataFrame as parquet.
 
-        This was GeoJSON, for legibility, on the reasoning that this pipeline works at the scale
+        This was GeoJSON, for legibility, on the reasoning that the analysis works at the scale
         of a county's tracts rather than a continent's. The first live agent-driven run fetched
         the whole national tract table -- 85,154 rows of the National Risk Index and its 470
         columns -- and GeoJSON turned that into a 3.3 GB file before anything had been analysed.
@@ -1167,7 +1167,7 @@ class Workspace:
                 "the analysis produced no result.csv. Generated code must finish by calling "
                 "beacon_ws.save_result(frame, unit_column, score_column, what) naming the column "
                 "that identifies each thing scored and the column to order by; computing a "
-                "result and not saving it leaves nothing for the rest of the pipeline to verify."
+                "result and not saving it leaves nothing for the rest of the run to verify."
             )
         result = pd.read_csv(path, dtype={"unit": str})
         if "unit" not in result.columns or "score" not in result.columns:

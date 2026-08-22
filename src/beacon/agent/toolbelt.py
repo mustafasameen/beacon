@@ -267,13 +267,11 @@ def make_fetch_tool(workspace: Workspace, manifest: Manifest) -> ToolSpec:
 
         layer = workspace.stage(stage_as, frame, source=name)
 
-        # The source arrived, so earlier failed attempts against it were recovered from. Without
-        # this the critic keeps reporting "required source did not arrive" for a source whose
-        # data is staged and being analysed: ``mark_recovered`` was only ever called by the old
-        # pipeline's acquire stage, so on the agent path a failure never cleared. One earthquake
-        # run shipped a blocking finding saying `fema_nri_tract` never arrived, over a ranking
-        # computed from its 470 columns. The failures stay in the fetch table either way -- they
-        # stop blocking completion, they do not disappear.
+        # The source arrived, so earlier failed attempts against it are marked recovered. A
+        # source that answers on a retry is a source that arrived, and without this the critic
+        # reports "required source did not arrive" over a ranking computed from that source's
+        # own columns. The failures stay in the fetch table -- they no longer block completion,
+        # and they are still there to read.
         recovered = manifest.mark_recovered(name)
         if recovered:
             manifest.note(
@@ -350,7 +348,7 @@ def make_inspect_tool(workspace: Workspace) -> ToolSpec:
     by inspecting for ``WFIR.*EAL`` rather than by being handed a table of prefixes.
 
     Sample values are included because a field name alone does not say whether a column holds a
-    dollar figure, a score, a percentile or a categorical rating -- a distinction this pipeline
+    dollar figure, a score, a percentile or a categorical rating -- a distinction the analysis
     has already had to make for the National Risk Index, where averaging the wrong one produces
     a plausible number rather than an error.
     """
@@ -537,7 +535,7 @@ def make_ask_person_tool(
                 f"'gap_kind' must be one of {', '.join(sorted(GAP_KINDS))}; got "
                 f"{gap_kind!r}. Ask because of what kind of gap this is, not because you feel "
                 "unsure: a confidence trigger fails in exactly the retrieval-heavy setting "
-                "this pipeline runs in."
+                "the analysis runs in."
             )
 
         why = tool_input.get("why") or ""

@@ -32,7 +32,7 @@ from beacon.agent.tools import (
 from beacon.manifest import ChoiceKind, Manifest, Settlement
 from beacon.sandbox import ExecutionSandbox
 from beacon.sources import registry as source_registry
-from beacon.spatial import align as s04_align
+from beacon.spatial import region as region_lookup
 from beacon.contracts import HAZARD_VOCABULARY, Request
 
 # --------------------------------------------------------------------------------------
@@ -583,7 +583,7 @@ def test_describe_source_rejects_empty_name(isolated_registry) -> None:
 
 
 def test_resolve_region_tool_returns_canonical_fields_for_a_seeded_region() -> None:
-    """Harris County, TX is one of the two counties seeded in ``s04_align.REGIONS`` (see
+    """Harris County, TX is one of the two counties seeded in ``region_lookup.REGIONS`` (see
     ``tests/test_region.py``'s offline seeded-region tests), so this resolves as a plain dict
     lookup -- no pygris call, no network."""
     tool = make_resolve_region_tool()
@@ -603,17 +603,17 @@ def test_resolve_region_tool_raises_tool_error_with_the_underlying_message(
     """The exact bug this task exists to fix: a live run's FRAME stage once put a region
     string ending ", all census tracts" straight into the Frame, and ALIGN's parser (which
     splits "County Name, State" text on the last comma -- see
-    ``s04_align._split_region_text``) read "all census tracts" as the state and died with a
+    ``region_lookup._split_region_text``) read "all census tracts" as the state and died with a
     ValueError naming it. This tool must carry that same message back unchanged, as a
     ToolError, rather than swallowing it or substituting a guess of its own.
 
-    The state boundary table is faked via ``s04_align._pygris_table``, the same offline
+    The state boundary table is faked via ``region_lookup._pygris_table``, the same offline
     pattern ``tests/test_region.py`` uses to test county resolution without the network: only
     the county text ("Harris County, Texas") is well-formed here, and the state text ("all
     census tracts") is what fails to resolve, matching the live failure exactly.
     """
     states = pd.DataFrame({"STATEFP": ["48"], "STUSPS": ["TX"], "NAME": ["Texas"]})
-    monkeypatch.setattr(s04_align, "_pygris_table", lambda kind: states)
+    monkeypatch.setattr(region_lookup, "_pygris_table", lambda kind: states)
     tool = make_resolve_region_tool()
 
     with pytest.raises(ToolError) as excinfo:

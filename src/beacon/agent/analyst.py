@@ -268,7 +268,7 @@ Use length for road segments -- reporting a road's area is a category error, not
 approximation.
 
 beacon_ws.relates(left, right, 'within' | 'contains' | 'intersects' | 'touches' | 'crosses') \
-for topology. These are different questions: a shelter inside a flood zone and one on its \
+for topology. These are different questions: a shelter inside a hazard zone and one on its \
 boundary are different situations, and only the predicate tells them apart.
 
 beacon_ws.nearest_to(targets, candidates, k=...) for the comparative question -- which \
@@ -284,10 +284,10 @@ coverage of each column and refuses outright when one is entirely empty.
 
 beacon_ws.who_it_serves(units, selected_column, group_columns) reports each group's share of what \
 you selected against its share everywhere else. Run it on your own answer before delivering it. \
-A ratio above one means a group is overrepresented in what you chose, which for a flood priority \
+A ratio above one means a group is overrepresented in what you chose, which for a hazard priority \
 set may be exactly right; the point is to notice when the answer under-serves a group the \
-request meant to protect. A priority set built from the mapped floodplain has been shown to miss \
-the households that actually flooded, along racial lines.
+request meant to protect. A priority set built from a mapped hazard layer inherits that layer's \
+own blind spots, including who it leaves out, so the check is on the answer and not on the map.
 
 What is installed, and what is not. You have **geopandas, shapely, pyproj, rasterio, \
 rasterstats, numpy, pandas, matplotlib, scipy and networkx**. That covers overlay and \
@@ -332,15 +332,15 @@ through beacon_ws.choice. Left out, a name is derived from your question, and ev
 that happened was spent discovering the mismatch and working around it.
 - Write every rationale and question to the person who will read it, not about them. They are \
 an emergency planner who knows the county and does not know your code. "I combined coastal and \
-riverine flood loss because Harris County touches Galveston Bay" is right; "the coastal component \
-was included in the loss metric" is not. Name places, not variables.
+riverine loss because this county fronts open water on its east side" is right; "the coastal \
+component was included in the loss metric" is not. Name places, not variables.
 - Finish when you have saved a ranking. Say briefly what you did and what you were unsure about, \
 in the same voice: you are telling someone what you found, not filing a report about yourself.
 """
 
 
 class AnalysisFailed(BeaconError):
-    """The agent loop ended without a ranking this pipeline can verify."""
+    """The agent loop ended without a result the run can verify."""
 
 
 @dataclass

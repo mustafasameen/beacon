@@ -2,7 +2,7 @@
 
 Every source is a small self-contained module implementing :class:`~beacon.sources.base.Source`.
 Adding a hazard, a demographic layer or an infrastructure layer means adding one module here and
-registering it; no other part of the pipeline changes.
+registering it; nothing else changes.
 
 Sources fetch live at run time. A cached copy is a fallback for when a live endpoint fails, never
 the primary path.

@@ -2,7 +2,7 @@
 
 Both the ``beacon check`` subcommand and ``scripts/check_endpoints.py`` call this. They used to
 carry separate implementations, and the duplicate one guessed a URL from attribute names that no
-source has, so it reported every source dead while the pipeline itself worked.
+source has, so it reported every source dead while fetching itself worked.
 
 A checker with its own request path tests something other than what runs. This module goes
 through :meth:`Source.fetch`, so a probe exercises the real retry, the real body validation and

@@ -1,7 +1,7 @@
 """Tests for stage 8 · CRITIC.
 
 Offline and in memory throughout: no network, no files, synthetic GeoDataFrames built from
-shapely primitives. Each test fires or clears exactly one check from ``s08_critic.run``.
+shapely primitives. Each test fires or clears exactly one check from ``critic.run``.
 Assertions target severity and presence, keyed on a keyword in the message, rather than
 exact wording, so a reworded message does not break the suite.
 """
@@ -59,7 +59,7 @@ def make_fetch(
 
 
 def make_choice(
-    stage: str = "s04_align",
+    stage: str = "align",
     name: str = "join_predicate",
     *,
     alternatives: list[str] | None = None,
@@ -119,7 +119,7 @@ def clean_analysis() -> Analysis:
 
 
 def clean_sensitivity() -> Sensitivity:
-    effect = Effect(choice="s04_align.join_predicate", first_order=0.3, total_effect=0.4)
+    effect = Effect(choice="align.join_predicate", first_order=0.3, total_effect=0.4)
     return Sensitivity(noise_floor=0.05, effects=[effect], converged=True)
 
 
@@ -451,18 +451,18 @@ def test_nonempty_robust_core_is_not_flagged() -> None:
 
 def test_effect_at_floor_is_note() -> None:
     """Would fail to flag an effect reported as a finding that never cleared the noise floor."""
-    effect = Effect(choice="s06_analyze.definition", first_order=0.05, total_effect=0.10)
+    effect = Effect(choice="analysis.definition", first_order=0.05, total_effect=0.10)
     sensitivity = Sensitivity(noise_floor=0.10, effects=[effect], converged=True)
     result = run(make_manifest(), sensitivity=sensitivity)
-    assert has_finding(result, "note", "s06_analyze.definition")
+    assert has_finding(result, "note", "analysis.definition")
 
 
 def test_effect_above_floor_is_not_flagged() -> None:
     """Would fail by discounting an effect that clearly exceeds the run's own noise floor."""
-    effect = Effect(choice="s06_analyze.definition", first_order=0.05, total_effect=0.90)
+    effect = Effect(choice="analysis.definition", first_order=0.05, total_effect=0.90)
     sensitivity = Sensitivity(noise_floor=0.10, effects=[effect], converged=True)
     result = run(make_manifest(), sensitivity=sensitivity)
-    assert not has_finding(result, "note", "s06_analyze.definition")
+    assert not has_finding(result, "note", "analysis.definition")
 
 
 # ----------------------------------------------------------------------------------------

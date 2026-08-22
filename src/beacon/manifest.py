@@ -6,8 +6,8 @@ Two ideas carry the rest of the system.
 worse data; it is a run whose answer cannot be attributed. :meth:`Manifest.require_complete`
 raises rather than letting a partial result be read as a whole one.
 
-**A choice is data.** Any point where the pipeline could have done something else is
-recorded with the alternatives it did not take, so a later stage can re-run the pipeline
+**A choice is data.** Any point where the analysis could have done something else is
+recorded with the alternatives it did not take, so the run can afterwards be replayed
 under those alternatives and measure how far the answer moves. A choice that is never
 recorded cannot be varied, and so is invisible to the sensitivity analysis. This is the
 single most common way an audit understates its own uncertainty.
@@ -79,19 +79,18 @@ class Fetch:
     from_cache: bool = False
     attempts: int = 1
     error: str | None = None
-    #: Set when the source is not essential and the pipeline may proceed without it.
+    #: Set when the source is not essential and the run may proceed without it.
     optional: bool = False
     #: Set when a later attempt recovered everything this one failed to get. The attempt is
     #: kept rather than deleted, because how often an endpoint fails is itself a result the
-    #: paper reports, but it no longer blocks the run. Without this, a stage that correctly
-    #: recovers from a transient server error still reports the run incomplete, and a run that
-    #: says "incomplete" while holding complete data trains everyone to ignore the flag.
+    #: paper reports, but a recovered attempt does not block the run. A run that says
+    #: "incomplete" while holding complete data trains everyone to ignore the flag.
     recovered: bool = False
 
 
 @dataclass
 class Choice:
-    """One point where the pipeline could have done something else.
+    """One point where the analysis could have done something else.
 
     ``alternatives`` is the reason this class exists. A choice recorded without its
     alternatives tells a reader what happened but gives the sensitivity stage nothing to

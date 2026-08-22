@@ -1,18 +1,26 @@
-"""The manual tool-use loop that lets one bounded model call decide inside a stage.
+"""The manual tool-use loop the analysis runs inside.
 
-Published evidence on long agentic pipelines is why this loop exists at a bounded point
-inside each stage rather than as one agent driving the whole run: measured tool-calling
-accuracy decays with pipeline length, a 7% gap at 2-3 steps widening to 56% at 11 or more
-steps. This pipeline has eleven stages. Handing one model every tool the whole pipeline might
-ever need would sit at the wrong end of that curve, so :class:`AgentRuntime` is instead
-constructed fresh, with a narrow tool surface, wherever a stage needs a model decision; the
-deterministic stages stay deterministic around it, and every decision it makes is recorded on
-the manifest by the tools it is given (see ``beacon.agent.tools``), not by this module.
+One agent owns the workflow: it picks its sources, writes the analysis, and decides what to do
+next from what came back. What bounds it is the shape of the loop, not a decomposition of the
+work into fixed steps.
 
-This loop is written by hand rather than built on ``client.beta.messages.tool_runner``, so
-that a repository a review committee re-runs never needs a beta SDK feature to reproduce a
-run. The ``client`` constructor parameter is what makes the loop testable without either a
-key or a network call: inject anything exposing the same ``messages.stream(...)`` shape as
+**A small number of well-specified tools, not a large catalogue.** Measured tool-calling accuracy
+decays with trajectory length -- a 7% gap against expert trajectories at two or three steps,
+widening to 56% at eleven or more -- and the same measurements find that supplying gold
+tool-*order* hints recovers only 1.08-4.40% of it. Ordering is not where runs are lost; selecting
+the right tool and grounding its arguments is. So the surface here stays narrow and each tool
+states what it needs precisely, rather than the work being taken away from the agent and handed
+to a fixed sequence.
+
+**The step cap is a hard cap, not a suggestion.** A loop that cannot make progress spends the
+budget rediscovering the same wall, so the count is bounded and a run that reaches the cap says
+so rather than reporting a partial answer as a finished one. Repeated failures are noticed and
+named by :mod:`beacon.agent.recall` rather than left to recur silently.
+
+This loop is written by hand rather than built on ``client.beta.messages.tool_runner``, so that a
+repository a review committee re-runs never needs a beta SDK feature to reproduce a run. The
+``client`` constructor parameter is what makes the loop testable without either a key or a
+network call: inject anything exposing the same ``messages.stream(...)`` shape as
 ``anthropic.Anthropic``, and nothing in this module ever performs I/O.
 """
 

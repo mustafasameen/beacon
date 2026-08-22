@@ -27,7 +27,7 @@ from typing import Any, Callable
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
 from beacon.sandbox import ExecutionResult, ExecutionSandbox, run_with_repair
 from beacon.sources import registry as source_registry
-from beacon.spatial import align as s04_align
+from beacon.spatial import region as region_lookup
 
 
 class ToolError(Exception):
@@ -77,7 +77,7 @@ def make_list_sources_tool() -> ToolSpec:
     return ToolSpec(
         name="list_sources",
         description=(
-            "List every geospatial data source currently registered with the pipeline, as "
+            "List every geospatial data source currently registered, as "
             "a map of registry name to a short description of what it provides. Call this "
             "before naming any source in a Frame's required_sources -- registry names are "
             "rarely the same as a hazard's or dataset's common name, so guessing one from "
@@ -232,13 +232,13 @@ def make_resolve_region_tool(
     from memory. US counties are an open set of roughly 3,143, several sharing a name across
     different states, and a plausible-looking free-text guess risks resolving silently to the
     wrong one -- a failure worse than the loud one this tool's own resolver
-    (:func:`beacon.spatial.align.resolve_region`) produces when it cannot resolve something.
+    (:func:`beacon.spatial.region.resolve_region`) produces when it cannot resolve something.
     This tool never guesses on the caller's behalf: it delegates the actual resolution
     unchanged, and either hands back the one county that resolution found or raises with the
     reason it could not.
 
     ``resolved_names``, when given, is a set this tool's handler adds the canonical
-    :attr:`~beacon.spatial.align.Region.name` to on every successful call. It is how
+    :attr:`~beacon.spatial.region.Region.name` to on every successful call. It is how
     Tracked across a run: every name this tool has
     actually vouched for, so its own ``submit_frame`` handler can reject a ``region`` the
     model composed itself rather than one this tool returned -- see that module for the
@@ -252,7 +252,7 @@ def make_resolve_region_tool(
         if not isinstance(region_text, str) or not region_text.strip():
             raise ToolError("resolve_region requires a non-empty 'region_text' string.")
         try:
-            region = s04_align.resolve_region(region_text)
+            region = region_lookup.resolve_region(region_text)
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         if resolved_names is not None:
@@ -261,7 +261,7 @@ def make_resolve_region_tool(
             # Which county a run analysed is provenance, and until this was recorded the
             # manifest could not answer it: ``Fetch.url`` holds the service endpoint without
             # its query string, so the filter the agent applied is nowhere in the record. That
-            # gap cost this pipeline its noise floor on a live run, because the floor is
+            # gap cost a live run its noise floor, because the floor is
             # measured per county and there was no county to measure it for.
             manifest.note(
                 f"region resolved: {region.name} "
@@ -286,13 +286,13 @@ def make_resolve_region_tool(
         description=(
             "Resolve a county named in the request to its canonical name and Census Bureau "
             "FIPS identifiers. Call this before naming a region in a Frame's 'region' field "
-            "whenever the request names one -- county names are not guessable: this pipeline "
-            "ultimately answers against roughly 3,143 US counties, several sharing a name "
+            "whenever the request names one -- county names are not guessable: a run "
+            "answers against roughly 3,143 US counties, several sharing a name "
             "across different states, so a free-text guess risks resolving silently to the "
             "wrong one. This tool resolves 'region_text' against the Census Bureau's own "
-            "state and county boundary table (a small hand-seeded registry for the two "
-            "counties this pipeline has actually been run against, checked first, and a live "
-            "lookup against the Bureau's own tables for any other county) and raises rather "
+            "state and county boundary table (a short registry of counties with a hand-picked "
+            "projected CRS on record, checked first, and a live lookup against the Bureau's "
+            "own tables for any other county) and raises rather "
             "than guessing when the text does not resolve to exactly one county. The 'name' "
             "field in a successful result is the only value that may be placed in the "
             "Frame's 'region' field -- verbatim, with no addition, qualifier, or "
@@ -535,7 +535,7 @@ def _no_repair_configured(code: str, result: ExecutionResult) -> str:  # noqa: A
 #: How a choice the agent itself makes is recorded.
 #:
 #: A rule-settleable choice is settled by the rule. A technical one is a default, since no
-#: measurement has run this early in the pipeline; ``Manifest.defaulted`` surfaces those.
+#: measurement has run this early in a run; ``Manifest.defaulted`` surfaces those.
 #:
 #: A value-laden choice is **also** a default; this is the important case. Recording it as
 #: ``HUMAN`` looks right, since value choices are meant to be routed to a person, but at the

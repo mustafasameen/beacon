@@ -245,8 +245,8 @@ def _record_fetch(
 ) -> None:
     """Record one HTTP call against the CDC SVI service, if a manifest was given to record it in.
 
-    Marked ``optional`` because the pipeline's delivery of a priority set does not depend on the
-    noise floor being measurable: ``s07_measure.run`` already degrades to a floor of zero with an
+    Marked ``optional`` because delivery of a priority set does not depend on the
+    noise floor being measurable: ``sensitivity.run`` already degrades to a floor of zero with an
     explanatory note when no resampler is available. The routing gate's threshold does depend on
     it, but that is a softer requirement than the ones :meth:`Manifest.require_complete` enforces.
     """
@@ -375,7 +375,7 @@ def build_resampler(
 ) -> Callable[[int], list[str]]:
     """Fetch and validate the SVI frame for one county once, returning a cheap per-draw resampler.
 
-    The returned callable is exactly what ``s07_measure.run``'s ``resample`` parameter expects:
+    The returned callable is exactly what ``sensitivity.run``'s ``resample`` parameter expects:
     given a draw index, it perturbs every ``E_`` estimate within its own published margin,
     recomputes the priority set, and returns the top-``k`` unit ids. Everything expensive (the
     two HTTP calls, the validity gate, recovering each variable's denominator) happens once here;
@@ -385,7 +385,7 @@ def build_resampler(
     Raises :class:`ValidityGateError` if the fetched frame does not reproduce the published index.
     See this module's docstring for what the gate checks and why. Also see the module docstring
     for why any floor built from this resampler is a lower bound: only the SVI vulnerability
-    component has published margins among this pipeline's inputs.
+    component has published margins among the run's inputs.
     """
     resample, _meta = _build_resampler_and_meta(region_fips, k=k, seed=seed, manifest=manifest)
     return resample
@@ -451,7 +451,7 @@ def measure_floor(
     ``variables_total``, because that ratio is what makes the floor a lower bound on this
     component alone; the ``validity_gate`` diagnostics the reconstruction was checked against; and
     ``is_lower_bound`` (always ``True``) with a ``lower_bound_reason`` explaining why, since only
-    the vulnerability component has published margins among this pipeline's inputs: expected
+    the vulnerability component has published margins among the run's inputs: expected
     annual loss, the flood zones, and the elevation raster ship none.
 
     Raises :class:`ValidityGateError` if the fetched frame does not reproduce the published index;

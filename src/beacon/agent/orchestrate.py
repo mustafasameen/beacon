@@ -848,7 +848,7 @@ def _report(run: FullRun) -> str:
     # person settling it. A report that contradicts the record it is drawn from is worse than
     # one that omits the section.
     from beacon.agent.verify import inert_choices
-    from beacon.check import critic as s08_critic
+    from beacon.check import critic
 
     # The critic is re-run so it sees the human's answers (above), but re-running it alone drops
     # the inert-choice findings that verify() adds -- and those are the blocking ones. A wildfire
@@ -856,7 +856,7 @@ def _report(run: FullRun) -> str:
     # including the defect: the artifact that reads like an executive summary was the one hiding
     # it. Whatever the report says about checks has to be the whole set, or the summary is a
     # filter rather than a summary.
-    findings = s08_critic.run(run.manifest, sensitivity=v.sensitivity) + inert_choices(
+    findings = critic.run(run.manifest, sensitivity=v.sensitivity) + inert_choices(
         run.sweep, run.manifest, run.analysis_code, v.k
     )
     if findings:

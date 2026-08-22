@@ -26,7 +26,7 @@ special handling.
 Stages 8a REPAIR and 11 FEEDBACK define no types of their own, which is why they have no
 section below. REPAIR consumes :class:`Finding` objects and re-enters an earlier stage;
 FEEDBACK consumes a changed :class:`Decision` or :class:`Request` and does the same. Both act
-on the pipeline rather than adding to what flows through it.
+on the run rather than adding to what flows through it.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ from beacon.manifest import Manifest
 class Request:
     """What the user asked for, before any interpretation.
 
-    The run starts from a written request, not from a dataset. Everything the pipeline
+    The run starts from a written request, not from a dataset. Everything the analysis
     later treats as settled has to be traceable back to something here or to a recorded
     choice.
     """
@@ -79,23 +79,18 @@ class Definition:
     provenance: str = ""
 
 
-#: The tokens FRAME may emit into :attr:`Frame.hazard`. Deliberately WIDER than
-#: :data:`beacon.spatial.align.SUPPORTED_HAZARDS`, which is what the pipeline can actually
-#: run end to end today -- this set is every hazard FRAME can *name*, not every hazard ALIGN
-#: and ACQUIRE can *analyse*. The gap between the two sets is exactly the gap
-#: :func:`beacon.spatial.align._validate_hazard` exists to catch: a hazard that is a
-#: legitimate reading of the request but that this pipeline does not implement should reach
-#: that guard as a plain, recognised token (for example ``"earthquake"``) and be refused
-#: there, honestly, rather than never reaching a comparable token at all.
+#: The canonical tokens a request may be routed on. A hazard is named here so that what was
+#: asked for is recorded as one recognised token rather than as free text every reader has to
+#: interpret again; what data exists for that hazard is a separate question, answered by the
+#: source registry at fetch time rather than by this vocabulary.
 #:
 #: ``"other"`` exists so a hazard outside even this vocabulary -- drought, heat wave,
 #: landslide -- is named honestly in :attr:`Frame.hazard_detail` instead of being forced onto
 #: the nearest listed token. A forced mapping -- reading "landslide" as "earthquake" because
 #: both are geologic, say -- would be exactly the silent-wrong-answer bug this vocabulary
 #: exists to prevent: it would let a request quietly become a different request. ``"other"``
-#: keeps that dishonesty out of the routing token itself; the pipeline still refuses to run
-#: it (``"other"`` is not in ``SUPPORTED_HAZARDS`` either), but it refuses having been told
-#: the truth about what was asked for.
+#: keeps that dishonesty out of the routing token itself: whatever happens next happens having
+#: been told the truth about what was asked for.
 HAZARD_VOCABULARY: frozenset[str] = frozenset(
     {"flood", "earthquake", "hurricane", "wildfire", "unspecified", "other"}
 )
@@ -106,10 +101,8 @@ class Frame:
     """The request turned into something executable, with its gaps named rather than filled."""
 
     objective: str
-    #: A canonical routing token from :data:`HAZARD_VOCABULARY`, and nothing else -- this is
-    #: what :func:`beacon.spatial.align._validate_hazard` compares by exact equality
-    #: against :data:`beacon.spatial.align.SUPPORTED_HAZARDS`. Free text describing what was
-    #: actually asked for belongs in :attr:`hazard_detail`, never here.
+    #: A canonical routing token from :data:`HAZARD_VOCABULARY`, and nothing else. Free text
+    #: describing what was actually asked for belongs in :attr:`hazard_detail`, never here.
     hazard: str
     region: str
     #: Free-text elaboration on :attr:`hazard`: subtypes, scope caveats, or -- when
