@@ -175,6 +175,16 @@ rates, indices and percentiles, which are averaged and never split) and method= 
 "population_and_area"). Read method through choice() -- on real data the two disagree, and \
 which one you took is exactly the sort of decision this run exists to report.
 
+5f. Survey data comes in vintages, and which one you used is a decision. The American \
+Community Survey publishes a new five-year estimate every year; the tract-level counts move, and \
+a composite built from them moves further than its own inputs do -- stepping one year shifts \
+per-variable rankings little and the combined score noticeably more. If the answer could turn on \
+that, fetch two vintages as two layers -- fetch with params={"year": 2022}, stage_as="acs_2022", \
+then again with 2021 and stage_as="acs_2021" -- and pick between them with \
+vintage = beacon_ws.choice("acs_vintage", "acs_2022"), then beacon_ws.load(vintage). Both layers \
+are already on disk, so the run re-executes your code against the other one and reports what the \
+choice of vintage cost. Record it with record_choice like any other decision.
+
 6. record_choice for every decision you made that a reasonable analyst could have made \
 differently, with the alternatives you did not take. Record one decision as one choice. If two \
 values move together -- a pair of weights that must sum to one, a threshold and the units it is \

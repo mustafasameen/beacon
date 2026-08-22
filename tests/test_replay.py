@@ -306,3 +306,40 @@ def test_narrowing_is_carried_out_of_the_sweep_for_the_report():
 
     assert "narrowed" in inspect.getsource(replay.Sweep)
     assert "narrowed" in inspect.getsource(verify)
+
+
+def test_two_vintages_staged_as_two_layers_are_varied_by_the_replay(tmp_path):
+    """A time-related decision the existing machinery can already carry.
+
+    Survey data comes in vintages and the composite built from it moves further between releases
+    than its own inputs do. Fetching two and binding which one to load makes that a choice like
+    any other: both layers are on disk, so the replay re-executes the same code against the other
+    one without re-fetching anything.
+    """
+    import geopandas as gpd
+    from shapely.geometry import Point
+
+    from beacon.agent.workspace import Workspace
+
+    workspace = Workspace(tmp_path)
+    for name, scores in (("acs_2022", [0.9, 0.2, 0.6]), ("acs_2021", [0.2, 0.9, 0.6])):
+        workspace.stage(name, gpd.GeoDataFrame(
+            {"GEOID": ["a", "b", "c"], "svi": scores},
+            geometry=[Point(0, 0), Point(1, 1), Point(2, 2)], crs="EPSG:4326",
+        ))
+
+    code = (
+        "import beacon_ws\n"
+        "vintage = beacon_ws.choice('acs_vintage', 'acs_2022')\n"
+        "acs = beacon_ws.load(vintage)\n"
+        "beacon_ws.save_result(acs, 'GEOID', 'svi', 'vulnerability', 'tracts')\n"
+    )
+    choices = [_choice("acs_vintage", "acs_2022", ["acs_2021"])]
+
+    with ExecutionSandbox(timeout=60, workdir=tmp_path) as sandbox:
+        result = sweep(sandbox=sandbox, workspace=workspace, code=code, choices=choices)
+
+    assert all(r.ok for r in result.results), [r.stderr for r in result.results if not r.ok]
+    tops = {r.assignment["acs_vintage"]: r.top_k(1)[0] for r in result.results}
+    # The two vintages disagree about which tract is worst, and the sweep shows it.
+    assert tops == {"acs_2022": "a", "acs_2021": "b"}
