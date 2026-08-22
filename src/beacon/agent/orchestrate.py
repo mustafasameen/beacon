@@ -590,6 +590,20 @@ def _report(run: FullRun) -> str:
         f"{result_meta_of(run).get('what', 'score')}, in "
         f"{run.analyst.steps} agent step(s).",
         "",
+    ]
+
+    # The agent's own account, in the parts it chose, before anything of ours. What a question
+    # needs said about its answer is a property of the question, and a fixed set of headings
+    # answers whichever question it was written for. Everything after this is the evidence for
+    # the answer rather than the answer, and stays in the same place in every run so a reader
+    # auditing two runs can compare them.
+    for section in result_meta_of(run).get("sections") or []:
+        heading = str(section.get("heading", "")).strip()
+        body = str(section.get("body", "")).strip()
+        if heading and body:
+            lines += [f"## {heading}", "", body, ""]
+
+    lines += [
         "## What the agent did",
         "",
     ]

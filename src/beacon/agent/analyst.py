@@ -129,6 +129,12 @@ those, to measure how much each decision actually moved the ranking. A value wri
 literal cannot be varied, so it is reported as having had no effect -- which is not the same \
 as having had none. Write the analysis so it still runs correctly for every alternative you \
 list, because every one of them will be run.
+5a2. Give save_result a sections= list -- your own account of the answer, in whatever parts \
+this question calls for. Headings written for the person who asked, not as labels: "Where the \
+risk concentrates", not "Spatial distribution". This is the part of the report that should look \
+different for a different question. What follows it is fixed and is not yours: the choices you \
+recorded, what each one moved, what a person was asked, and what the checks found.
+
 5b. If the request weighs two goods against each other -- economic loss against social \
 vulnerability, immediate life-safety against long-term recovery, cost against coverage -- pass \
 objectives= to save_result naming the RAW column behind each one and whether higher means \

@@ -478,3 +478,95 @@ def test_objectives_survive_the_fence_and_whitespace_paths(tmp_path):
         result = sandbox.run(_unfence(fenced))
     assert result.ok, result.stderr
     assert workspace.read_objectives() is not None
+
+
+# --------------------------------------------------------------------------------------
+# The agent's own account of the answer
+# --------------------------------------------------------------------------------------
+
+
+def test_the_agent_can_structure_the_part_of_the_report_that_is_the_answer(tmp_path):
+    """The parts an answer needs are a property of the question, not of the harness.
+
+    A fixed set of headings answers whichever question it was written for. What follows the
+    agent's sections stays fixed on purpose: those are the evidence rather than the answer, and
+    a reader comparing two runs has to find them in the same place.
+    """
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    code = (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "beacon_ws.save_result(t, 'GEOID', 'svi', 'a score', 'tracts', sections=[\n"
+        "    {'heading': 'Where the risk concentrates', 'body': 'Along the eastern edge.'},\n"
+        "    {'heading': 'What I could not settle', 'body': 'Whether renters count separately.'},\n"
+        "])\n"
+    )
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(code)
+
+    assert result.ok, result.stderr
+    sections = workspace.result_meta()["sections"]
+    assert [s["heading"] for s in sections] == [
+        "Where the risk concentrates", "What I could not settle",
+    ]
+    assert sections[0]["body"] == "Along the eastern edge."
+
+
+def test_a_run_without_sections_still_produces_a_report(tmp_path):
+    """Optional, so an agent that says nothing extra is not a failed run."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws\n"
+            "t = beacon_ws.load('tracts')\n"
+            "beacon_ws.save_result(t, 'GEOID', 'svi', 'a score', 'tracts')\n"
+        )
+
+    assert result.ok, result.stderr
+    assert workspace.result_meta()["sections"] is None
+
+
+@pytest.mark.parametrize(
+    "sections",
+    [
+        "[{'heading': 'Only a heading'}]",
+        "[{'body': 'Only a body'}]",
+        "[{'heading': '', 'body': 'empty heading'}]",
+        "'not a list at all'",
+    ],
+)
+def test_a_half_written_section_is_refused_with_the_shape_to_write(tmp_path, sections):
+    """A heading with no body renders as an empty promise in the delivered report."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws\n"
+            "t = beacon_ws.load('tracts')\n"
+            f"beacon_ws.save_result(t, 'GEOID', 'svi', 'a score', 'tracts', sections={sections})\n"
+        )
+
+    assert not result.ok
+    assert "heading" in result.stderr and "body" in result.stderr
+
+
+def test_a_heading_body_pair_is_accepted_as_well_as_a_dict(tmp_path):
+    """Unambiguous, so translated rather than refused."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws\n"
+            "t = beacon_ws.load('tracts')\n"
+            "beacon_ws.save_result(t, 'GEOID', 'svi', 'a score', 'tracts',\n"
+            "    sections=[('Where the risk sits', 'On the eastern edge.')])\n"
+        )
+
+    assert result.ok, result.stderr
+    assert workspace.result_meta()["sections"][0]["heading"] == "Where the risk sits"

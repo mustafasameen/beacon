@@ -126,7 +126,7 @@ def choice(name, default=None):
 
 
 def save_result(frame, unit_column, score_column, what, units, geometry_from="__unset__",
-                headline="__unset__", objectives="__unset__"):
+                headline="__unset__", objectives="__unset__", sections="__unset__"):
     """Hand back the result this run produced, whatever its unit of analysis is.
 
     ``unit_column`` names the column identifying each thing being scored -- a census tract's
@@ -165,6 +165,18 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
     guess about the task. Deriving it from the column gave "3 facility ids ranked"; special-casing
     GEOID back to "census tracts" put the assumption this function exists to remove into its own
     fallback. You know what you scored; say so.
+
+    ``sections`` is your own account of the answer, in whatever parts the question calls for. A
+    list of ``{"heading": ..., "body": ...}``, rendered at the top of the report in the order you
+    give. Use it when the answer has structure the headline cannot carry -- what the pattern is,
+    what it means for the places named, what someone should look at first, what you could not
+    resolve. Write the headings for the person who asked, not as section labels: "Where the risk
+    concentrates", not "Spatial distribution".
+
+    What follows your sections is fixed and is not yours to write: the choices you recorded, what
+    each one moved, what a person was asked, and what the independent checks found. Those are the
+    evidence for the answer rather than the answer, and a reader has to be able to find them in
+    the same place in every run.
 
     ``objectives`` is how you say the answer balances competing things rather than measuring one.
     Give it when the request weighs two goals against each other -- economic loss against social
@@ -230,6 +242,28 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
     # Validated strictly, unlike headline and geometry_from above. Those only make a run
     # thinner; a frontier built from the wrong column, or with a direction inverted, is a
     # confident wrong answer about what the analysis traded away.
+    if sections == "__unset__":
+        sections = None
+    if sections is not None:
+        if not isinstance(sections, (list, tuple)):
+            raise ValueError(
+                "sections is a list of {'heading': ..., 'body': ...} entries. Got: %r"
+                % (sections,)
+            )
+        cleaned_sections = []
+        for entry in sections:
+            if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                entry = {"heading": entry[0], "body": entry[1]}
+            if not isinstance(entry, dict) or not entry.get("heading") or not entry.get("body"):
+                raise ValueError(
+                    "each section needs a 'heading' and a 'body', both non-empty. Got: %r"
+                    % (entry,)
+                )
+            cleaned_sections.append(
+                {"heading": str(entry["heading"]).strip(), "body": str(entry["body"]).strip()}
+            )
+        sections = cleaned_sections
+
     if objectives == "__unset__":
         objectives = None
     if objectives is not None:
@@ -344,6 +378,7 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
                 "units": str(units).strip(),
                 "geometry_from": str(geometry_from).strip() if geometry_from else None,
                 "headline": str(headline).strip(),
+                "sections": sections,
                 "objectives": objectives,
             },
             handle,

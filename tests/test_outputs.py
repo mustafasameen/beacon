@@ -774,3 +774,27 @@ def test_the_report_never_says_nobody_was_asked_beside_what_somebody_said():
     quoted = source.index("they said:")
     fallback = source.index("Nobody was asked anything in this run")
     assert quoted < fallback, "what a person said must be listed before any claim that none was"
+
+
+def test_the_agent_s_sections_come_before_the_evidence_and_the_evidence_is_fixed():
+    """Two halves with different owners.
+
+    What the answer is belongs to the agent and should look different for a different question.
+    What the answer rests on -- the choices, what each moved, what a person was asked, what the
+    checks found -- is the audit, and an audit whose shape changes per run cannot be compared
+    across runs.
+    """
+    import inspect
+
+    from beacon.agent import orchestrate
+
+    source = inspect.getsource(orchestrate._report)
+    agent_sections = source.index('result_meta_of(run).get("sections")')
+    for fixed in (
+        '"## What the agent did"',
+        '"## The choices it made, and what each cost"',
+        '"## What was put to a person, and what they said"',
+    ):
+        assert source.index(fixed) > agent_sections, (
+            f"{fixed} must stay after the agent's own account"
+        )
