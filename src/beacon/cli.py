@@ -331,6 +331,24 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_failures(args: argparse.Namespace) -> int:
+    """Report what goes wrong across a set of runs.
+
+    A single run's failures are visible while it happens. What is only visible across runs is
+    that one wall is hit by six of them, which is the difference between an incident and a
+    defect -- so the listing is ordered by how many separate runs a failure appears in.
+    """
+    from beacon.agent.failures import read_corpus, report
+
+    path: Path = args.path
+    if not path.exists():
+        print(f"could not read {path}: no such file or directory", file=sys.stderr)
+        return 1
+
+    print(report(read_corpus(path), limit=args.limit))
+    return 0
+
+
 def cmd_manifest(args: argparse.Namespace) -> int:
     """Read a written manifest and print a human-readable summary of the run."""
     path: Path = args.path
@@ -455,6 +473,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="directory to write the run's manifest into",
     )
     p_run.set_defaults(func=cmd_run)
+
+    p_failures = subparsers.add_parser(
+        "failures", help="read run transcripts back and report what fails"
+    )
+    p_failures.add_argument(
+        "path", type=Path, metavar="PATH",
+        help="a run directory, a directory of run directories, or one transcript.jsonl",
+    )
+    p_failures.add_argument(
+        "--limit", type=int, default=10, metavar="N",
+        help="how many distinct failures to list (default: 10)",
+    )
+    p_failures.set_defaults(func=cmd_failures)
 
     p_manifest = subparsers.add_parser("manifest", help="summarise a written manifest")
     p_manifest.add_argument("path", type=Path, metavar="PATH", help="path to a manifest JSON file")
