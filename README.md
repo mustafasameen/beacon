@@ -196,19 +196,22 @@ src/beacon/
   sources/         one module per open-data source, registered by name.
                    Each carries a handbook: how to ask, what comes back,
                    and what it does not contain
-  spatial/         coordinate-system discipline and spatial joins, reached from
-                   generated code so the guards apply to the agent's own work
-  measure/         the measured noise floor and its validity gate
+  spatial/         coordinate-system discipline, region alignment and the
+                   spatial operators, all reached from generated code so the
+                   guards apply to the agent's own work
+  measure/         the measured noise floor and the exact variance decomposition
+  check/           the critic and the routing gate: what grades a run, kept
+                   where the agent cannot call it
   hitl/            the human checkpoints and how a question is put
   sandbox/         kernel-enforced isolation for generated code
-  stages/          contracts, region alignment, variance decomposition,
-                   critic and gate -- reused by the agent as tools
   analysis/        the trade-off frontier, the weight sweep and what stays
                    stable across it
+  contracts.py     the types every part of the system agrees on
   ui/              a conversational view (Chainlit) and a run view (Streamlit)
   manifest.py      the run record: every fetch attempted, every choice made,
                    and the alternatives each choice did not take
-  pipeline.py      the same stages wired by hand as a fixed sequence
+  stages/          the fixed-sequence reference implementation
+  pipeline.py      wires those stages by hand, start to finish
   probe.py         endpoint liveness, shared by `beacon check` and the script
   errors.py        the exception hierarchy; the system fails closed
   cli.py           command-line entry point

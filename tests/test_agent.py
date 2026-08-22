@@ -1559,3 +1559,51 @@ def test_the_allowance_is_bounded_so_a_failing_run_still_ends():
 
     assert result.hit_step_cap
     assert result.steps <= 7, "max_steps plus the allowance is a hard ceiling"
+
+
+def test_an_agent_hitting_one_wall_repeatedly_is_told_so_mid_run():
+    """End to end through the loop: the note reaches the model, and the record keeps the
+    original. A run that spends its budget rediscovering one broken endpoint is the failure
+    this prevents."""
+    failing = ToolSpec(
+        name="flaky", description="Fails.", input_schema=permissive_schema(),
+        handler=lambda tool_input: (_ for _ in ()).throw(ToolError("service unavailable")),
+    )
+    responses = [
+        message(stop_reason="tool_use", content=[tool_use_block(f"t{i}", "flaky", {})])
+        for i in range(4)
+    ] + [message(stop_reason="end_turn", content=[text_block("giving up on that source")])]
+
+    client = FakeClient(responses)
+    result = AgentRuntime(client=client, max_steps=8, recovery_steps=4).run(
+        system="sys", prompt="go", tools=[failing]
+    )
+
+    sent = "\n".join(str(call["messages"]) for call in client.messages.calls)
+    assert "attempt 3" in sent, "the loop must tell the model it is repeating itself"
+    assert "service unavailable" in sent, "the original error must still be there to act on"
+    assert result.text == "giving up on that source"
+
+
+def test_the_recorded_trail_keeps_the_error_the_tool_actually_produced():
+    """The note is for the model. An audit reading the record needs what the tool said, not a
+    copy with our commentary folded into it."""
+    failing = ToolSpec(
+        name="flaky", description="Fails.", input_schema=permissive_schema(),
+        handler=lambda tool_input: (_ for _ in ()).throw(ToolError("service unavailable")),
+    )
+    client = FakeClient(
+        [message(stop_reason="tool_use", content=[tool_use_block(f"t{i}", "flaky", {})])
+         for i in range(4)]
+        + [message(stop_reason="end_turn", content=[text_block("done")])]
+    )
+    result = AgentRuntime(client=client, max_steps=8, recovery_steps=4).run(
+        system="sys", prompt="go", tools=[failing]
+    )
+
+    # By the fourth call the model has been told it is repeating itself; the record has not.
+    sent = "\n".join(str(call["messages"]) for call in client.messages.calls)
+    assert "attempt 3" in sent
+    assert all(r.output == "service unavailable" for r in result.tool_calls), (
+        "every recorded error must be exactly what the tool produced"
+    )

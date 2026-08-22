@@ -27,6 +27,7 @@ import anthropic
 
 from beacon import config
 from beacon.agent import checkpoint
+from beacon.agent.recall import Recall
 from beacon.agent.tools import ToolError, ToolSpec
 from beacon.manifest import Manifest
 
@@ -260,6 +261,7 @@ class AgentRuntime:
         """
         tool_by_name = {tool.name: tool for tool in tools}
         api_tools = [_to_api_tool(tool) for tool in tools]
+        recall = Recall()
         messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
         tool_calls: list[ToolCallRecord] = []
         steps_used = 0
@@ -350,6 +352,14 @@ class AgentRuntime:
                 for block in tool_use_blocks:
                     record = _execute_tool(block, tool_by_name)
                     tool_calls.append(record)
+                    # The note goes to the model, not into the record. An audit reading the
+                    # trail afterwards needs what the tool actually said; folding our own
+                    # commentary into it would make the record a paraphrase.
+                    shown = (
+                        recall.note(record.name, str(record.output))
+                        if record.is_error
+                        else record.output
+                    )
                     failures_this_step += bool(record.is_error)
                     if self.on_tool_call is not None:
                         # Progress is only observable from inside this loop: a caller holding
@@ -367,7 +377,7 @@ class AgentRuntime:
                         {
                             "type": "tool_result",
                             "tool_use_id": record.tool_use_id,
-                            "content": _stringify(record.output),
+                            "content": _stringify(shown),
                             "is_error": record.is_error,
                         }
                     )
