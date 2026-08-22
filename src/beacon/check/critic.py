@@ -1,7 +1,7 @@
 """Stage 8 · CRITIC: check a completed run against its own manifest and outputs.
 
 Independence is the point. A critic that shares the producing agent's context inherits its
-mistakes, so this stage reads only the manifest and the pipeline's own output objects, never
+mistakes, so the critic reads only the manifest and the run's own output objects, never
 the reasoning that produced them, and reports what it finds as :class:`Finding` objects
 rather than raising.
 
@@ -21,7 +21,7 @@ from beacon.spatial.crs import GEOGRAPHIC_EPSG, MERCATOR_EPSG, describe_crs
 from beacon.contracts import Analysis, Finding, Sensitivity, State
 
 #: This stage's name, recorded on every finding it produces.
-STAGE = "s08_critic"
+STAGE = "critic"
 
 #: CDC's SVI, and several other federal sources, ship these in place of a value the source
 #: could not compute. Read as an ordinary number, -999 is a legitimate-looking extreme value.

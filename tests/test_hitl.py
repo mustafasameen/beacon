@@ -39,7 +39,7 @@ def _choice(
     taken: str = "recommended",
     alternatives: list[str] | None = None,
     total_effect: float | None = None,
-    stage: str = "s02_frame",
+    stage: str = "frame",
     rationale: str = "test rationale",
 ) -> Choice:
     """Build a minimal, valid Choice of the given kind, mirroring test_gate.py's helper."""

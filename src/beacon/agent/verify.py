@@ -37,9 +37,8 @@ from beacon.agent.replay import Sweep
 from beacon.hitl.model import Consequence
 from beacon.manifest import Choice, Manifest
 from beacon.contracts import Finding
-from beacon.check import critic as s08_critic
-from beacon.check import gate as s09_gate
-from beacon.measure import sensitivity as s07_measure
+from beacon.check import critic, gate
+from beacon.measure.sensitivity import exact_sobol_indices, membership_matrix
 from beacon.contracts import Decision, Sensitivity
 
 #: Used when no measured floor is supplied. Zero means every non-zero effect clears it, which
@@ -464,12 +463,12 @@ def verify(
         matrix = np.asarray(values, dtype=float).reshape(-1, 1)
         units = ["(the answer)"]
     else:
-        matrix, units = s07_measure.membership_matrix(selections)
-    effects = s07_measure.exact_sobol_indices(design, matrix, sweep.factor_names)
+        matrix, units = membership_matrix(selections)
+    effects = exact_sobol_indices(design, matrix, sweep.factor_names)
 
     floor = ASSUMED_FLOOR if noise_floor is None else noise_floor
     sensitivity = Sensitivity(noise_floor=floor, effects=effects, converged=True)
-    decisions = s09_gate.run(manifest, sensitivity)
+    decisions = gate.run(manifest, sensitivity)
 
     by_name: dict[str, Choice] = {c.name: c for c in manifest.choices}
     consequences: dict[str, Consequence] = {}
@@ -497,7 +496,7 @@ def verify(
                 per_alternative=per_alternative, uncomputable=uncomputable
             )
 
-    findings = s08_critic.run(manifest, sensitivity=sensitivity)
+    findings = critic.run(manifest, sensitivity=sensitivity)
     findings = findings + inert_choices(sweep, manifest, analysis_code, k)
     findings = findings + identical_branches(analysis_code)
     findings = findings + resolution_findings(ranking, k, unit_word)

@@ -19,7 +19,7 @@ def test_choice_without_alternatives_raises():
     out of the sensitivity analysis; construction must refuse it outright."""
     with pytest.raises(ValueError):
         Choice(
-            stage="s02_frame",
+            stage="frame",
             name="definition",
             taken="fema_individual_assistance",
             alternatives=[],
@@ -34,7 +34,7 @@ def test_value_choice_cannot_be_settled_by_measurement():
     matters be smuggled in and reported as a fact; construction must refuse it."""
     with pytest.raises(ValueError):
         Choice(
-            stage="s02_frame",
+            stage="frame",
             name="priority_weighting",
             taken="life_safety_first",
             alternatives=["long_term_recovery_first"],
@@ -87,7 +87,7 @@ def test_to_dict_serialises_enums_as_strings():
     manifest = Manifest(prompt="rank census tracts by flood exposure")
     manifest.record_choice(
         Choice(
-            stage="s02_frame",
+            stage="frame",
             name="definition",
             taken="fema_individual_assistance",
             alternatives=["hud_cdbg_dr"],
@@ -112,7 +112,7 @@ def test_write_round_trips_through_json(tmp_path):
     manifest = Manifest(prompt="rank census tracts by flood exposure")
     manifest.record_choice(
         Choice(
-            stage="s02_frame",
+            stage="frame",
             name="definition",
             taken="fema_individual_assistance",
             alternatives=["hud_cdbg_dr"],

@@ -35,7 +35,7 @@ def _choice(
             ChoiceKind.TECHNICAL: Settlement.MEASUREMENT,
         }[kind]
     return Choice(
-        stage="s02_frame",
+        stage="frame",
         name=name,
         taken="alternative_a",
         alternatives=["alternative_b"],

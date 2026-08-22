@@ -19,7 +19,7 @@ from beacon.measure.sensitivity import (
     membership_matrix,
     noise_floor,
 )
-from beacon.measure import sensitivity as s07_measure
+from beacon.measure import sensitivity
 
 
 def _indices(fn, levels):
@@ -122,7 +122,7 @@ def test_run_enumerates_the_full_product_and_records_effects_on_choices():
         return {"unit"} if config["a"] ^ config["b"] else set()
 
     manifest = Manifest(prompt="test")
-    result = s07_measure.run(score, choices, manifest=manifest)
+    result = sensitivity.run(score, choices, manifest=manifest)
     assert len(seen) == 4
     assert result.converged is True
     assert result.noise_floor == 0.0
