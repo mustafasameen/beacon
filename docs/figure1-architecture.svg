@@ -129,9 +129,9 @@
   <rect width="199" height="60" rx="8" fill="#f7fbfa" stroke="#d7e6e1" stroke-width="1"/>
   <g class="icoT" stroke="#3f8a79" transform="translate(16,10)">
     <path d="M2.5 1h7l3.5 3.5v8h-10.5z"/><path d="M5 8h5M5 10.5h3.4"/></g>
-  <text x="40" y="21" class="sup-t" fill="#16211c">Spatial alignment</text>
-  <text x="14" y="41" class="sup-s" fill="#57685f">Three CRSs onto one. Points into</text>
-  <text x="14" y="53" class="sup-s" fill="#57685f">polygons, rasters by statistic.</text>
+  <text x="40" y="21" class="sup-t" fill="#16211c">Spatial operators</text>
+  <text x="14" y="41" class="sup-s" fill="#57685f">Size, distance, topology, nearest.</text>
+  <text x="14" y="53" class="sup-s" fill="#57685f">The CRS is enforced, not advised.</text>
 </g>
 
 <!-- sandbox note -->

@@ -141,7 +141,7 @@ least half.
 
 ![BEACON architecture](docs/figure1-architecture.svg)
 
-The agent holds eight tools; the five that define how it works are drawn above. It reads a source's
+The agent holds nine tools; the five that define how it works are drawn above. Alongside them its sandbox carries a set of spatial operators it calls from its own code. It reads a source's
 handbook before spending a call on it, records each judgement call with the alternatives it
 rejected, runs its own code in a sandbox that the fetched data enters and the model's context
 does not, and draws the figures that answer the question rather than a fixed set chosen for it.
@@ -160,6 +160,7 @@ it ranks follows from what was asked: census tracts, hospitals, schools, shelter
 | **Replay under every alternative** | The same code is re-executed across the combinations of those choices. Where the full product is too large, choices are screened one at a time first and the complete product is taken over the ones that move the answer |
 | **Grade against measured noise** | Effects are compared against the movement produced by resampling the input data inside its own published margins. An effect smaller than that has not been shown to be an effect |
 | **Show what the weighting decides** | When a result declares the competing quantities behind its score, the frontier and the full weight curve are computed from them. A ranking reports one position in a disagreement; the curve says which units no weighting can dismiss, and where the answer actually changes |
+| **Compute the geography, never describe it** | Size, true edge-to-edge distance, the topological predicates, and which candidates are nearest to each target are operators the analysis calls, not statements it writes. Asked to describe a spatial pattern without computing one, a language model produces a fluent and invented answer; these return numbers instead |
 | **Check independently** | A critic reads the run record and the outputs rather than the reasoning that produced them, and reports what it finds — including choices the analysis never read, and ties that the priority-set cutoff split arbitrarily |
 
 The same analysis also exists as an eleven-stage deterministic pipeline. The stages live in
@@ -196,7 +197,8 @@ src/beacon/
   sources/         one module per open-data source, registered by name.
                    Each carries a handbook: how to ask, what comes back,
                    and what it does not contain
-  spatial/         coordinate-system discipline and spatial joins
+  spatial/         coordinate-system discipline and spatial joins, reached from
+                   generated code so the guards apply to the agent's own work
   measure/         the measured noise floor and its validity gate
   hitl/            the human checkpoints and how a question is put
   sandbox/         kernel-enforced isolation for generated code
