@@ -537,3 +537,94 @@ def test_a_ranking_sweep_is_unaffected_by_the_quantity_path():
 
     assert run.units_seen, "the set path must still populate the units it saw"
     assert {e.choice for e in run.sensitivity.effects} == {"weighting"}
+
+
+# --------------------------------------------------------------------------------------
+# Branches that only look like a decision
+# --------------------------------------------------------------------------------------
+
+from beacon.agent.verify import identical_branches  # noqa: E402
+
+
+def test_a_choice_whose_branches_all_do_the_same_thing_is_reported():
+    """The live case: three branches, identical, one commented "not implemented".
+
+    The sweep ran all three levels, the decomposition reported no effect, and the run presented
+    that as robustness.
+    """
+    code = (
+        "import beacon_ws\n"
+        "agg = beacon_ws.choice('zone_aggregation', 'max')\n"
+        "if agg == 'max':\n    zone = zones.max()\n"
+        "elif agg == 'mean':\n    zone = zones.max()  # not implemented\n"
+        "else:\n    zone = zones.max()\n"
+    )
+    findings = identical_branches(code)
+
+    assert len(findings) == 1
+    assert findings[0].severity == "blocking"
+    assert "zone_aggregation" in findings[0].message
+    assert "3 of its 3 branches" in findings[0].message
+
+
+def test_branches_that_genuinely_differ_are_left_alone():
+    """Deciding whether two different computations mean the same thing is not a checker's job,
+    and a false accusation sends someone rewriting correct code."""
+    code = (
+        "import beacon_ws\n"
+        "agg = beacon_ws.choice('zone_aggregation', 'max')\n"
+        "if agg == 'max':\n    zone = zones.max()\n"
+        "elif agg == 'mean':\n    zone = zones.mean()\n"
+        "else:\n    zone = zones.min()\n"
+    )
+    assert identical_branches(code) == []
+
+
+def test_a_comment_does_not_make_two_branches_different():
+    """Comments are absent from the tree, which is the point: the run behaves identically."""
+    code = (
+        "import beacon_ws\n"
+        "cut = beacon_ws.choice('threshold', 0.5)\n"
+        "if cut > 0.5:\n    keep = frame\n"
+        "else:\n    keep = frame  # TODO: handle the low-threshold case\n"
+    )
+    assert len(identical_branches(code)) == 1
+
+
+def test_reformatting_does_not_hide_a_duplicate():
+    """Compared structurally, so spacing and line breaks cannot disguise the same computation."""
+    code = (
+        "import beacon_ws\n"
+        "cut = beacon_ws.choice('threshold', 0.5)\n"
+        "if cut > 0.5:\n    keep = frame[frame['a'] > 1]\n"
+        "else:\n"
+        "    keep = frame[\n        frame['a'] > 1\n    ]\n"
+    )
+    assert len(identical_branches(code)) == 1
+
+
+def test_branches_on_something_other_than_a_recorded_choice_are_not_flagged():
+    """Two identical branches on a value nobody records is ordinary code, not a dead decision."""
+    code = "if county == 'Harris':\n    x = 1\nelse:\n    x = 1\n"
+    assert identical_branches(code) == []
+
+
+def test_only_some_branches_matching_is_still_reported():
+    code = (
+        "import beacon_ws\n"
+        "agg = beacon_ws.choice('zone_aggregation', 'max')\n"
+        "if agg == 'max':\n    zone = zones.max()\n"
+        "elif agg == 'mean':\n    zone = zones.mean()\n"
+        "else:\n    zone = zones.max()\n"
+    )
+    findings = identical_branches(code)
+
+    assert len(findings) == 1
+    assert "2 of its 3 branches" in findings[0].message
+
+
+def test_code_that_does_not_parse_yields_nothing_rather_than_raising():
+    """The parse failure is reported where the code was submitted; this must not double up."""
+    assert identical_branches("if x ==\n") == []
+    assert identical_branches(None) == []
+    assert identical_branches("") == []

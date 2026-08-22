@@ -24,6 +24,7 @@ and deliberately out of the agent's reach.
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 
@@ -237,6 +238,100 @@ def inert_choices(
     return findings
 
 
+def identical_branches(analysis_code: str | None) -> list[Finding]:
+    """Findings for a choice the code branches on where the branches do the same thing.
+
+    :func:`inert_choices` can see that a choice was read and that varying it changed nothing,
+    and cannot tell a choice that genuinely does not matter from one whose branches are
+    decoration. That distinction needs reading what the branches do, which is what this does.
+
+    Observed on a live run: an ``if/elif/else`` on a recorded choice with three identical
+    bodies, one of them commented "not implemented". The sweep dutifully ran all three levels,
+    the decomposition reported no effect, and the run presented that as robustness.
+
+    Compared structurally, not textually, so different spacing or a renamed local does not hide
+    a duplicate and a comment does not manufacture one -- comments are absent from the tree.
+    Only *exact* structural repeats are reported. Two branches that differ anywhere are left
+    alone, because deciding whether two different computations mean the same thing is not
+    something a checker can do, and a false accusation here would send someone rewriting
+    correct code.
+    """
+    if not analysis_code:
+        return []
+    try:
+        tree = ast.parse(analysis_code)
+    except SyntaxError:
+        return []
+
+    # Locals bound from a recorded choice: `cut = beacon_ws.choice("threshold", 0.5)`.
+    from_choice: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+            continue
+        func = node.value.func
+        if not (isinstance(func, ast.Attribute) and func.attr == "choice"):
+            continue
+        args = node.value.args
+        if not args or not isinstance(args[0], ast.Constant):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                from_choice[target.id] = str(args[0].value)
+
+    if not from_choice:
+        return []
+
+    findings: list[Finding] = []
+    seen_tests: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If) or id(node) in seen_tests:
+            continue
+        mentioned = {
+            sub.id for sub in ast.walk(node.test)
+            if isinstance(sub, ast.Name) and sub.id in from_choice
+        }
+        if not mentioned:
+            continue
+
+        # Flatten the elif chain: `if/elif/else` nests each elif inside the previous orelse.
+        bodies: list[list[ast.stmt]] = []
+        current: ast.If | None = node
+        while current is not None:
+            seen_tests.add(id(current))
+            bodies.append(current.body)
+            orelse = current.orelse
+            if len(orelse) == 1 and isinstance(orelse[0], ast.If):
+                current = orelse[0]
+            else:
+                if orelse:
+                    bodies.append(orelse)
+                current = None
+
+        if len(bodies) < 2:
+            continue
+        shapes = [
+            "\n".join(ast.dump(statement) for statement in body) for body in bodies
+        ]
+        duplicates = len(shapes) - len(set(shapes))
+        if duplicates:
+            names = ", ".join(sorted(from_choice[m] for m in mentioned))
+            findings.append(
+                Finding(
+                    severity="blocking",
+                    stage="verify",
+                    message=(
+                        f"the analysis branches on {names} at line {node.lineno}, and "
+                        f"{duplicates + 1} of its {len(bodies)} branches do exactly the same "
+                        "thing. The choice is recorded and varied, so the sweep reports it as "
+                        "having no effect -- which is indistinguishable from a decision that "
+                        "genuinely does not matter. Either make the branches differ or stop "
+                        "recording it as a choice."
+                    ),
+                )
+            )
+    return findings
+
+
 def levels_for_name(sweep: Sweep, name: str) -> list[Any]:
     """Every distinct value ``name`` took across the executed design."""
     if name not in sweep.factor_names:
@@ -402,6 +497,7 @@ def verify(
 
     findings = s08_critic.run(manifest, sensitivity=sensitivity)
     findings = findings + inert_choices(sweep, manifest, analysis_code, k)
+    findings = findings + identical_branches(analysis_code)
     findings = findings + resolution_findings(ranking, k, unit_word)
 
     sets = [set(s) for s in selections]
