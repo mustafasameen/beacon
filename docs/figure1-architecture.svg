@@ -42,7 +42,7 @@
 <path d="M174,293 L218,293" stroke="#2b3440" stroke-width="1.6" marker-end="url(#a)" fill="none"/>
 
 <!-- ============ AGENT PANEL ============ -->
-<rect x="222" y="64" width="454" height="458" rx="16" fill="url(#gen)" stroke="#bcd6d1" stroke-width="1.2"/>
+<rect x="222" y="64" width="454" height="420" rx="16" fill="url(#gen)" stroke="#bcd6d1" stroke-width="1.2"/>
 <circle cx="250" cy="92" r="5" fill="#2f7d6d"/>
 <text x="266" y="97" class="zt" fill="#1d5a4e">The agent</text>
 <text x="246" y="118" class="zs" fill="#5f7a72">one loop over a tool belt — it picks the tool, and the order</text>
@@ -131,7 +131,7 @@
     <path d="M2.5 1h7l3.5 3.5v8h-10.5z"/><path d="M5 8h5M5 10.5h3.4"/></g>
   <text x="40" y="21" class="sup-t" fill="#16211c">Spatial operators</text>
   <text x="14" y="41" class="sup-s" fill="#57685f">Size, distance, topology, nearest.</text>
-  <text x="14" y="53" class="sup-s" fill="#57685f">The CRS is enforced, not advised.</text>
+  <text x="14" y="53" class="sup-s" fill="#57685f">Projected first: metres, not degrees.</text>
 </g>
 
 <!-- sandbox note -->
@@ -141,8 +141,6 @@
 <text x="298" y="418" font-size="12.5" font-weight="700" fill="#1d5a4e">Sandboxed</text>
 <text x="298" y="435" class="s" fill="#3f5951">isolated process, no network — the data never</text>
 <text x="298" y="449" class="s" fill="#3f5951">enters the model's context</text>
-
-<text x="246" y="480" font-style="italic" class="s" fill="#5f7a72">The prompt advises; the tools enforce.</text>
 
 <!-- ============ ARROW: agent -> check, with boundary glyph ============ -->
 <text x="709" y="268" text-anchor="middle" class="s" font-size="10" fill="#5f7a72">a result</text>
@@ -184,7 +182,7 @@
     <path d="M11 1.5l8.5 4v6c0 5-3.6 8.6-8.5 10-4.9-1.4-8.5-5-8.5-10v-6z"/>
     <path d="M7.5 11l2.5 2.5 5-5.5"/></g>
   <text x="52" y="24" class="hero-t" fill="#3d2a17">Critic</text>
-  <text x="52" y="41" class="hero-s" fill="#6b543c">reads the record cold — never the reasoning</text>
+  <text x="52" y="41" class="hero-s" fill="#6b543c">reads the record and the outputs, not the reasoning</text>
 </g>
 
 <g transform="translate(764,332)">
