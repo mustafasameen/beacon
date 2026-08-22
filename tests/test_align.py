@@ -1,10 +1,10 @@
-"""Tests for ``beacon.spatial.align`` and ``beacon.stages.s05_state``.
+"""Tests for ``beacon.spatial.align``.
 
 Every test below except the ones marked ``@pytest.mark.network`` is offline: the tract, flood,
 SVI and NRI frames are small synthetic GeoDataFrames/DataFrames built in memory, and the
 elevation raster is a small synthetic GeoTIFF built the same way ``tests/test_zonal.py`` builds
 one, so nothing here depends on a live source being reachable. ``s04_align.run`` and
-``s05_state.run`` themselves do live acquisition (see ``s04_align``'s module docstring for why),
+the alignment path itself does live acquisition (see ``align``'s module docstring for why),
 so the offline tests exercise ``s04_align._align`` -- the pure reconciliation core -- directly,
 and the network test at the bottom exercises the full ``run`` entry points end to end. Set
 ``BEACON_RUN_NETWORK_TESTS=1`` to run it, matching the convention at the top of
@@ -36,7 +36,6 @@ from shapely.geometry import box
 from beacon.errors import CRSError
 from beacon.manifest import ChoiceKind, Manifest, Settlement
 from beacon.spatial import align as s04_align
-from beacon.stages import s03_acquire, s05_state
 from beacon.contracts import Frame, Layer
 
 RUN_NETWORK_TESTS = os.environ.get("BEACON_RUN_NETWORK_TESTS") == "1"
@@ -458,196 +457,3 @@ def test_analysis_crs_choice_alternatives_are_not_the_epsg_taken(manifest, tract
     assert 2278 not in choice.alternatives
     assert len(choice.alternatives) == 2
 
-
-# -- s05_state: the checkpoint that refuses an inconsistent store --------------------------------
-
-
-def test_state_assembles_from_align_output(layers: dict[str, Layer], manifest: Manifest) -> None:
-    state = s05_state.run(layers, manifest)
-    assert state.epsg == s04_align.ANALYSIS_EPSG
-    assert len(state.units) == 4
-    assert set(state.layers) == set(layers)
-
-
-def test_state_raises_when_no_layer_declares_the_boundary_role(manifest: Manifest) -> None:
-    non_boundary = Layer(
-        name="x", role="hazard", data=gpd.GeoDataFrame({"geometry": []}, crs="EPSG:2278"),
-        kind="vector", epsg=2278, source="x",
-    )
-    with pytest.raises(ValueError):
-        s05_state.run({"x": non_boundary}, manifest)
-
-
-def test_state_raises_when_a_vector_layer_has_no_crs(
-    layers: dict[str, Layer], manifest: Manifest
-) -> None:
-    broken = dict(layers)
-    broken_data = layers["svi"].data.set_crs(None, allow_override=True)
-    broken["svi"] = Layer(
-        name="svi", role="population", data=broken_data, kind="vector",
-        epsg=layers["svi"].epsg, source="cdc_svi_tract",
-    )
-    with pytest.raises(CRSError):
-        s05_state.run(broken, manifest)
-
-
-def test_state_raises_when_layer_epsg_disagrees_with_its_own_data(
-    layers: dict[str, Layer], manifest: Manifest
-) -> None:
-    mismatched = dict(layers)
-    mismatched["svi"] = Layer(
-        name="svi", role="population", data=layers["svi"].data, kind="vector",
-        epsg=4326,  # the data is actually in ANALYSIS_EPSG; this claims otherwise
-        source="cdc_svi_tract",
-    )
-    with pytest.raises(CRSError):
-        s05_state.run(mismatched, manifest)
-
-
-def test_state_raises_when_a_layer_row_count_does_not_match_the_units(
-    layers: dict[str, Layer], manifest: Manifest
-) -> None:
-    broken = dict(layers)
-    truncated_data = layers["nri"].data.iloc[:2].copy()
-    broken["nri"] = Layer(
-        name="nri", role="hazard", data=truncated_data, kind="vector",
-        epsg=layers["nri"].epsg, source="fema_nri_tract",
-    )
-    with pytest.raises(ValueError, match="row"):
-        s05_state.run(broken, manifest)
-
-
-def test_state_passes_when_no_matching_fetch_is_on_the_manifest(
-    layers: dict[str, Layer],
-) -> None:
-    """The unit-count-vs-acquisition check has nothing to compare against when a State is
-    built from layers with no corresponding Fetch on the manifest at all, which is exactly the
-    situation every other test in this file is in (all use the ``_align`` core directly rather
-    than ``run``, so nothing was ever actually fetched). The absence of a fetch record must not
-    itself be treated as a mismatch."""
-    empty_manifest = Manifest(prompt="no fetches recorded")
-    state = s05_state.run(layers, empty_manifest)
-    assert len(state.units) == 4
-
-
-# -- live, network-touching test -------------------------------------------------------------------
-
-
-@pytest.mark.network
-def test_live_align_and_state_harris_county() -> None:
-    """The full ACQUIRE -> ALIGN -> STATE path against every live source, for real, on the real
-    county.
-
-    Kept as a single test rather than several so the flood-zone layer (the slow part: on the
-    order of two minutes even with the retry/recovery path in
-    ``s03_acquire._fetch_flood_zones``) is only fetched once.
-    """
-    _skip_unless_network_enabled()
-    manifest = Manifest(prompt="test_live_align_and_state_harris_county")
-    frame = Frame(objective="prioritise flood risk", hazard="flood", region="Harris County, TX")
-
-    payloads = s03_acquire.run(frame, manifest)
-    result_layers = s04_align.run(payloads, frame, manifest)
-    assert set(result_layers) == {"tracts", "svi", "nri", "flood_zones", "elevation"}
-
-    state = s05_state.run(result_layers, manifest)
-    assert len(state.units) == HARRIS_COUNTY_TRACT_COUNT
-    assert state.epsg == s04_align.ANALYSIS_EPSG
-
-    flood_share = state.layers["flood_zones"].data["flood_zone_share"]
-    assert flood_share.between(0.0, 1.0).all()
-    assert flood_share.notna().all()
-
-    eal = state.layers["nri"].data["EAL_VALT"]
-    assert eal.dropna().gt(0).all()
-
-    elevation = state.layers["elevation"].data["elevation_min_m"]
-    assert elevation.notna().any()
-
-    # ACQUIRE records one additional choice (source_selection) alongside ALIGN's own five.
-    assert len(manifest.choices) == 6
-    assert {c.name for c in manifest.choices} == {
-        "source_selection",
-        "analysis_crs",
-        "flood_high_risk_definition",
-        "flood_exposure_reduction",
-        "zonal_statistic",
-        "eal_normalization",
-    }
-
-    # A transient per-page HTTPError against the FEMA flood-zone service, recovered by
-    # s03_acquire._recover_window's bisection, is still recorded as a failed Fetch --
-    # correctly, since base.py records every attempt regardless of outcome. That is not the
-    # same thing as this layer actually being incomplete: flood_share above already asserted
-    # every one of the 1115 tracts has a real, non-NaN value, which is only possible if every
-    # flood-zone record that matters was eventually recovered. The one additional thing worth
-    # checking here is that no record was ever permanently given up on (see the "dropped after
-    # recovery" note s03_acquire._fetch_flood_zones emits when a window still fails at size 1),
-    # which is the actual data-completeness question -- not whether every individual HTTP
-    # attempt succeeded on its first try.
-    assert not any("dropped after recovery" in note for note in manifest.notes)
-
-
-@pytest.mark.network
-def test_live_align_and_state_travis_county() -> None:
-    """The same full ACQUIRE -> ALIGN -> STATE path as
-    ``test_live_align_and_state_harris_county``, but for Travis County, TX -- a real county not
-    seeded in ``s04_align.REGIONS`` -- added for this task's generalisation of region resolution
-    beyond the two counties with hand-checked state planes.
-
-    Unlike Harris and Miami-Dade, Travis County has no hand-picked state plane zone: its
-    analysis CRS is estimated from its own tract layer's extent (see
-    ``s04_align._record_analysis_crs_choice``), and this test checks that the recorded choice
-    says so honestly rather than merely checking that some EPSG code was taken.
-    """
-    _skip_unless_network_enabled()
-    manifest = Manifest(prompt="test_live_align_and_state_travis_county")
-    frame = Frame(objective="prioritise flood risk", hazard="flood", region="Travis County, TX")
-
-    region = s04_align._resolve_region("Travis County, TX")
-    assert region.state_fips == "48"
-    assert region.county_fips == "453"
-    assert region.analysis_epsg is None  # no seeded state plane zone for this county
-
-    payloads = s03_acquire.run(frame, manifest)
-    result_layers = s04_align.run(payloads, frame, manifest)
-    assert set(result_layers) == {"tracts", "svi", "nri", "flood_zones", "elevation"}
-
-    state = s05_state.run(result_layers, manifest)
-    assert len(state.units) == TRAVIS_COUNTY_TRACT_COUNT
-    assert state.epsg == TRAVIS_COUNTY_ESTIMATED_EPSG
-    assert state.epsg not in (s04_align.ANALYSIS_EPSG, 2236)  # not a seeded county's zone
-
-    flood_share = state.layers["flood_zones"].data["flood_zone_share"]
-    assert flood_share.between(0.0, 1.0).all()
-    assert flood_share.notna().all()
-
-    eal = state.layers["nri"].data["EAL_VALT"]
-    assert eal.dropna().gt(0).all()
-
-    elevation = state.layers["elevation"].data["elevation_min_m"]
-    assert elevation.notna().any()
-
-    # Same six choices as the Harris County live test: source_selection from ACQUIRE plus
-    # ALIGN's own five, unaffected by which county resolved them.
-    assert len(manifest.choices) == 6
-    assert {c.name for c in manifest.choices} == {
-        "source_selection",
-        "analysis_crs",
-        "flood_high_risk_definition",
-        "flood_exposure_reduction",
-        "zonal_statistic",
-        "eal_normalization",
-    }
-
-    # The one choice that must read differently for this county than for Harris or Miami-Dade:
-    # its rationale must say the zone was estimated, not looked up, and it must carry only the
-    # equal-area alternative, not a fabricated state-plane one.
-    analysis_crs_choice = next(c for c in manifest.choices if c.name == "analysis_crs")
-    assert analysis_crs_choice.taken == TRAVIS_COUNTY_ESTIMATED_EPSG
-    assert "ESTIMATED" in analysis_crs_choice.rationale
-    assert analysis_crs_choice.alternatives == [s04_align._EQUAL_AREA_ALTERNATIVE_EPSG]
-
-    # See the same assertion's comment on test_live_align_and_state_harris_county: this checks
-    # actual data completeness, not whether every individual HTTP attempt succeeded first try.
-    assert not any("dropped after recovery" in note for note in manifest.notes)

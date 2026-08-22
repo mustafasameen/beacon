@@ -16,7 +16,6 @@ import pytest
 from shapely.geometry import box
 
 from beacon.manifest import Choice, ChoiceKind, Fetch, Manifest, Settlement
-from beacon.stages import s01_inputs, s08a_repair, s10_outputs
 from beacon.contracts import (
     Analysis,
     Decision,
@@ -173,49 +172,12 @@ def _priority_set(
 # --------------------------------------------------------------------------------------
 
 
-def test_writes_a_file_for_every_definition(tmp_path: Path) -> None:
-    ps = _priority_set()
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-
-    assert artifacts["priority_vulnerability_led"].exists()
-    assert artifacts["priority_loss_led"].exists()
-
-    gdf = gpd.read_file(artifacts["priority_vulnerability_led"])
-    assert set(gdf["unit_id"]) == set(ps.analysis.rankings[0].top_k)
-    assert len(gdf) == len(ps.analysis.rankings[0].top_k)
 
 
-def test_robust_core_file_written_even_when_empty(tmp_path: Path) -> None:
-    ps = _priority_set(disagree=True)
-    assert ps.analysis.robust_core == []  # fully opposed rankings share no top-k unit
-
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-
-    assert artifacts["robust_core"].exists()
-    gdf = gpd.read_file(artifacts["robust_core"])
-    assert len(gdf) == 0
-
-    report = artifacts["report_markdown"].read_text()
-    assert "robust core is empty" in report.lower()
-    assert "not a missing file or a failed step" in report.lower()
 
 
-def test_robust_core_file_nonempty_when_definitions_agree(tmp_path: Path) -> None:
-    ps = _priority_set(disagree=False)
-    assert ps.analysis.robust_core  # identical rankings agree on every unit
-
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-    gdf = gpd.read_file(artifacts["robust_core"])
-    assert len(gdf) == len(ps.analysis.robust_core)
 
 
-def test_geopackage_has_one_layer_per_definition(tmp_path: Path) -> None:
-    ps = _priority_set()
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-
-    assert "geopackage" in artifacts, "GPKG driver is available in this environment"
-    layers = gpd.list_layers(artifacts["geopackage"])["name"].tolist()
-    assert set(layers) == {"vulnerability_led", "loss_led"}
 
 
 # --------------------------------------------------------------------------------------
@@ -223,56 +185,14 @@ def test_geopackage_has_one_layer_per_definition(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------------------
 
 
-def test_figures_are_produced_and_non_trivial(tmp_path: Path) -> None:
-    ps = _priority_set(disagree=True, with_sensitivity=True)
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-
-    tradeoff = artifacts["figure_tradeoff"]
-    effects = artifacts["figure_effects"]
-    assert tradeoff.exists() and tradeoff.stat().st_size > 3_000
-    assert effects.exists() and effects.stat().st_size > 3_000
 
 
-def test_tradeoff_figure_honest_when_objectives_aligned(tmp_path: Path) -> None:
-    ps = _priority_set(disagree=False)  # identical scores: nothing to trade off
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-    data = json.loads(artifacts["report_json"].read_text())
-
-    caption = data["figures"]["tradeoff"]
-    assert "no switch point" in caption.lower()
-    assert "aligned" in caption.lower()
 
 
-def test_tradeoff_figure_marks_switch_point_when_objectives_conflict(tmp_path: Path) -> None:
-    ps = _priority_set(disagree=True)  # fully opposed scores: something to trade off
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-    data = json.loads(artifacts["report_json"].read_text())
-
-    caption = data["figures"]["tradeoff"]
-    assert "switch point" in caption.lower()
-    assert "no switch point" not in caption.lower()
 
 
-def test_none_sensitivity_skips_effects_figure_and_report_explains(tmp_path: Path) -> None:
-    ps = _priority_set(with_sensitivity=False)
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-
-    assert "figure_effects" not in artifacts
-    report = artifacts["report_markdown"].read_text()
-    assert "no sensitivity analysis was attached" in report.lower()
-    assert "not measured" in report.lower()
-    # No claim of a zero floor should appear when nothing was measured.
-    assert "measured noise floor: 0.0000" not in report.lower()
 
 
-def test_zero_noise_floor_reported_as_not_measured(tmp_path: Path) -> None:
-    ps = _priority_set(with_sensitivity=False)
-    ps.sensitivity = Sensitivity(noise_floor=0.0, converged=True, effects=[])
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-
-    report = artifacts["report_markdown"].read_text()
-    assert "not measured" in report.lower()
-    assert "measured noise floor: 0.0000" not in report.lower()
 
 
 # --------------------------------------------------------------------------------------
@@ -280,121 +200,18 @@ def test_zero_noise_floor_reported_as_not_measured(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------------------
 
 
-def test_report_names_settled_spanned_and_escalated_choices(tmp_path: Path) -> None:
-    ps = _priority_set()
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-    report = artifacts["report_markdown"].read_text()
-
-    assert "### Settled (1)" in report
-    assert "crs" in report
-    assert "### Spanned (1)" in report
-    assert "operating_weight" in report
-    assert "### Escalated (1)" in report
-    assert "life_safety_vs_recovery" in report
-
-    data = json.loads(artifacts["report_json"].read_text())
-    assert [d["choice"] for d in data["decisions"]["settle"]] == ["crs"]
-    assert [d["choice"] for d in data["decisions"]["span"]] == ["operating_weight"]
-    assert [d["choice"] for d in data["decisions"]["ask"]] == ["life_safety_vs_recovery"]
 
 
-def test_hazard_detail_survives_into_the_report(tmp_path: Path) -> None:
-    """``frame.hazard`` carries only the canonical routing token; the scope caveat FRAME
-    actually recorded about what was asked for -- which flood mechanisms are, and are not,
-    represented -- lives in ``hazard_detail`` instead. That caveat is exactly the kind of
-    thing a reader of the finished report needs and cannot get from the token alone, so it
-    must reach both the JSON report and the markdown one, not stop at the ``Frame`` object."""
-    frame = Frame(
-        objective="site emergency shelters",
-        hazard="flood",
-        region="Test County",
-        hazard_detail=(
-            "riverine + coastal, per NRI hazard subtypes; pluvial/urban drainage flooding "
-            "not represented in available sources"
-        ),
-        gaps=["no confirmed shelter capacity data"],
-        conflicts=[],
-    )
-    ps = PrioritySet(
-        request=_request(),
-        frame=frame,
-        analysis=_analysis(disagree=True),
-        sensitivity=_sensitivity(),
-        decisions=_decisions(),
-        findings=_findings(),
-        manifest=_manifest(),
-    )
-
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-
-    data = json.loads(artifacts["report_json"].read_text())
-    assert data["frame"]["hazard"] == "flood"
-    assert data["frame"]["hazard_detail"] == frame.hazard_detail
-
-    report = artifacts["report_markdown"].read_text()
-    assert "**Hazard detail:**" in report
-    assert frame.hazard_detail in report
 
 
-def test_report_omits_hazard_detail_line_when_absent(tmp_path: Path) -> None:
-    """The default Frame built by ``_frame()`` leaves ``hazard_detail`` at "" -- exactly what
-    every Frame built before this field existed would carry -- and the report must render
-    exactly as it did before: no "Hazard detail:" line cluttering a report that has nothing
-    to say there."""
-    ps = _priority_set()
-    assert ps.frame.hazard_detail == ""
-
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-    report = artifacts["report_markdown"].read_text()
-
-    assert "**Hazard detail:**" not in report
-    data = json.loads(artifacts["report_json"].read_text())
-    assert data["frame"]["hazard_detail"] == ""
 
 
-def test_defaulted_choices_appear_separately_from_decisions(tmp_path: Path) -> None:
-    ps = _priority_set()
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-    report = artifacts["report_markdown"].read_text()
-
-    quiet_risk = report.split("## Choices nothing settled")[1].split("## Sensitivity")[0]
-    assert "join_predicate" in quiet_risk
-    assert "no operator has reviewed" in quiet_risk
-
-    # The defaulted choice must not be mistaken for one of the routed Decisions.
-    settled_section = report.split("## Choices: settled")[1].split("## Choices nothing")[0]
-    assert "join_predicate" not in settled_section
 
 
-def test_findings_sorted_most_severe_first(tmp_path: Path) -> None:
-    ps = _priority_set()
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-    data = json.loads(artifacts["report_json"].read_text())
-
-    severities = [f["severity"] for f in data["findings"]]
-    assert severities == ["blocking", "warning", "note"]
 
 
-def test_manifest_marked_delivered_and_status_reported(tmp_path: Path) -> None:
-    ps = _priority_set()
-    assert ps.manifest is not None
-    assert ps.manifest.delivered is False
-
-    artifacts = s10_outputs.run(ps, _state(), tmp_path)
-
-    assert ps.manifest.delivered is True
-    assert ps.manifest.status == "delivered"
-    report = artifacts["report_markdown"].read_text()
-    assert "**Run status:** delivered" in report
-    assert "cdc_svi" in report
-    assert "fema_nri" in report
 
 
-def test_out_dir_created_if_absent(tmp_path: Path) -> None:
-    target = tmp_path / "nested" / "run_001"
-    assert not target.exists()
-    s10_outputs.run(_priority_set(), _state(), target)
-    assert target.exists()
 
 
 # --------------------------------------------------------------------------------------
@@ -402,28 +219,10 @@ def test_out_dir_created_if_absent(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------------------
 
 
-def test_inputs_carries_all_three_fields_through_unchanged() -> None:
-    request = s01_inputs.run(
-        "prioritise flood shelters",
-        ["protect life safety first"],
-        ["fixed budget of 3 shelters"],
-    )
-    assert request.prompt == "prioritise flood shelters"
-    assert request.priorities == ["protect life safety first"]
-    assert request.constraints == ["fixed budget of 3 shelters"]
 
 
-def test_inputs_treats_none_as_empty() -> None:
-    request = s01_inputs.run("prioritise flood shelters", None, None)
-    assert request.priorities == []
-    assert request.constraints == []
 
 
-def test_inputs_does_not_alias_caller_lists() -> None:
-    priorities = ["life safety"]
-    request = s01_inputs.run("p", priorities, None)
-    request.priorities.append("mutated")
-    assert priorities == ["life safety"]
 
 
 # --------------------------------------------------------------------------------------
@@ -431,65 +230,14 @@ def test_inputs_does_not_alias_caller_lists() -> None:
 # --------------------------------------------------------------------------------------
 
 
-def test_repair_stops_at_max_attempts_and_returns_unresolved() -> None:
-    manifest = Manifest(prompt="test")
-    finding = Finding(
-        severity="blocking",
-        stage="acquire",
-        message="required source did not arrive",
-        remedy="retry the fetch against the mirrored endpoint",
-    )
-
-    unresolved = s08a_repair.run([finding], manifest, max_attempts=2)
-
-    assert unresolved == [finding]
-    attempt_notes = [n for n in manifest.notes if "attempt 1/2" in n or "attempt 2/2" in n]
-    assert len(attempt_notes) == 2
-    assert any("escalated after 2 failed attempt" in n for n in manifest.notes)
 
 
-def test_repair_never_claims_success_it_cannot_verify() -> None:
-    manifest = Manifest(prompt="test")
-    findings = [
-        Finding(severity="warning", stage="measure", message="a", remedy="recompute the stat"),
-        Finding(severity="warning", stage="measure", message="b", remedy="recompute the stat"),
-    ]
-    unresolved = s08a_repair.run(findings, manifest, max_attempts=3)
-    assert unresolved == findings
-    for note in manifest.notes:
-        assert "resolved" not in note or "not resolved" in note or "escalated" in note
 
 
-def test_repair_skips_findings_needing_a_human_decision() -> None:
-    manifest = Manifest(prompt="test")
-    finding = Finding(
-        severity="blocking",
-        stage="frame",
-        message="two objectives conflict",
-        remedy="ask a human operator to decide which objective to prioritise",
-    )
-
-    unresolved = s08a_repair.run([finding], manifest, max_attempts=2)
-
-    assert unresolved == [finding]
-    skip_notes = [n for n in manifest.notes if "skipped" in n]
-    assert len(skip_notes) == 1
-    attempt_notes = [n for n in manifest.notes if "attempt 1/2" in n or "attempt 2/2" in n]
-    assert not attempt_notes
 
 
-def test_repair_skips_findings_with_no_remedy() -> None:
-    manifest = Manifest(prompt="test")
-    finding = Finding(severity="note", stage="align", message="unexplained gap")
-    unresolved = s08a_repair.run([finding], manifest, max_attempts=2)
-    assert unresolved == [finding]
-    assert any("skipped" in n for n in manifest.notes)
 
 
-def test_repair_rejects_max_attempts_below_one() -> None:
-    manifest = Manifest(prompt="test")
-    with pytest.raises(ValueError):
-        s08a_repair.run([], manifest, max_attempts=0)
 
 
 def test_the_floor_is_not_claimed_for_an_analysis_that_does_not_read_svi():

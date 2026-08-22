@@ -3,7 +3,7 @@
 Four subcommands. ``sources`` lists what the source registry knows about. ``check``
 probes those sources live and reports whether each one actually answered, validating
 the parsed body rather than trusting the HTTP status code. ``run`` drives the pipeline
-in :mod:`beacon.pipeline` end to end for a prompt, printing the resolved frame, the
+end to end for a prompt, printing the resolved frame, the
 priority set, and everything the run decided about its own choices. ``manifest`` turns
 a written run record back into something a person can read.
 

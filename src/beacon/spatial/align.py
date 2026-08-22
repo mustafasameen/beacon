@@ -34,7 +34,7 @@ which one is right, which is why this one is recorded as ``kind=VALUE`` rather t
 of a hazard this pipeline does not implement, the way there genuinely is for a flood
 definition or a zonal statistic, so this is a gate rather than something recorded with
 alternatives. Every source this stage reconciles, and everything
-:mod:`beacon.stages.s03_acquire` fetches, is flood-specific regardless of what
+acquisition fetches, is flood-specific regardless of what
 :attr:`~beacon.contracts.Frame.hazard` actually asks for; neither stage read that field
 at all before :func:`_validate_hazard` was added, so a request naming a hazard this pipeline
 does not implement ran the flood pipeline anyway and labelled the result with whatever hazard
@@ -45,8 +45,8 @@ No fetching happens in this module
 ------------------------------------
 
 This stage used to fetch every source itself; it now consumes the payload dict
-:func:`beacon.stages.s03_acquire.run` returns, keyed by
-:data:`beacon.stages.s03_acquire.PAYLOAD_KEYS`. That split exists because reconciliation --
+acquisition returns, keyed by
+its payload keys. That split exists because reconciliation --
 everything this module still does -- is cheap
 (no network access, only in-memory geopandas/pandas work), while acquisition is not (a full
 fetch runs to several minutes, dominated by the flood-zone layer's paged, retry-heavy
@@ -102,7 +102,7 @@ ambiguous name raises, naming
 what was tried and, when ambiguous, every candidate found, rather than guessing. A county
 resolved this way carries no state plane zone -- this package maintains no lookup table mapping
 every US county to its own -- so its analysis CRS is instead estimated from the tract layer's
-own extent; see :func:`_record_analysis_crs_choice`. :mod:`beacon.stages.s03_acquire` depends on
+own extent; see :func:`_record_analysis_crs_choice`. Acquisition depends on
 this same resolution, and its own live lookups, before it decides what to fetch; both stages
 share this module's in-process cache (:data:`_LIVE_REGION_CACHE`) so the same region is never
 looked up twice over the network in one run.
@@ -238,7 +238,7 @@ _ELEVATION_COLUMN_UNIT_SUFFIX: dict[str, str] = {
 
 #: The five choices this stage records, and the only valid keys for ``overrides`` on :func:`run`
 #: and :func:`_align`. Kept as one public set rather than scattered per-function constants so a
-#: caller (in particular ``beacon.pipeline``, building the per-configuration ``overrides`` dict
+#: caller building the per-configuration ``overrides`` dict
 #: MEASURE needs) has one place to check a name against.
 OVERRIDABLE_CHOICES: frozenset[str] = frozenset(
     {
@@ -308,7 +308,7 @@ def run(
     if missing:
         raise ValueError(
             f"{STAGE}: payloads is missing {missing}; expected one entry per "
-            "beacon.stages.s03_acquire.PAYLOAD_KEYS. This stage does no fetching of its own "
+            "the payload keys acquisition returns. This does no fetching of its own "
             "(see the module docstring); a missing payload here means ACQUIRE did not run, or "
             "produced a payload dict under different names than ALIGN expects."
         )
@@ -332,7 +332,7 @@ def _validate_hazard(hazard: str) -> str:
     ``hazard`` is, by the time it reaches this function, a canonical routing token from
     :data:`beacon.contracts.HAZARD_VOCABULARY` -- FRAME's tool schema constrains it to
     that vocabulary and normalises it to lowercase before a :class:`~beacon.contracts.
-    Frame` is ever built (see :mod:`beacon.stages.s02_frame`), and the CLI's ``--no-agent``
+    Frame` is ever built, and the CLI's ``--no-agent``
     fallback does the same. This function still checks it against :data:`SUPPORTED_HAZARDS`
     by plain equality rather than trusting that upstream constraint, because
     ``HAZARD_VOCABULARY`` is deliberately wider than ``SUPPORTED_HAZARDS`` -- it is every
@@ -344,7 +344,7 @@ def _validate_hazard(hazard: str) -> str:
     contract is that only ``hazard`` routes, so a person reading a refusal here can trust
     that nothing in the free text talked the pipeline into running anyway.
 
-    Neither this stage nor :mod:`beacon.stages.s03_acquire` reads ``frame.hazard`` anywhere
+    Neither this nor acquisition reads ``frame.hazard`` anywhere
     else: every source fetched and every choice recorded in this module is flood-specific
     regardless of what the frame asked for. Before this function existed, a request naming
     earthquake, hurricane or wildfire in a supported county ran the flood pipeline anyway and

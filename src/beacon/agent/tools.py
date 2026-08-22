@@ -239,7 +239,7 @@ def make_resolve_region_tool(
 
     ``resolved_names``, when given, is a set this tool's handler adds the canonical
     :attr:`~beacon.spatial.align.Region.name` to on every successful call. It is how
-    :mod:`beacon.stages.s02_frame` tracks, across one FRAME run, every name this tool has
+    Tracked across a run: every name this tool has
     actually vouched for, so its own ``submit_frame`` handler can reject a ``region`` the
     model composed itself rather than one this tool returned -- see that module for the
     enforcement. ``None``, the default, disables that bookkeeping for a caller (this file's

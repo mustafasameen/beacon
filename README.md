@@ -164,11 +164,6 @@ it ranks follows from what was asked: census tracts, hospitals, schools, shelter
 | **Compute the geography, never describe it** | Size, true edge-to-edge distance, the topological predicates, and which candidates are nearest to each target are operators the analysis calls, not statements it writes. Asked to describe a spatial pattern without computing one, a language model produces a fluent and invented answer; these return numbers instead |
 | **Check independently** | A critic reads the run record and the outputs rather than the reasoning that produced them, and reports what it finds — including choices the analysis never read, and ties that the priority-set cutoff split arbitrarily |
 
-`beacon.pipeline` wires the same analysis as a fixed sequence and passes its own tests. It is
-a reference point: the same question answered without an agent choosing the path. It is not the
-entry point -- `beacon run` and both UIs drive the agent, and nothing under `beacon.agent`
-imports it.
-
 ## Data
 
 Every source is fetched live at run time from an open API. A cached copy is a fallback for when an
@@ -210,8 +205,6 @@ src/beacon/
   ui/              a conversational view (Chainlit) and a run view (Streamlit)
   manifest.py      the run record: every fetch attempted, every choice made,
                    and the alternatives each choice did not take
-  stages/          the fixed-sequence reference implementation
-  pipeline.py      wires those stages by hand, start to finish
   probe.py         endpoint liveness, shared by `beacon check` and the script
   errors.py        the exception hierarchy; the system fails closed
   cli.py           command-line entry point

@@ -54,8 +54,10 @@ def test_the_audit_finds_the_call_sites_it_is_meant_to_check():
     """Check the checker: an audit that silently matches nothing always passes."""
     found = list(_functions_with_fetch_calls())
 
-    assert len(found) >= 5, f"expected the real call sites, found {len(found)}"
-    assert any("s03_acquire" in str(p) for p, _, _ in found)
+    assert len(found) >= 2, f"expected the real call sites, found {len(found)}"
+    assert any("toolbelt" in str(p) for p, _, _ in found), (
+        "the agent's own fetch path must be among the audited call sites"
+    )
 
 
 @pytest.mark.parametrize(
