@@ -212,6 +212,48 @@ def who_it_serves(units, selected_column, group_columns, population_column=None)
     return out
 
 
+def joined_well(frame, columns):
+    """Report how much of a join actually landed, and refuse a join that matched nothing.
+
+    A join that matches nothing does not raise. It returns the right number of rows with the
+    joined columns full of nulls, every later step runs cleanly, and the answer is computed from
+    an empty column. Distilled from controlled agent runs elsewhere, this is described as the
+    classic "it ran fine" disaster, and a wrong CRS or a wrong predicate is usually the cause.
+
+    Call it on the frame straight after any join, naming the columns that came from the right
+    side. Returns the coverage of each -- the share of rows that got a value. A column that is
+    entirely empty raises, because there is no reading of that which is a result.
+    """
+    missing = [c for c in columns if c not in frame.columns]
+    if missing:
+        raise ValueError(
+            "no column(s) %s on the joined frame; got: %s" % (missing, list(frame.columns))
+        )
+    if len(frame) == 0:
+        raise ValueError("the joined frame has no rows at all, so nothing matched.")
+
+    coverage = {}
+    empty = []
+    for column in columns:
+        filled = int(frame[column].notna().sum())
+        coverage[column] = {
+            "matched": filled,
+            "of": int(len(frame)),
+            "coverage": round(filled / len(frame), 4),
+        }
+        if filled == 0:
+            empty.append(column)
+
+    if empty:
+        raise ValueError(
+            "the join matched nothing for %s -- every row is empty. The frame still has its "
+            "rows, so everything after this would run cleanly on no data. Check that both "
+            "sides share a coordinate reference system and that the key or predicate is the "
+            "one you meant." % (", ".join(repr(c) for c in empty),)
+        )
+    return coverage
+
+
 def spatial_pattern(units, selected_column=None, selected=None):
     """Compute where the chosen units actually are. Returns numbers, not a description.
 
@@ -232,8 +274,12 @@ def spatial_pattern(units, selected_column=None, selected=None):
     * ``pieces`` -- how many contiguous groups the chosen units form once dissolved. Twelve
       touching units are a corridor to stage around; twelve scattered ones are twelve problems.
     * ``touching`` -- how many chosen units share a boundary with another chosen unit.
-    * ``nearest_km_mean`` / ``_max`` -- distance from each chosen unit to the nearest other
-      chosen one. A unit far from any other is a different problem from one with neighbours.
+    * ``gap_km_mean`` / ``gap_km_max`` -- true edge-to-edge distance from each chosen unit to
+      the nearest other chosen one. Zero when they touch, which is the honest answer and is not
+      what a centroid comparison gives.
+    * ``centre_km_mean`` -- centre-to-centre distance to the nearest other chosen unit. Reported
+      alongside because "how spread out are they" and "how far apart are they" are different
+      questions and answering one with the other overstates isolation.
     * ``spread_km`` -- the greatest distance between any two chosen units.
     * ``offset_km`` and ``bearing`` -- how far the chosen units' centre sits from the centre of
       all units, and in which direction. This is what "concentrated in the north-east" means
@@ -280,17 +326,30 @@ def spatial_pattern(units, selected_column=None, selected=None):
             if others.touches(geom).any() or others.intersects(geom).any():
                 touching += 1
 
+    # True geometry-to-geometry distance, not distance between centroids. Two adjacent
+    # polygons are zero apart; their centroids are not, and reporting the centroid separation
+    # as "distance to the nearest one" overstates how isolated everything is. Both are useful
+    # and they answer different questions, so both are returned under their own names.
     centres = picked.geometry.centroid
     if len(picked) > 1:
+        import geopandas as _gpd
+
+        edges = _gpd.GeoDataFrame(geometry=picked.geometry.reset_index(drop=True))
+        joined = _gpd.sjoin_nearest(
+            edges, edges, how="left", distance_col="__d", exclusive=True
+        )
+        nearest = joined.groupby(level=0)["__d"].min().to_numpy()
+
         coords = _np.column_stack([centres.x.to_numpy(), centres.y.to_numpy()])
         diff = coords[:, None, :] - coords[None, :, :]
-        dist = _np.sqrt((diff ** 2).sum(-1))
-        _np.fill_diagonal(dist, _np.inf)
-        nearest = dist.min(axis=1)
-        _np.fill_diagonal(dist, 0.0)
-        spread = float(dist.max())
+        centre_dist = _np.sqrt((diff ** 2).sum(-1))
+        _np.fill_diagonal(centre_dist, _np.inf)
+        centre_nearest = centre_dist.min(axis=1)
+        _np.fill_diagonal(centre_dist, 0.0)
+        spread = float(centre_dist.max())
     else:
         nearest = _np.array([float("nan")])
+        centre_nearest = _np.array([float("nan")])
         spread = 0.0
 
     all_centre = work.geometry.union_all().centroid if hasattr(work.geometry, "union_all") \
@@ -309,10 +368,14 @@ def spatial_pattern(units, selected_column=None, selected=None):
         "units_total": int(len(work)),
         "pieces": int(pieces),
         "touching": int(touching),
-        "nearest_km_mean": None if _np.isnan(nearest).all() else round(
+        # Edge to edge: how far you would actually travel between them. Zero for neighbours.
+        "gap_km_mean": None if _np.isnan(nearest).all() else round(
             float(_np.nanmean(nearest)) / 1000, 3),
-        "nearest_km_max": None if _np.isnan(nearest).all() else round(
+        "gap_km_max": None if _np.isnan(nearest).all() else round(
             float(_np.nanmax(nearest)) / 1000, 3),
+        # Centre to centre: how far apart they sit, which is what "spread out" means.
+        "centre_km_mean": None if _np.isnan(centre_nearest).all() else round(
+            float(_np.nanmean(centre_nearest)) / 1000, 3),
         "spread_km": round(spread / 1000, 3),
         "offset_km": round(offset / 1000, 3),
         "bearing": bearing if offset > 0 else "centred",

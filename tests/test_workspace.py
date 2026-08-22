@@ -802,12 +802,18 @@ def test_a_corridor_and_a_scattered_set_are_told_apart_by_computed_numbers(tmp_p
     corridor, scattered = json.loads(lines["corridor"]), json.loads(lines["scattered"])
 
     assert corridor["pieces"] == 1 and corridor["touching"] == 4
-    assert corridor["nearest_km_mean"] == 1.0 and corridor["spread_km"] == 3.0
-    assert corridor["bearing"] == "south"
+    # They touch, so the true gap is zero. A centroid comparison would say 1 km and overstate
+    # how separated they are -- the two are reported apart for exactly that reason.
+    assert corridor["gap_km_mean"] == 0.0
+    assert corridor["centre_km_mean"] == 1.0
+    assert corridor["spread_km"] == 3.0 and corridor["bearing"] == "south"
 
     assert scattered["pieces"] == 4 and scattered["touching"] == 0
-    assert scattered["nearest_km_mean"] == 3.0 and scattered["spread_km"] == 5.0
-    assert scattered["bearing"] == "centred"
+    # Corners of a 5x4 km grid: the nearest edge-to-edge gap is the 2 km vertical one, not the
+    # 3 km centre-to-centre distance.
+    assert scattered["gap_km_mean"] == 2.0
+    assert scattered["centre_km_mean"] == 3.0
+    assert scattered["spread_km"] == 5.0 and scattered["bearing"] == "centred"
 
 
 def test_a_selection_that_does_not_exist_is_refused_rather_than_described(tmp_path):
@@ -878,3 +884,42 @@ def test_comparing_a_selection_to_itself_is_refused(tmp_path):
         )
     assert not result.ok
     assert "no comparison to make" in result.stderr
+
+
+def test_a_join_that_matched_nothing_is_refused_not_carried_forward(tmp_path):
+    """The classic "it ran fine" disaster: the frame keeps its rows, the joined column is all
+    null, every later step runs cleanly, and the answer is computed from nothing."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("cells", _grid())
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws\n"
+            "cells = beacon_ws.load('cells')\n"
+            "cells['from_the_other_side'] = None\n"
+            "beacon_ws.joined_well(cells, ['from_the_other_side'])\n"
+        )
+
+    assert not result.ok
+    assert "matched nothing" in result.stderr
+    assert "coordinate reference system" in result.stderr
+
+
+def test_a_partial_join_is_reported_rather_than_refused(tmp_path):
+    """A source genuinely lacking data for some units is an ordinary outcome. The number is
+    what a reader needs; refusing it would fail runs that are merely thin."""
+    grid = _grid()
+    grid["value"] = [1.0 if i % 2 == 0 else None for i in range(len(grid))]
+
+    workspace = Workspace(tmp_path)
+    workspace.stage("cells", grid)
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws, json\n"
+            "cells = beacon_ws.load('cells')\n"
+            "print(json.dumps(beacon_ws.joined_well(cells, ['value'])))\n"
+        )
+
+    assert result.ok, result.stderr
+    reported = json.loads(result.stdout.strip())["value"]
+    assert reported["matched"] == 10 and reported["of"] == 20
+    assert reported["coverage"] == 0.5

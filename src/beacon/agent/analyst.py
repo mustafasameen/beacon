@@ -251,6 +251,12 @@ tract level those margins are often wider than the gap between two tracts. Use i
 one place is worse than another on survey data. If it returns False, say the two cannot be \
 separated by this data -- that is a finding, not a failure.
 
+beacon_ws.joined_well(frame, ['col_a', 'col_b']) after any join, naming the columns that came \
+from the other side. A join that matches nothing does not raise: it returns the right number of \
+rows with those columns empty, everything after it runs cleanly, and the answer is computed from \
+nothing. Usually the cause is two layers in different coordinate systems. This returns the \
+coverage of each column and refuses outright when one is entirely empty.
+
 beacon_ws.who_it_serves(units, selected_column, group_columns) reports each group's share of what \
 you selected against its share everywhere else. Run it on your own answer before delivering it. \
 A ratio above one means a group is overrepresented in what you chose, which for a flood priority \
