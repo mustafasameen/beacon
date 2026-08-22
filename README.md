@@ -141,7 +141,8 @@ least half.
 
 ![BEACON architecture](docs/figure1-architecture.svg)
 
-The agent holds nine tools; the five that define how it works are drawn above. Alongside them its sandbox carries a set of spatial operators it calls from its own code. It reads a source's
+The agent holds nine tools; the five that define how it works are drawn above. Alongside them its
+sandbox carries a set of spatial operators it calls from its own code. It reads a source's
 handbook before spending a call on it, records each judgement call with the alternatives it
 rejected, runs its own code in a sandbox that the fetched data enters and the model's context
 does not, and draws the figures that answer the question rather than a fixed set chosen for it.
