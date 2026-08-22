@@ -212,6 +212,122 @@ def who_it_serves(units, selected_column, group_columns, population_column=None)
     return out
 
 
+def metric(frame, operation="distance"):
+    """Return the frame in a projected CRS where ``operation`` is meaningful.
+
+    Area, length, distance and buffer are all meaningless in degrees, and computing them anyway
+    returns a plausible number rather than an error. This raises when the layer declares no CRS
+    at all, estimates an appropriate UTM zone from the layer's own extent when it is geographic,
+    and rejects Web Mercator for area specifically -- it is conformal, so areas inflate with
+    latitude and the result looks entirely reasonable.
+
+    Reprojection is the single most expensive thing to get wrong here, so use this rather than
+    picking an EPSG code yourself.
+    """
+    from beacon.spatial.crs import ensure_metric
+
+    return ensure_metric(frame, operation)
+
+
+def same_crs(left, right):
+    """Bring two layers into one coordinate system before combining them.
+
+    Overlaying layers in different systems produces an empty or nonsensical result rather than
+    an error, which is the failure :func:`joined_well` exists to catch after the fact. This
+    prevents it. Returns both layers, reprojected.
+    """
+    from beacon.spatial.crs import ensure_shared_crs
+
+    return ensure_shared_crs(left, right)
+
+
+def measure(frame, what):
+    """Attribute-level geometry: the size of each unit on its own.
+
+    ``what`` is "area_km2", "length_km" or "perimeter_km". Returns a Series aligned to the frame.
+
+    Length matters because a unit of analysis is not always a polygon -- a road segment has a
+    length and no meaningful area, and reporting its area instead is a category error rather
+    than an approximation. The frame is projected first, so the number is in real units.
+    """
+    if what not in ("area_km2", "length_km", "perimeter_km"):
+        raise ValueError(
+            "what must be 'area_km2', 'length_km' or 'perimeter_km'. Got %r." % (what,)
+        )
+    work = metric(frame, "area" if what == "area_km2" else "length")
+    if what == "area_km2":
+        return work.geometry.area / 1_000_000
+    if what == "length_km":
+        return work.geometry.length / 1000
+    return work.geometry.boundary.length / 1000
+
+
+def relates(left, right, how):
+    """Topological relation between two layers: which of ``left`` relates to any of ``right``.
+
+    ``how`` is "contains", "within", "intersects", "touches" or "crosses". Returns a boolean
+    Series aligned to ``left``.
+
+    These are different questions and are easy to swap by accident. "Contains" asks whether the
+    left geometry wholly encloses a right one; "within" is its mirror; "intersects" is true for
+    any overlap at all including a shared edge; "touches" is true only when they share a
+    boundary and no interior. A shelter inside a flood zone and a shelter on its edge are
+    different situations, and only the predicate distinguishes them.
+
+    Both layers are brought into one CRS first, because a predicate evaluated across two
+    coordinate systems returns all-False rather than an error.
+    """
+    valid = ("contains", "within", "intersects", "touches", "crosses")
+    if how not in valid:
+        raise ValueError("how must be one of %s. Got %r." % (", ".join(valid), how))
+
+    left_aligned, right_aligned = same_crs(left, right)
+    combined = right_aligned.geometry.union_all() if hasattr(
+        right_aligned.geometry, "union_all") else right_aligned.geometry.unary_union
+    return getattr(left_aligned.geometry, how)(combined)
+
+
+def nearest_to(targets, candidates, target_id=None, candidate_id=None, k=1):
+    """For each target, which candidates are nearest, and how far -- computed, not guessed.
+
+    This is the comparative question operational work actually asks: which shelters serve the
+    worst-hit neighbourhoods, which hospitals cover the exposed facilities, which of these is
+    closest to that. Answering it needs a distance computed for every pair and then compared,
+    which is exactly the kind of multi-step comparison a language model will otherwise assert
+    from the look of a map.
+
+    Distances are true geometry-to-geometry in metres, converted to kilometres, in a projected
+    CRS. ``k`` is how many nearest candidates to return per target. Returns a DataFrame with one
+    row per target-candidate pair, ordered by target then distance.
+    """
+    import geopandas as _gpd
+    import pandas as _pd
+
+    if k < 1:
+        raise ValueError("k must be at least 1; asking for the nearest zero of anything is not "
+                         "a question.")
+
+    left, right = same_crs(targets, candidates)
+    left = metric(left, "distance")
+    right = right.to_crs(left.crs)
+
+    left_key = target_id or (left.columns[0] if len(left.columns) else "target")
+    right_key = candidate_id or (right.columns[0] if len(right.columns) else "candidate")
+
+    rows = []
+    for _, target in left.iterrows():
+        distances = right.geometry.distance(target.geometry)
+        order = distances.nsmallest(min(k, len(right)))
+        for position, (index, metres) in enumerate(order.items(), start=1):
+            rows.append({
+                "target": target.get(left_key, index),
+                "candidate": right.loc[index].get(right_key, index),
+                "rank": position,
+                "km": round(float(metres) / 1000, 4),
+            })
+    return _pd.DataFrame(rows)
+
+
 def joined_well(frame, columns):
     """Report how much of a join actually landed, and refuse a join that matched nothing.
 

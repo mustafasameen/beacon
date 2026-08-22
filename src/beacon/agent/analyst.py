@@ -251,6 +251,24 @@ tract level those margins are often wider than the gap between two tracts. Use i
 one place is worse than another on survey data. If it returns False, say the two cannot be \
 separated by this data -- that is a finding, not a failure.
 
+beacon_ws.metric(frame, 'area') or 'distance' or 'length' before any geometry arithmetic, and \
+beacon_ws.same_crs(a, b) before combining two layers. Do not pick an EPSG code yourself: these \
+refuse a layer with no CRS, estimate the right UTM zone from the layer's own extent, and reject \
+Web Mercator for area, where the number would look reasonable and be wrong.
+
+beacon_ws.measure(frame, 'area_km2' | 'length_km' | 'perimeter_km') for the size of each unit. \
+Use length for road segments -- reporting a road's area is a category error, not an \
+approximation.
+
+beacon_ws.relates(left, right, 'within' | 'contains' | 'intersects' | 'touches' | 'crosses') \
+for topology. These are different questions: a shelter inside a flood zone and one on its \
+boundary are different situations, and only the predicate tells them apart.
+
+beacon_ws.nearest_to(targets, candidates, k=...) for the comparative question -- which \
+candidates are nearest to each target, with true distances. This is what "which shelters serve \
+the worst-hit neighbourhoods" needs, and it is a comparison across every pair rather than \
+something to judge from a map.
+
 beacon_ws.joined_well(frame, ['col_a', 'col_b']) after any join, naming the columns that came \
 from the other side. A join that matches nothing does not raise: it returns the right number of \
 rows with those columns empty, everything after it runs cleanly, and the answer is computed from \

@@ -923,3 +923,106 @@ def test_a_partial_join_is_reported_rather_than_refused(tmp_path):
     reported = json.loads(result.stdout.strip())["value"]
     assert reported["matched"] == 10 and reported["of"] == 20
     assert reported["coverage"] == 0.5
+
+
+# --------------------------------------------------------------------------------------
+# The rest of the spatial operator set: size, topology, and the comparative question
+# --------------------------------------------------------------------------------------
+
+UTM = "EPSG:32617"
+
+
+def _zone_and_shelters():
+    from shapely.geometry import LineString, Point, box
+
+    zone = gpd.GeoDataFrame({"id": ["z"]}, geometry=[box(0, 0, 2000, 2000)], crs=UTM)
+    shelters = gpd.GeoDataFrame(
+        {"name": ["inside", "edge", "far"]},
+        geometry=[Point(1000, 1000), Point(2000, 1000), Point(9000, 1000)], crs=UTM,
+    )
+    road = gpd.GeoDataFrame(
+        {"name": ["main"]}, geometry=[LineString([(0, 0), (3000, 4000)])], crs=UTM
+    )
+    return zone, shelters, road
+
+
+def _with_zone(tmp_path, body):
+    workspace = Workspace(tmp_path)
+    zone, shelters, road = _zone_and_shelters()
+    for name, layer in (("zone", zone), ("shelters", shelters), ("road", road)):
+        workspace.stage(name, layer)
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        return sandbox.run(
+            "import beacon_ws, json\n"
+            "zone, shelters, road = (beacon_ws.load(n) for n in ('zone','shelters','road'))\n"
+            + body
+        )
+
+
+def test_a_line_is_measured_by_length_and_a_polygon_by_area(tmp_path):
+    """A road segment has a length and no meaningful area. Reporting its area is a category
+    error rather than an approximation, and units of analysis here include road segments."""
+    result = _with_zone(tmp_path, (
+        "print(round(float(beacon_ws.measure(zone, 'area_km2').iloc[0]), 3))\n"
+        "print(round(float(beacon_ws.measure(road, 'length_km').iloc[0]), 3))\n"
+    ))
+    assert result.ok, result.stderr
+    area, length = result.stdout.split()
+    assert float(area) == 4.0        # a 2 km square
+    assert float(length) == 5.0      # a 3-4-5 triangle
+
+
+def test_web_mercator_is_refused_for_area(tmp_path):
+    """It is conformal, so area inflates with latitude and the number looks entirely
+    reasonable. This is the guard that catches it, reached from the agent's own code."""
+    workspace = Workspace(tmp_path)
+    zone, _, _ = _zone_and_shelters()
+    workspace.stage("zone", zone.to_crs("EPSG:3857"))
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws\n"
+            "beacon_ws.measure(beacon_ws.load('zone'), 'area_km2')\n"
+        )
+    assert not result.ok
+    assert "conformal" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("how", "expected"),
+    [
+        ("within", {"inside": True, "edge": False, "far": False}),
+        ("touches", {"inside": False, "edge": True, "far": False}),
+        ("intersects", {"inside": True, "edge": True, "far": False}),
+    ],
+)
+def test_the_predicates_separate_inside_from_on_the_edge(tmp_path, how, expected):
+    """A shelter inside a flood zone and a shelter on its boundary are different situations,
+    and only the predicate distinguishes them. These are easy to swap by accident."""
+    result = _with_zone(tmp_path, (
+        f"print(json.dumps(dict(zip(shelters['name'], "
+        f"map(bool, beacon_ws.relates(shelters, zone, '{how}'))))))\n"
+    ))
+    assert result.ok, result.stderr
+    assert json.loads(result.stdout.strip()) == expected
+
+
+def test_the_comparative_question_is_computed_for_every_candidate(tmp_path):
+    """"Which of these is nearest to that" needs a distance per pair and then a comparison --
+    the multi-step shape a model otherwise asserts from the look of a map. It is also the
+    question operational work actually asks: which shelters serve the worst-hit areas."""
+    result = _with_zone(tmp_path, (
+        "n = beacon_ws.nearest_to(zone, shelters, target_id='id', candidate_id='name', k=3)\n"
+        "print(json.dumps([[r.candidate, r['rank'], r.km] for _, r in n.iterrows()]))\n"
+    ))
+    assert result.ok, result.stderr
+
+    ranked = json.loads(result.stdout.strip())
+    assert [row[0] for row in ranked] == ["inside", "edge", "far"]
+    assert ranked[0][2] == 0.0                      # inside the polygon
+    assert ranked[2][2] == 7.0                      # 9 km out, from a boundary at 2 km
+
+
+def test_asking_for_the_nearest_none_is_refused(tmp_path):
+    result = _with_zone(tmp_path, "beacon_ws.nearest_to(zone, shelters, k=0)\n")
+    assert not result.ok
+    assert "at least 1" in result.stderr
