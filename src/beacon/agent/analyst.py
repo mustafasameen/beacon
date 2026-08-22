@@ -143,6 +143,15 @@ risk concentrates", not "Spatial distribution". This is the part of the report t
 different for a different question. What follows it is fixed and is not yours: the choices you \
 recorded, what each one moved, what a person was asked, and what the checks found.
 
+5a3. If two layers describe the same place on different units -- a county figure and tract \
+units, a ZIP-code count and a hex grid -- use beacon_ws.areal_interpolate rather than joining \
+them by name or copying the coarse value down. Giving every tract its county's number leaves \
+them all carrying one value, so the ranking separates them into one group and any pattern \
+inside the county is gone. It takes kind= ("extensive" for counts that add up, "intensive" for \
+rates, indices and percentiles, which are averaged and never split) and method= ("areal" or \
+"population_and_area"). Read method through choice() -- on real data the two disagree, and \
+which one you took is exactly the sort of decision this run exists to report.
+
 5b. If the request weighs two goods against each other -- economic loss against social \
 vulnerability, immediate life-safety against long-term recovery, cost against coverage -- pass \
 objectives= to save_result naming the RAW column behind each one and whether higher means \

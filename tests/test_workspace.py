@@ -650,3 +650,110 @@ def test_a_number_with_no_description_is_refused(tmp_path):
 
     assert not result.ok
     assert "say what the number is" in result.stderr
+
+
+# --------------------------------------------------------------------------------------
+# Moving a value between polygons that do not line up
+# --------------------------------------------------------------------------------------
+
+
+def _county_and_tracts():
+    """One county worth 100, split into two equal-area tracts with 90% of people in the west."""
+    from shapely.geometry import box
+
+    county = gpd.GeoDataFrame(
+        {"county": ["A"], "loss": [100.0]}, geometry=[box(0, 0, 2, 1)], crs="EPSG:3857"
+    )
+    tracts = gpd.GeoDataFrame(
+        {"GEOID": ["west", "east"], "pop": [900.0, 100.0]},
+        geometry=[box(0, 0, 1, 1), box(1, 0, 2, 1)], crs="EPSG:3857",
+    )
+    return county, tracts
+
+
+def _run(tmp_path, body: str):
+    workspace = Workspace(tmp_path)
+    county, tracts = _county_and_tracts()
+    workspace.stage("county", county)
+    workspace.stage("tracts", tracts)
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        return sandbox.run(
+            "import beacon_ws\n"
+            "county = beacon_ws.load('county')\n"
+            "tracts = beacon_ws.load('tracts')\n" + body
+        )
+
+
+def test_area_weighting_and_population_weighting_disagree_and_both_are_computed(tmp_path):
+    """The whole reason this is a recorded choice rather than a detail.
+
+    Equal areas, nine tenths of the people in one of them. Splitting by area sends half the loss
+    to each; following the population sends nine tenths west. Same data, same county.
+    """
+    result = _run(tmp_path, (
+        "for m in ('areal', 'population_and_area'):\n"
+        "    out = beacon_ws.areal_interpolate(county, tracts, 'loss', kind='extensive',\n"
+        "        method=m, weights=tracts, weight_column='pop')\n"
+        "    print(m, list(out['loss'].round(1)))\n"
+    ))
+
+    assert result.ok, result.stderr
+    assert "areal [50.0, 50.0]" in result.stdout
+    assert "population_and_area [90.0, 10.0]" in result.stdout
+
+
+def test_a_rate_is_averaged_and_never_split(tmp_path):
+    """Half a percentile is not a thing. Splitting an intensive value invents quantities."""
+    result = _run(tmp_path, (
+        "rate = county.copy(); rate['svi'] = 0.8\n"
+        "out = beacon_ws.areal_interpolate(rate, tracts, 'svi', kind='intensive', method='areal')\n"
+        "print(list(out['svi'].round(3)))\n"
+    ))
+
+    assert result.ok, result.stderr
+    assert "[0.8, 0.8]" in result.stdout
+
+
+def test_an_extensive_value_is_conserved_across_the_target(tmp_path):
+    """What went in comes out. A method that loses or invents totals is wrong however
+    plausible each individual number looks."""
+    result = _run(tmp_path, (
+        "out = beacon_ws.areal_interpolate(county, tracts, 'loss', kind='extensive',\n"
+        "    method='population_and_area', weights=tracts, weight_column='pop')\n"
+        "print('total', round(out['loss'].sum(), 6))\n"
+    ))
+
+    assert result.ok, result.stderr
+    assert "total 100.0" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("call", "expected"),
+    [
+        ("'loss', kind='counts', method='areal'", "kind must be"),
+        ("'loss', kind='extensive', method='magic'", "method must be"),
+        ("'loss', kind='extensive', method='population_and_area'", "needs weights="),
+        ("'not_a_column', kind='extensive', method='areal'", "no column"),
+    ],
+)
+def test_the_arguments_that_change_the_arithmetic_have_no_defaults(tmp_path, call, expected):
+    """Both kind and method silently produce a plausible number if guessed wrong, so neither
+    may be inferred. Same reason `units` and `direction` are required elsewhere."""
+    result = _run(
+        tmp_path,
+        f"beacon_ws.areal_interpolate(county, tracts, {call})\n",
+    )
+
+    assert not result.ok
+    assert expected in result.stderr
+
+
+def test_layers_that_do_not_overlap_are_refused_rather_than_returning_zeros(tmp_path):
+    """Zeros everywhere is a result. "These cover different places" is the actual problem."""
+    result = _run(tmp_path, (
+        "far = county.copy(); far['geometry'] = far.translate(1000, 1000)\n"
+        "beacon_ws.areal_interpolate(far, tracts, 'loss', kind='extensive', method='areal')\n"
+    ))
+
+    assert not result.ok
+    assert "do not overlap" in result.stderr

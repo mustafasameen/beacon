@@ -125,6 +125,125 @@ def choice(name, default=None):
     return current.get(name, default)
 
 
+def areal_interpolate(source, target, value_column, kind, method, weights=None,
+                      weight_column=None):
+    """Move a value from one set of polygons onto another that does not line up with it.
+
+    Public data arrives on whatever unit its publisher chose. A county rate, a ZIP-code count and
+    a tract index do not share boundaries, and joining them is not a lookup. Giving every tract
+    its county's value is the usual shortcut and it is wrong in a specific way: every tract in
+    the county then carries one number, so the ranking separates them into one group and any
+    within-county pattern is gone.
+
+    ``kind`` says what sort of quantity this is, and it changes the arithmetic completely.
+    There is no default because guessing it produces a plausible number either way:
+
+    * ``"extensive"`` -- a count or a total that adds up. Population, dollars of expected loss,
+      number of households. Split it between the pieces and sum.
+    * ``"intensive"`` -- a rate, a density, a percentile, an index. A vulnerability percentile,
+      a share unemployed. Never split these: a tract does not get a fraction of a percentile.
+      They are averaged, weighted by how much of each source lands in the target.
+
+    ``method`` is the choice worth recording, so read it through choice() and pass it here:
+
+    * ``"areal"`` -- split by overlapping area. Assumes the quantity is spread evenly inside the
+      source polygon, which for anything about people it is not.
+    * ``"population_and_area"`` -- weight by the population that actually falls in each piece,
+      taken from ``weights``/``weight_column``. Compared against address-level ground truth this
+      beat centroid assignment, population-weighted centroids, plain areal weighting and
+      geostatistical interpolation, and it is the simplest of the accurate ones.
+
+    ``weights`` is a finer polygon layer carrying ``weight_column`` -- census tracts with a
+    population count is the usual one, and you have already fetched it. Required for
+    ``population_and_area``.
+
+    Returns ``target`` with one added column, ``value_column``, holding the interpolated value.
+    """
+    import geopandas as _gpd
+
+    if kind not in ("extensive", "intensive"):
+        raise ValueError(
+            "kind must be 'extensive' (a count that adds up: people, dollars, households) or "
+            "'intensive' (a rate, index or percentile, which is averaged and never split). "
+            "Got %r. There is no default because the wrong one still produces a number."
+            % (kind,)
+        )
+    if method not in ("areal", "population_and_area"):
+        raise ValueError(
+            "method must be 'areal' or 'population_and_area'. Got %r. Read it through "
+            "beacon_ws.choice() so the run can report what the other one would have given."
+            % (method,)
+        )
+    if value_column not in source.columns:
+        raise ValueError(
+            "no column %r on the source layer; got: %s" % (value_column, list(source.columns))
+        )
+    if method == "population_and_area":
+        if weights is None or not weight_column:
+            raise ValueError(
+                "population_and_area needs weights= (a finer polygon layer, usually tracts) and "
+                "weight_column= (the population count on it). Without them there is nothing to "
+                "weight by, and the result would be plain areal weighting under another name."
+            )
+        if weight_column not in weights.columns:
+            raise ValueError(
+                "no column %r on the weights layer; got: %s"
+                % (weight_column, list(weights.columns))
+            )
+
+    # Areas and overlaps are meaningless in degrees, so everything is compared in the target's
+    # CRS if it is projected, and otherwise in an equal-area projection chosen for the data.
+    work_crs = target.crs
+    if work_crs is None or work_crs.is_geographic:
+        work_crs = target.estimate_utm_crs()
+    src = source.to_crs(work_crs).copy()
+    tgt = target.to_crs(work_crs).copy()
+
+    src["__sid"] = range(len(src))
+    tgt["__tid"] = range(len(tgt))
+
+    pieces = _gpd.overlay(
+        src[["__sid", value_column, "geometry"]], tgt[["__tid", "geometry"]], how="intersection"
+    )
+    if pieces.empty:
+        raise ValueError(
+            "the two layers do not overlap at all once projected. Check they cover the same "
+            "place before interpolating between them."
+        )
+    pieces["__w"] = pieces.geometry.area
+
+    if method == "population_and_area":
+        wts = weights.to_crs(work_crs)[[weight_column, "geometry"]].copy()
+        wts["__warea"] = wts.geometry.area
+        fine = _gpd.overlay(pieces, wts, how="intersection")
+        # A weight polygon straddling a piece contributes the share of itself that landed there.
+        fine["__w"] = fine[weight_column] * (fine.geometry.area / fine["__warea"])
+        pieces = fine.groupby(["__sid", "__tid"], as_index=False).agg(
+            {"__w": "sum", value_column: "first"}
+        )
+        if pieces["__w"].sum() == 0:
+            raise ValueError(
+                "every weight came out zero, so this would silently become areal weighting. "
+                "Check %r actually holds a population count." % (weight_column,)
+            )
+
+    if kind == "extensive":
+        # Each source polygon hands out its value in proportion to where its weight went.
+        totals = pieces.groupby("__sid")["__w"].transform("sum")
+        pieces["__share"] = pieces[value_column] * (pieces["__w"] / totals.replace(0, 1))
+        out = pieces.groupby("__tid")["__share"].sum()
+    else:
+        # A weighted mean. Splitting a rate between pieces would invent quantities that do not
+        # exist -- half a percentile is not a thing.
+        pieces["__num"] = pieces[value_column] * pieces["__w"]
+        grouped = pieces.groupby("__tid")[["__num", "__w"]].sum()
+        out = grouped["__num"] / grouped["__w"].replace(0, 1)
+
+    result = target.copy()
+    result[value_column] = result.reset_index(drop=True).index.map(out).astype(float)
+    return result
+
+
 def save_number(value, what, headline="__unset__", sections="__unset__"):
     """Hand back an answer that is one number, not a ranked set of places.
 
