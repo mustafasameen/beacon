@@ -99,7 +99,14 @@ run` and the two UIs need a model key -- `beacon sources` and `beacon check` do 
 beacon sources          # what data sources are registered
 beacon check            # probe every source for liveness
 beacon run "assess flood risk to hospitals in Harris County, Texas"
+beacon run "which census tracts in Sonoma County, California are most exposed to wildfire"
+beacon failures runs/   # read run transcripts back and report what fails across them
 ```
+
+The hazard and the county come from the request. Any US county resolves live against the Census
+Bureau's own boundary tables. There is no hazard-to-source routing table: the agent lists the
+registered sources, reads what each one covers, and decides which to fetch -- so a hazard is
+supported when a source for it is registered, not when a branch is added for it.
 
 ## Running the chat UI
 
