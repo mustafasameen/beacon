@@ -45,12 +45,12 @@ to a person.
 The deliverable is therefore not a single map. It is a result under each competing definition,
 the core that survives all of them, and a plain statement of what was decided by whom.
 
-An answer is an ordered set of places or assets — tracts, hospitals, road segments — because that
-is what the sweep compares between configurations. When the question weighs two goods against
-each other, the result also carries the raw quantities behind the score, and the system computes
-the units no weighting can dismiss and the curve showing where the answer changes as the balance
-moves. Answers that are not a set of units at all — a route, a boundary, a per-phase table — are
-work in progress rather than a property of the agent.
+Most answers are an ordered set of places or assets — tracts, hospitals, road segments. A
+question that asks for a quantity gets one instead, recomputed under the same alternatives as any
+ranking. When the question weighs two goods against each other, the result also carries the raw
+quantities behind the score, and the system computes the units no weighting can dismiss and the
+curve showing where the answer changes as the balance moves. A route, a boundary or a per-phase
+table are not yet answer shapes it can return.
 
 ## Install
 
@@ -180,7 +180,7 @@ Two rules are enforced in code rather than by reviewers.
 **Bodies are validated, not status codes.** Several public endpoints answer an unauthenticated or
 malformed request with HTTP 200 and an HTML error page. Four of the endpoints registered here
 behave that way. A check that reads only the status code records all four as successes and the
-pipeline then computes on nothing, so every fetch asserts that the parsed body is the type the
+run then computes on nothing, so every fetch asserts that the parsed body is the type the
 source promised.
 
 **Metric operations require a metric frame.** Area, length, distance and buffer are meaningless in
