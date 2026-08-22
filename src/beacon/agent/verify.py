@@ -27,6 +27,8 @@ from __future__ import annotations
 import json
 import re
 
+import numpy as np
+
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -354,7 +356,18 @@ def verify(
 
     design = [combo for combo, _ in usable]
     selections = [r.top_k(k) for _, r in usable]
-    matrix, units = s07_measure.membership_matrix(selections)
+    # What "the answer moved" means depends on what kind of answer it is. For a ranked set it
+    # is which units are in the priority set; for a single number it is the number itself. Both
+    # go through the same exact decomposition -- it takes a universes-by-columns matrix and does
+    # not care what the columns represent -- but building the matrix from set membership when
+    # the answer is one number gives a column that never varies, and every choice would be
+    # reported as having had no effect. A silent zero is indistinguishable from robustness.
+    values = [r.value for _, r in usable]
+    if values and all(v is not None for v in values):
+        matrix = np.asarray(values, dtype=float).reshape(-1, 1)
+        units = ["(the answer)"]
+    else:
+        matrix, units = s07_measure.membership_matrix(selections)
     effects = s07_measure.exact_sobol_indices(design, matrix, sweep.factor_names)
 
     floor = ASSUMED_FLOOR if noise_floor is None else noise_floor

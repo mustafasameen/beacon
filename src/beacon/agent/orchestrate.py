@@ -574,6 +574,25 @@ def _unit_word(run: FullRun) -> str:
     return str(result_meta_of(run).get("units") or "units").strip()
 
 
+def _answers_with_a_number(run: FullRun) -> bool:
+    """Whether this run answered with one quantity rather than a ranked set of places."""
+    return str(result_meta_of(run).get("kind", "ranking")) == "number"
+
+
+def _result_line(run: FullRun) -> str:
+    """The one-line statement of what was produced, in the shape the answer actually has."""
+    meta = result_meta_of(run)
+    steps = f"in {run.analyst.steps} agent step(s)."
+    if _answers_with_a_number(run):
+        value = meta.get("value")
+        rendered = f"{value:,.4g}" if isinstance(value, (int, float)) else str(value)
+        return f"**Result.** {rendered} {meta.get('what', '')}".rstrip() + f", {steps}"
+    return (
+        f"**Result.** {len(run.analyst.ranking)} {_unit_word(run)} ranked by "
+        f"{meta.get('what', 'score')}, {steps}"
+    )
+
+
 def _report(run: FullRun) -> str:
     """A plain-language account of what the agent did and what the grading found."""
     v = run.verified
@@ -586,9 +605,7 @@ def _report(run: FullRun) -> str:
         if result_meta_of(run).get("headline")
         else "",
         "",
-        f"**Result.** {len(run.analyst.ranking)} {_unit_word(run)} ranked by "
-        f"{result_meta_of(run).get('what', 'score')}, in "
-        f"{run.analyst.steps} agent step(s).",
+        _result_line(run),
         "",
     ]
 
@@ -677,11 +694,27 @@ def _report(run: FullRun) -> str:
         "",
         f"Across {v.configurations} configuration(s) of the agent's own alternatives:",
         "",
-        f"- {len(v.robust_core)} unit(s) appear in every one",
-        f"- {len(v.selected_at_least(0.9))} appear in at least 90%",
-        f"- {len(v.selected_at_least(0.5))} appear in at least half",
-        f"- {len(v.units_seen)} appear at all",
     ]
+    if _answers_with_a_number(run):
+        # Membership counts describe a priority set. A single quantity has a range instead, and
+        # printing "0 units appear in every one" for it would be true and meaningless.
+        produced = [r.value for r in run.sweep.results if r.ok and r.value is not None]
+        if produced:
+            lines += [
+                f"- the answer ranged from **{min(produced):,.4g}** to **{max(produced):,.4g}**",
+                f"- it was **{result_meta_of(run).get('value'):,.4g}** under the "
+                "configuration delivered above",
+            ]
+        else:
+            lines.append("- no configuration produced a usable number")
+    else:
+        lines += [
+            f"- {len(v.robust_core)} unit(s) appear in every one",
+            f"- {len(v.selected_at_least(0.9))} appear in at least 90%",
+            f"- {len(v.selected_at_least(0.5))} appear in at least half",
+            f"- {len(v.units_seen)} appear at all",
+        ]
+    lines += []
     if v.failed_configurations:
         lines.append(f"- {v.failed_configurations} configuration(s) could not be computed")
     # An output that was expected and not produced has to be said, not left to be noticed by its

@@ -121,6 +121,14 @@ until egress"), and units the plain plural word for what you scored ("hospitals"
 tracts", "road segments"), because a bare number called "score" over rows called "FACILITY_ID" \
 tells a reader nothing. Computing a result \
 and not saving it means the run produced nothing.
+5c. If the question asks for a quantity rather than a list of places, answer with \
+beacon_ws.save_number(value, what) instead of save_result. "How many hospitals are in the \
+floodplain", "what share of expected loss falls on the poorest fifth", "how many people are over \
+thirty minutes from a shelter" -- each of those is a number, and returning a ranking answers a \
+question nobody asked. Everything else is the same: record your choices, read them through \
+choice(), and the number gets recomputed under every alternative so the run can say how much \
+each decision moved it.
+
 5a. Read every discretionary value through beacon_ws.choice("name", default) rather than writing \
 it as a literal, and use the same name you pass to record_choice. Weights, thresholds, which \
 column to use, how to treat missing values: all of these go through choice(). This matters more \

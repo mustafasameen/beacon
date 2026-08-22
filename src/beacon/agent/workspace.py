@@ -125,6 +125,73 @@ def choice(name, default=None):
     return current.get(name, default)
 
 
+def save_number(value, what, headline="__unset__", sections="__unset__"):
+    """Hand back an answer that is one number, not a ranked set of places.
+
+    Some questions do not have a priority list as their answer. "How many hospitals sit inside
+    the 100-year floodplain", "what share of the county's expected annual loss falls on the most
+    deprived fifth", "how many people are more than thirty minutes from a shelter" -- each of
+    those is a quantity, and answering it with a ranking answers a question nobody asked.
+
+    ``what`` says what the number IS, including its units: "hospitals inside the 100-year
+    floodplain", "share of expected annual loss", "people over thirty minutes from a shelter".
+    A bare number is not an answer.
+
+    The rest of the run is unchanged. The number is recomputed under every alternative you
+    recorded, exactly as a ranking would be, and how far it moves is what the choice cost. Read
+    every discretionary value through beacon_ws.choice() as you would for any other analysis.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "save_number takes a single number. Got %r. If your answer is a set of places, use "
+            "save_result instead; if it is a table, it is not a number." % (value,)
+        )
+    if number != number or number in (float("inf"), float("-inf")):
+        raise ValueError(
+            "the answer is %r, which is not a usable number. A computation that produced NaN or "
+            "an infinity has gone wrong upstream -- find out why rather than reporting it."
+            % (value,)
+        )
+    if not str(what).strip():
+        raise ValueError(
+            "say what the number is, with its units: 'hospitals inside the floodplain', not "
+            "'count'. A bare number tells a reader nothing."
+        )
+
+    if headline == "__unset__":
+        headline = ""
+    if sections == "__unset__":
+        sections = None
+
+    # Written into the same file a ranking uses, one row, so everything that reads a result
+    # keeps working. What tells the two apart is `kind` in the metadata, and the parts of the
+    # run that only make sense for a set of places read that before assuming one.
+    import pandas as _pd
+
+    _pd.DataFrame({"unit": ["(the answer)"], "score": [number]}).to_csv(
+        os.path.join(_HERE, "result.csv"), index=False
+    )
+    with open(os.path.join(_HERE, "result_meta.json"), "w") as handle:
+        json.dump(
+            {
+                "kind": "number",
+                "unit_column": None,
+                "score_column": None,
+                "what": what,
+                "units": "",
+                "value": number,
+                "geometry_from": None,
+                "headline": str(headline).strip(),
+                "sections": sections,
+                "objectives": None,
+            },
+            handle,
+        )
+    return number
+
+
 def save_result(frame, unit_column, score_column, what, units, geometry_from="__unset__",
                 headline="__unset__", objectives="__unset__", sections="__unset__"):
     """Hand back the result this run produced, whatever its unit of analysis is.
@@ -372,6 +439,7 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
     with open(os.path.join(_HERE, "result_meta.json"), "w") as handle:
         json.dump(
             {
+                "kind": "ranking",
                 "unit_column": unit_column,
                 "score_column": score_column,
                 "what": what,

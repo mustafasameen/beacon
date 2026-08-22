@@ -476,3 +476,64 @@ def test_an_uncomputable_alternative_is_never_silently_settled():
 
     routed = {d.choice: d for d in run.decisions}["weighting"]
     assert routed.route == "ask"
+
+
+# --------------------------------------------------------------------------------------
+# An answer that is a quantity
+# --------------------------------------------------------------------------------------
+
+
+def _number_sweep(factor_names, design, values) -> Sweep:
+    """A sweep whose analysis answered with one number per configuration."""
+    import pandas as pd
+
+    results = [
+        ReplayResult(
+            assignment=dict(zip(factor_names, combo)),
+            ranking=pd.DataFrame({"unit": ["(the answer)"], "score": [v]}),
+            ok=True,
+            value=float(v),
+        )
+        for combo, v in zip(design, values)
+    ]
+    return Sweep(
+        factor_names=list(factor_names), design=[list(d) for d in design], results=results
+    )
+
+
+def test_a_choice_that_moves_a_quantity_is_measured_rather_than_reported_as_zero():
+    """This is the whole reason the decomposition dispatches on the kind of answer.
+
+    Every configuration of a quantity answer holds the same single unit, so building the matrix
+    from set membership gives a column that never varies and every choice comes back at 0.000 --
+    which reads as perfect robustness and is really the measurement not being taken.
+    """
+    choice = _choice("threshold", 0.5, [0.2, 0.8], kind=ChoiceKind.TECHNICAL)
+    sweep = _number_sweep(["threshold"], [[0.2], [0.5], [0.8]], [40.0, 25.0, 10.0])
+
+    run = verify(sweep=sweep, manifest=_manifest(choice), k=1, ranking=_ranking([25]))
+
+    effect = {e.choice: e for e in run.sensitivity.effects}["threshold"]
+    assert effect.total_effect > 0.9, "a choice that triples the answer must not read as inert"
+
+
+def test_a_quantity_that_never_moves_is_still_reported_as_not_moving():
+    """Check the checker: the dispatch must not manufacture an effect where there is none."""
+    choice = _choice("threshold", 0.5, [0.2, 0.8], kind=ChoiceKind.TECHNICAL)
+    sweep = _number_sweep(["threshold"], [[0.2], [0.5], [0.8]], [25.0, 25.0, 25.0])
+
+    run = verify(sweep=sweep, manifest=_manifest(choice), k=1, ranking=_ranking([25]))
+
+    effect = {e.choice: e for e in run.sensitivity.effects}["threshold"]
+    assert effect.total_effect == 0.0
+
+
+def test_a_ranking_sweep_is_unaffected_by_the_quantity_path():
+    """The dispatch triggers only when every configuration reported a number."""
+    choice = _choice("weighting", "equal", ["loss-first"], kind=ChoiceKind.TECHNICAL)
+    sweep = _sweep(["weighting"], [["equal"], ["loss-first"]], [["a", "b"], ["a", "c"]])
+
+    run = verify(sweep=sweep, manifest=_manifest(choice), k=2, ranking=_ranking([2, 1]))
+
+    assert run.units_seen, "the set path must still populate the units it saw"
+    assert {e.choice for e in run.sensitivity.effects} == {"weighting"}

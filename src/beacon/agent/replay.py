@@ -58,6 +58,10 @@ class ReplayResult:
     ok: bool
     stderr: str = ""
     seconds: float = 0.0
+    #: Set when the analysis answered with a single number rather than a ranked set. The
+    #: replay is identical either way; what differs is how far apart two answers are, which
+    #: has no meaning across kinds and so is dispatched on this.
+    value: float | None = None
 
     def top_k(self, k: int) -> list[str]:
         """The k highest-scoring unit identifiers, or an empty list for a failed replay."""
@@ -132,6 +136,7 @@ def replay_once(
         )
     try:
         ranking = workspace.read_result()
+        answer_value = workspace.result_meta().get("value")
     except (FileNotFoundError, ValueError) as exc:
         return ReplayResult(
             assignment=assignment,
@@ -141,7 +146,8 @@ def replay_once(
             seconds=result.seconds,
         )
     return ReplayResult(
-        assignment=assignment, ranking=ranking, ok=True, seconds=result.seconds
+        assignment=assignment, ranking=ranking, ok=True, seconds=result.seconds,
+        value=None if answer_value is None else float(answer_value),
     )
 
 

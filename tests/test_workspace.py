@@ -570,3 +570,83 @@ def test_a_heading_body_pair_is_accepted_as_well_as_a_dict(tmp_path):
 
     assert result.ok, result.stderr
     assert workspace.result_meta()["sections"][0]["heading"] == "Where the risk sits"
+
+
+# --------------------------------------------------------------------------------------
+# An answer that is a quantity, not a list of places
+# --------------------------------------------------------------------------------------
+
+
+def test_a_question_asking_for_a_quantity_is_answered_with_one(tmp_path):
+    """Returning a ranking for "how many hospitals are in the floodplain" answers a different
+    question. The unit column and the score column are not optional in save_result for good
+    reasons, and neither exists for a quantity."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    code = (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "threshold = beacon_ws.choice('svi_threshold', 0.5)\n"
+        "beacon_ws.save_number(int((t['svi'] > threshold).sum()),\n"
+        "    'tracts above the vulnerability threshold')\n"
+    )
+    workspace.write_choices({"svi_threshold": 0.5})
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(code)
+
+    assert result.ok, result.stderr
+    meta = workspace.result_meta()
+    assert meta["kind"] == "number"
+    assert meta["value"] == 2.0
+    assert meta["what"] == "tracts above the vulnerability threshold"
+    # Still readable by everything that reads a result, so nothing downstream has to special-case
+    # its existence -- only its meaning.
+    assert len(workspace.read_result()) == 1
+
+
+def test_a_ranking_still_declares_itself_a_ranking(tmp_path):
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws\n"
+            "t = beacon_ws.load('tracts')\n"
+            "beacon_ws.save_result(t, 'GEOID', 'svi', 'a score', 'tracts')\n"
+        )
+
+    assert result.ok, result.stderr
+    assert workspace.result_meta()["kind"] == "ranking"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("'not a number'", "takes a single number"),
+        ("float('nan')", "not a usable number"),
+        ("float('inf')", "not a usable number"),
+    ],
+)
+def test_an_answer_that_is_not_a_usable_number_is_refused(tmp_path, value, expected):
+    """A NaN answer is a computation that went wrong upstream, not a result to report."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts())
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws\n"
+            f"beacon_ws.save_number({value}, 'a count')\n"
+        )
+
+    assert not result.ok
+    assert expected in result.stderr
+
+
+def test_a_number_with_no_description_is_refused(tmp_path):
+    workspace = Workspace(tmp_path)
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run("import beacon_ws\nbeacon_ws.save_number(42, '')\n")
+
+    assert not result.ok
+    assert "say what the number is" in result.stderr
