@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 
 from beacon.manifest import ChoiceKind, Manifest, Settlement
-from beacon.stages.contracts import Frame, Ranking, State
+from beacon.contracts import Frame, Ranking, State
 from beacon.stages.s06_analyze import (
     ECONOMIC_LOSS_COL,
     ELEVATION_PREFIX,

@@ -2,8 +2,8 @@
 
 Nothing here does I/O. Building a :class:`Question` and describing its cost are pure
 functions of a :class:`~beacon.manifest.Choice`, a
-:class:`~beacon.stages.contracts.Decision`, and an optional
-:class:`~beacon.stages.contracts.Sensitivity`, so they can be tested without a console or
+:class:`~beacon.contracts.Decision`, and an optional
+:class:`~beacon.contracts.Sensitivity`, so they can be tested without a console or
 a terminal.
 """
 
@@ -14,7 +14,7 @@ from typing import Any
 
 from beacon.analysis.tradeoff import SweepPoint
 from beacon.manifest import Choice, ChoiceKind, Settlement
-from beacon.stages.contracts import Decision, Sensitivity
+from beacon.contracts import Decision, Sensitivity
 
 _KIND_LABEL: dict[ChoiceKind, str] = {
     ChoiceKind.VALUE: "value-laden",

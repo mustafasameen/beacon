@@ -18,7 +18,7 @@ import pandas as pd
 
 from beacon.manifest import ChoiceKind, Manifest
 from beacon.spatial.crs import GEOGRAPHIC_EPSG, MERCATOR_EPSG, describe_crs
-from beacon.stages.contracts import Analysis, Finding, Sensitivity, State
+from beacon.contracts import Analysis, Finding, Sensitivity, State
 
 #: This stage's name, recorded on every finding it produces.
 STAGE = "s08_critic"

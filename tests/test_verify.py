@@ -340,7 +340,7 @@ def test_a_screened_sweep_says_so_rather_than_implying_a_complete_product():
     without either mattering alone would not have been seen.
     """
     from beacon.agent.verify import VerifiedRun
-    from beacon.stages.contracts import Sensitivity
+    from beacon.contracts import Sensitivity
 
     run = VerifiedRun(
         sensitivity=Sensitivity(noise_floor=0.5),

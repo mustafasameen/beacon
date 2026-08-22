@@ -36,7 +36,7 @@ index built from a single input.
 Where the robust core, its converse, and the trade-off summary are reported
 ------------------------------------------------------------------------------
 
-:class:`~beacon.stages.contracts.Analysis` has exactly two fields: ``rankings`` and
+:class:`~beacon.contracts.Analysis` has exactly two fields: ``rankings`` and
 ``robust_core``. Two further results this stage is asked to produce, the units that appear in
 exactly one definition's top-k and the invariant/contested/switch-point summary of the
 social-vulnerability-versus-economic-loss trade-off, have no field of their own on that
@@ -61,7 +61,7 @@ with a bare ``KeyError`` that names the symptom and not the cause.
 ``top_k`` is accepted as an optional keyword argument with a module default rather than a
 required positional parameter, because the runner wires stages together by matching parameter
 names to types available in its context dictionary (see the module docstring of
-``beacon.stages.contracts``), and no stage upstream of ANALYZE produces a bare ``int`` for it
+``beacon.contracts``), and no stage upstream of ANALYZE produces a bare ``int`` for it
 to supply. Leaving it a defaulted keyword preserves ``run(state, frame, manifest) -> Analysis``
 as the contract signature the runner expects, while still letting a caller, including a test,
 choose a different budget.
@@ -71,10 +71,10 @@ Overriding a recorded choice
 
 ``overrides`` maps a choice name -- one of :data:`OVERRIDABLE_CHOICES` -- to a level to force
 instead of this module's own default, exactly parallel to the same parameter on
-:func:`beacon.stages.s04_align.run`. This is what lets :mod:`beacon.stages.s07_measure` vary
+:func:`beacon.spatial.align.run`. This is what lets :mod:`beacon.measure.sensitivity` vary
 one of this stage's own recorded choices and measure how far the priority set moves: it calls
 this stage once per configuration, forcing a different level each time, against the same
-already-built :class:`~beacon.stages.contracts.State`. ``top_k`` is itself one of the four
+already-built :class:`~beacon.contracts.State`. ``top_k`` is itself one of the four
 overridable choices; when ``overrides`` carries a ``"top_k"`` entry it takes precedence over
 the ``top_k`` parameter, which continues to supply the un-overridden default the way
 ``DEFAULT_NORMALIZATION``, ``DEFAULT_EXPOSURE_COMBINER`` and ``DEFAULT_STAKEHOLDER_WEIGHTS`` do
@@ -93,7 +93,7 @@ import pandas as pd
 
 from beacon.analysis.tradeoff import stability, weight_sweep
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
-from beacon.stages.contracts import Analysis, Frame, Ranking, State
+from beacon.contracts import Analysis, Frame, Ranking, State
 
 __all__ = [
     "MissingColumnError",
@@ -279,7 +279,7 @@ def _check_unique_ids(ids: pd.Index) -> None:
 def _validate_overrides(overrides: dict[str, Any] | None) -> dict[str, Any]:
     """Check every key in ``overrides`` names a choice this stage actually records.
 
-    Mirrors :func:`beacon.stages.s04_align._validate_overrides` for the same reason: an
+    Mirrors :func:`beacon.spatial.align._validate_overrides` for the same reason: an
     override naming a choice this stage does not record is an error, not something to ignore,
     because silently accepting an unrecognised key would let a sensitivity run appear to vary a
     choice it never actually touched.
@@ -411,7 +411,7 @@ def _economic_loss_first(work: pd.DataFrame) -> pd.Series:
 
     Nothing is combined here, so there is nothing to put on a common scale: raw
     dollars rank identically to any monotonic rescaling of them, and reporting the
-    dollar figure directly in :attr:`~beacon.stages.contracts.Ranking.scores` is more
+    dollar figure directly in :attr:`~beacon.contracts.Ranking.scores` is more
     directly meaningful to a reader than an abstract index built from a single input.
     """
     return work[ECONOMIC_LOSS_COL].astype(float)
@@ -545,7 +545,7 @@ def run(
 
     See the module docstring for the four definitions, why each column is normalized
     before being combined, and where the robust core's converse and the trade-off
-    summary are reported given that :class:`~beacon.stages.contracts.Analysis` carries
+    summary are reported given that :class:`~beacon.contracts.Analysis` carries
     only ``rankings`` and ``robust_core``. See its "Overriding a recorded choice" section for
     ``overrides``.
 

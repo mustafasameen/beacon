@@ -23,8 +23,9 @@ from shapely.geometry import box
 
 from beacon.errors import AcquisitionError
 from beacon.manifest import ChoiceKind, Fetch, Manifest
-from beacon.stages import s03_acquire, s04_align, s05_state, s06_analyze
-from beacon.stages.contracts import Frame
+from beacon.spatial import align as s04_align
+from beacon.stages import s03_acquire, s05_state, s06_analyze
+from beacon.contracts import Frame
 
 LON0, LAT0 = -95.40, 29.70
 CELL = 0.01

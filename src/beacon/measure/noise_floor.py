@@ -58,7 +58,7 @@ import requests
 from beacon.errors import BeaconError
 from beacon.manifest import Fetch, Manifest
 from beacon.sources.cdc_svi import SocialVulnerabilityIndex
-from beacon.stages.s07_measure import jaccard_shift
+from beacon.measure.sensitivity import jaccard_shift
 
 #: Attempts _get makes before giving up. Chosen against this specific host, which the standalone
 #: experiment that preceded this module found intermittently fails DNS resolution outright rather
@@ -441,7 +441,7 @@ def measure_floor(
     Fetches the tract-level SVI frame for ``region_fips``, verifies it against the two-part
     validity gate described in this module's docstring, then draws ``draws`` resamples and
     reports the distribution of how far each one's top-``k`` set moves from the unperturbed
-    baseline, measured as the Jaccard shift :func:`beacon.stages.s07_measure.jaccard_shift`
+    baseline, measured as the Jaccard shift :func:`beacon.measure.sensitivity.jaccard_shift`
     defines.
 
     The returned mapping carries the shift distribution (``floor``, the median shift and the

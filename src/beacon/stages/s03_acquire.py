@@ -11,7 +11,7 @@ Fail closed. If a required source does not arrive, the run does not continue wit
 silently substituted; see :func:`_require_payload`.
 
 This stage also refuses to run for a hazard it does not implement. Every source listed above is
-flood-specific; :func:`beacon.stages.s04_align._validate_hazard` is called before any fetch
+flood-specific; :func:`beacon.spatial.align._validate_hazard` is called before any fetch
 begins, so a request naming a different hazard fails immediately instead of quietly running the
 flood pipeline and labelling the result with whatever hazard was actually asked for.
 
@@ -50,8 +50,8 @@ from beacon.errors import AcquisitionError
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
 from beacon.sources import get
 from beacon.sources.base import Source
-from beacon.stages import s04_align
-from beacon.stages.contracts import Frame
+from beacon.spatial import align as s04_align
+from beacon.contracts import Frame
 
 STAGE = "s03_acquire"
 
@@ -93,13 +93,13 @@ def run(frame: Frame, manifest: Manifest) -> dict[str, Any]:
     """Fetch every source this run needs, once, and return the raw payloads keyed by name.
 
     ``frame.hazard`` is validated first, against
-    :data:`beacon.stages.s04_align.SUPPORTED_HAZARDS`, through ``s04_align``'s own
+    :data:`beacon.spatial.align.SUPPORTED_HAZARDS`, through ``s04_align``'s own
     ``_validate_hazard``: this pipeline only implements flood end to end today, and every
     source fetched below is flood-specific regardless of what the frame asks for, so a request
     naming an unsupported or unspecified hazard raises here, before any network access, rather
     than fetching a flood analysis and mislabelling it.
 
-    ``frame.region`` is resolved against :data:`beacon.stages.s04_align.REGIONS`, and, for any
+    ``frame.region`` is resolved against :data:`beacon.spatial.align.REGIONS`, and, for any
     county not seeded there, live against TIGERweb, through ``s04_align``'s own
     ``_resolve_region``: region resolution is owned by ALIGN (see that module's docstring), and
     this stage depends on it rather than keeping a second copy that could drift out of sync.

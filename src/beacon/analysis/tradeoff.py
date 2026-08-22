@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
-from beacon.stages.s07_measure import jaccard_shift
+from beacon.measure.sensitivity import jaccard_shift
 
 __all__ = [
     "SweepPoint",
@@ -264,7 +264,7 @@ def stability(sweep: list[SweepPoint]) -> dict[str, Any]:
     between the two objectives, these units do not move. The contested set is the rest of
     what was ever selected: the part a weight panel lets someone explore. The switch
     points are the weights at which the selected set actually changed, each reported with
-    its size measured by :func:`~beacon.stages.s07_measure.jaccard_shift` between the two
+    its size measured by :func:`~beacon.measure.sensitivity.jaccard_shift` between the two
     adjacent selections.
 
     A sweep can legitimately produce no switch points at all, when the two objectives are

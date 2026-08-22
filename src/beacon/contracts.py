@@ -80,10 +80,10 @@ class Definition:
 
 
 #: The tokens FRAME may emit into :attr:`Frame.hazard`. Deliberately WIDER than
-#: :data:`beacon.stages.s04_align.SUPPORTED_HAZARDS`, which is what the pipeline can actually
+#: :data:`beacon.spatial.align.SUPPORTED_HAZARDS`, which is what the pipeline can actually
 #: run end to end today -- this set is every hazard FRAME can *name*, not every hazard ALIGN
 #: and ACQUIRE can *analyse*. The gap between the two sets is exactly the gap
-#: :func:`beacon.stages.s04_align._validate_hazard` exists to catch: a hazard that is a
+#: :func:`beacon.spatial.align._validate_hazard` exists to catch: a hazard that is a
 #: legitimate reading of the request but that this pipeline does not implement should reach
 #: that guard as a plain, recognised token (for example ``"earthquake"``) and be refused
 #: there, honestly, rather than never reaching a comparable token at all.
@@ -107,8 +107,8 @@ class Frame:
 
     objective: str
     #: A canonical routing token from :data:`HAZARD_VOCABULARY`, and nothing else -- this is
-    #: what :func:`beacon.stages.s04_align._validate_hazard` compares by exact equality
-    #: against :data:`beacon.stages.s04_align.SUPPORTED_HAZARDS`. Free text describing what was
+    #: what :func:`beacon.spatial.align._validate_hazard` compares by exact equality
+    #: against :data:`beacon.spatial.align.SUPPORTED_HAZARDS`. Free text describing what was
     #: actually asked for belongs in :attr:`hazard_detail`, never here.
     hazard: str
     region: str

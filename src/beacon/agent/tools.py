@@ -27,7 +27,7 @@ from typing import Any, Callable
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
 from beacon.sandbox import ExecutionResult, ExecutionSandbox, run_with_repair
 from beacon.sources import registry as source_registry
-from beacon.stages import s04_align
+from beacon.spatial import align as s04_align
 
 
 class ToolError(Exception):
@@ -232,13 +232,13 @@ def make_resolve_region_tool(
     from memory. US counties are an open set of roughly 3,143, several sharing a name across
     different states, and a plausible-looking free-text guess risks resolving silently to the
     wrong one -- a failure worse than the loud one this tool's own resolver
-    (:func:`beacon.stages.s04_align.resolve_region`) produces when it cannot resolve something.
+    (:func:`beacon.spatial.align.resolve_region`) produces when it cannot resolve something.
     This tool never guesses on the caller's behalf: it delegates the actual resolution
     unchanged, and either hands back the one county that resolution found or raises with the
     reason it could not.
 
     ``resolved_names``, when given, is a set this tool's handler adds the canonical
-    :attr:`~beacon.stages.s04_align.Region.name` to on every successful call. It is how
+    :attr:`~beacon.spatial.align.Region.name` to on every successful call. It is how
     :mod:`beacon.stages.s02_frame` tracks, across one FRAME run, every name this tool has
     actually vouched for, so its own ``submit_frame`` handler can reject a ``region`` the
     model composed itself rather than one this tool returned -- see that module for the

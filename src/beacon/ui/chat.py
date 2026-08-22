@@ -572,8 +572,8 @@ def _make_answerer() -> Callable[[dict[str, Any]], Any]:
 def _present_gate_tradeoffs(full_run: Any) -> None:
     """Show the value-laden calls the sweep measured, rather than blocking on them.
 
-    These used to be asked, one modal question at a time, after the analysis was finished. Two
-    reasons that was wrong, and the second is measured rather than argued.
+    They are presented rather than asked, for two reasons, and the second is measured rather
+    than argued.
 
     A question this late cannot change how the work was done -- it can only change a number that
     already exists, which is exploration, not clarification. And Gulati et al. (arXiv:2605.07937)

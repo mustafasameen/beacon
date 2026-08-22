@@ -611,10 +611,9 @@ def test_staging_refuses_an_ambiguous_envelope_rather_than_guessing():
 def test_a_source_that_arrives_after_a_failure_is_marked_recovered(tmp_path):
     """A staged source must stop being reported as one that never arrived.
 
-    ``mark_recovered`` was called only by the old pipeline's acquire stage, so on the agent path
-    a failed attempt never cleared. An earthquake run retried ``fema_nri_tract`` with a corrected
-    field list, got 466 rows and 470 columns, computed its whole ranking from them, and still
-    shipped a blocking finding saying the source did not arrive.
+    Without ``mark_recovered`` on this path, a failed attempt never clears. A source retried
+    with a corrected field list can return its rows, have a whole ranking computed from them,
+    and still carry a blocking finding saying it never arrived.
     """
     workspace = Workspace(tmp_path)
     manifest = _manifest()

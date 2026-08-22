@@ -1,10 +1,10 @@
 """The loop: a goal in, a ranking out, with the agent composing its own analysis.
 
-This is the part that makes BEACON an agent rather than a pipeline with a language model bolted
-to the front. The eleven-stage sequence it replaces was a workflow a person wrote; the agent
-executed one step of it and the other ten ran regardless of anything it decided. Here the agent
-holds the tools and decides the order: which sources answer the request, what is actually in
-them, what code reduces them to a ranking, and what to do when that code fails.
+This is what makes BEACON an agent rather than a fixed sequence with a language model bolted to
+the front. The agent holds the tools and decides the order: which sources answer the request,
+what is actually in them, what code reduces them to a result, and what to do when that code
+fails. A workflow written in advance runs the same way whatever the model concludes, which means
+nothing the model concludes can change it.
 
 **What this module does not do is verify the result.** The critic, the sensitivity decomposition,
 the noise floor and the gate all run afterwards, against whatever came back, and they are
@@ -456,13 +456,12 @@ def _saves_the_answer(code: str) -> bool:
 def _unbound_choices(manifest: Manifest, code: str) -> list[Choice]:
     """Recorded choices with alternatives that the analysis code never reads.
 
-    Originally this enforced only *human*-settled choices, on the reasoning that a choice the
-    agent settled itself might describe an acquisition decision -- which source answered a
-    question, which substitution was made -- with no analysis variable to bind. That was too
-    generous. A Butte County wildfire run recorded ``wildfire_risk_metric`` with two real
-    alternatives, hard-coded ``'WFIR_EALT'`` instead of binding it, and shipped a sensitivity
-    analysis in which both reported effects were zero because every configuration re-ran
-    byte-identical code. One of those choices would have moved the top twenty by a tract.
+    Every recorded choice is enforced, not only the ones a person settled. Exempting the
+    agent's own choices is tempting -- some describe an acquisition decision, which source
+    answered a question, with no analysis variable to bind -- and it is too generous. A choice
+    recorded with two real alternatives and then hard-coded produces a sensitivity analysis in
+    which every configuration re-runs byte-identical code and every reported effect is zero,
+    which is indistinguishable from a decision that genuinely did not matter.
 
     The contract is now the plain reading of what recording a choice means: **if you say it could
     have gone differently, the code has to let it go differently.** A decision with no analysis

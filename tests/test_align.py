@@ -1,4 +1,4 @@
-"""Tests for ``beacon.stages.s04_align`` and ``beacon.stages.s05_state``.
+"""Tests for ``beacon.spatial.align`` and ``beacon.stages.s05_state``.
 
 Every test below except the ones marked ``@pytest.mark.network`` is offline: the tract, flood,
 SVI and NRI frames are small synthetic GeoDataFrames/DataFrames built in memory, and the
@@ -35,8 +35,9 @@ from shapely.geometry import box
 
 from beacon.errors import CRSError
 from beacon.manifest import ChoiceKind, Manifest, Settlement
-from beacon.stages import s03_acquire, s04_align, s05_state
-from beacon.stages.contracts import Frame, Layer
+from beacon.spatial import align as s04_align
+from beacon.stages import s03_acquire, s05_state
+from beacon.contracts import Frame, Layer
 
 RUN_NETWORK_TESTS = os.environ.get("BEACON_RUN_NETWORK_TESTS") == "1"
 
@@ -48,8 +49,8 @@ CELL = 0.01
 HARRIS_COUNTY_TRACT_COUNT = 1115
 
 #: Travis County, TX has 290 tracts and is not seeded in ``s04_align.REGIONS``; confirmed live
-#: in this module's own network test below, added for this task's generalisation beyond the two
-#: originally seeded counties. Its analysis CRS is estimated (see
+#: in this module's own network test below, and chosen because it is outside the two counties
+#: with hand-checked state planes. Its analysis CRS is estimated (see
 #: ``s04_align._record_analysis_crs_choice``) rather than looked up, and that estimate -- UTM
 #: zone 14N over this county's own real tract extent -- is deterministic for the same real-world
 #: geometry, so it is recorded here the same way ``HARRIS_COUNTY_TRACT_COUNT`` is.
@@ -437,7 +438,7 @@ def test_crs_guard_is_actually_invoked(tracts, flood, svi, nri, elevation_bytes,
     routes every reprojection through -- rather than merely happening to produce a correct
     result some other way, for instance by calling ``.to_crs`` directly."""
     with patch(
-        "beacon.stages.s04_align.ensure_shared_crs", wraps=s04_align.ensure_shared_crs
+        "beacon.spatial.align.ensure_shared_crs", wraps=s04_align.ensure_shared_crs
     ) as spy:
         s04_align._align(tracts, flood, svi, nri, elevation_bytes, manifest)
     assert spy.called
@@ -592,7 +593,7 @@ def test_live_align_and_state_travis_county() -> None:
     """The same full ACQUIRE -> ALIGN -> STATE path as
     ``test_live_align_and_state_harris_county``, but for Travis County, TX -- a real county not
     seeded in ``s04_align.REGIONS`` -- added for this task's generalisation of region resolution
-    beyond the two counties this stage originally supported.
+    beyond the two counties with hand-checked state planes.
 
     Unlike Harris and Miami-Dade, Travis County has no hand-picked state plane zone: its
     analysis CRS is estimated from its own tract layer's extent (see

@@ -35,7 +35,7 @@ of a hazard this pipeline does not implement, the way there genuinely is for a f
 definition or a zonal statistic, so this is a gate rather than something recorded with
 alternatives. Every source this stage reconciles, and everything
 :mod:`beacon.stages.s03_acquire` fetches, is flood-specific regardless of what
-:attr:`~beacon.stages.contracts.Frame.hazard` actually asks for; neither stage read that field
+:attr:`~beacon.contracts.Frame.hazard` actually asks for; neither stage read that field
 at all before :func:`_validate_hazard` was added, so a request naming a hazard this pipeline
 does not implement ran the flood pipeline anyway and labelled the result with whatever hazard
 was actually requested. Both stages' ``run`` call :func:`_validate_hazard` before doing
@@ -51,7 +51,7 @@ everything this module still does -- is cheap
 (no network access, only in-memory geopandas/pandas work), while acquisition is not (a full
 fetch runs to several minutes, dominated by the flood-zone layer's paged, retry-heavy
 request). Keeping them one stage made it impossible for the sensitivity stage
-(:mod:`beacon.stages.s07_measure`) to re-run reconciliation under an alternative choice
+(:mod:`beacon.measure.sensitivity`) to re-run reconciliation under an alternative choice
 without re-fetching everything first, which is what made MEASURE unaffordable to actually run.
 Splitting them means :func:`run` can be called many times against the same payloads under many
 different ``overrides`` and never touch the network again.
@@ -61,7 +61,7 @@ Overriding a recorded choice
 
 ``overrides`` (on both :func:`run` and :func:`_align`) maps a choice name -- one of
 :data:`OVERRIDABLE_CHOICES` -- to a level to force instead of this module's own default. This
-is what lets :mod:`beacon.stages.s07_measure` vary a recorded choice and measure how far the
+is what lets :mod:`beacon.measure.sensitivity` vary a recorded choice and measure how far the
 priority set moves: it calls this stage once per configuration in a Cartesian product of
 recorded choices, forcing a different level of one or more of them each time, against the same
 already-fetched payloads. A forced choice is still recorded as a :class:`~beacon.manifest.Choice`
@@ -84,14 +84,14 @@ computed. ``cache``, an optional dict a caller may pass to :func:`run` / :func:`
 those three sub-results be reused by key -- ``analysis_crs``/``flood_high_risk_definition`` for
 the overlay, ``analysis_crs`` for the reprojection, ``analysis_crs``/``zonal_statistic`` for the
 raster reduction -- rather than recomputed on every call. This is what makes running the
-Cartesian product in :mod:`beacon.stages.s07_measure` affordable at all: without it, the full
+Cartesian product in :mod:`beacon.measure.sensitivity` affordable at all: without it, the full
 product is a multi-day computation rather than a multi-minute one. Caching changes nothing
 about what gets recorded: every call still records the same :class:`~beacon.manifest.Choice`
 objects and the same notes it would without a cache, whether or not the expensive part of that
 call was actually reused. The default, ``cache=None``, disables caching entirely, which is what
 every offline test in ``tests/test_align.py`` and ``tests/test_acquire.py`` exercises.
 
-*Which county.* This stage resolves :attr:`~beacon.stages.contracts.Frame.region` to a state and
+*Which county.* This stage resolves :attr:`~beacon.contracts.Frame.region` to a state and
 county FIPS code, checking :data:`REGIONS` first: a small, hand-seeded registry of the two
 counties this pipeline has actually been run against, each carrying its own correct, locally
 conventional state plane zone (see :func:`_record_analysis_crs_choice`). Any other county is
@@ -121,7 +121,7 @@ import pygris
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
 from beacon.spatial.crs import EQUAL_AREA_EPSG, describe_crs, ensure_shared_crs
 from beacon.spatial.zonal import STATISTICS, zonal_stats
-from beacon.stages.contracts import Frame, Layer
+from beacon.contracts import Frame, Layer
 
 STAGE = "s04_align"
 
@@ -279,13 +279,13 @@ def run(
     module docstring. Calling this function twice with the same ``payloads`` and two different
     ``overrides`` dicts reconciles both times without fetching anything: that is the entire
     reason ACQUIRE and ALIGN are two stages rather than one, and it is what lets
-    :mod:`beacon.stages.s07_measure` vary these choices at a cost of milliseconds per
+    :mod:`beacon.measure.sensitivity` vary these choices at a cost of milliseconds per
     configuration instead of minutes. ``cache``, when given, additionally reuses this stage's
     own most expensive sub-results across calls that share the choices they depend on; see the
     module docstring's "Caching the reconciliation that does not depend on the override"
     section.
 
-    Returns one :class:`~beacon.stages.contracts.Layer` per theme, every one of them a vector
+    Returns one :class:`~beacon.contracts.Layer` per theme, every one of them a vector
     GeoDataFrame carrying the same tract geometry (one row per tract, in the resolved region's
     analysis CRS) so that every later stage can treat any layer's ``data`` as directly comparable
     to any other's without re-deriving a join.
@@ -330,8 +330,8 @@ def _validate_hazard(hazard: str) -> str:
     """Confirm ``frame.hazard`` names a hazard this pipeline actually implements, or raise.
 
     ``hazard`` is, by the time it reaches this function, a canonical routing token from
-    :data:`beacon.stages.contracts.HAZARD_VOCABULARY` -- FRAME's tool schema constrains it to
-    that vocabulary and normalises it to lowercase before a :class:`~beacon.stages.contracts.
+    :data:`beacon.contracts.HAZARD_VOCABULARY` -- FRAME's tool schema constrains it to
+    that vocabulary and normalises it to lowercase before a :class:`~beacon.contracts.
     Frame` is ever built (see :mod:`beacon.stages.s02_frame`), and the CLI's ``--no-agent``
     fallback does the same. This function still checks it against :data:`SUPPORTED_HAZARDS`
     by plain equality rather than trusting that upstream constraint, because
@@ -411,7 +411,7 @@ def resolve_region(text: str) -> Region:
     """The public entry point for resolving free-text region strings, wrapped by
     :func:`beacon.agent.tools.make_resolve_region_tool` as the ``resolve_region`` tool the
     FRAME stage's agent must call before it may put anything in
-    :attr:`~beacon.stages.contracts.Frame.region`.
+    :attr:`~beacon.contracts.Frame.region`.
 
     Delegates to :func:`_resolve_region` and changes nothing about its behaviour -- this
     function exists only to give that resolver a name a module outside this one may import,

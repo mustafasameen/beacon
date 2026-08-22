@@ -23,7 +23,7 @@ from typing import Any, Sequence
 
 from beacon import config
 from beacon.manifest import Manifest
-from beacon.stages.contracts import Analysis, Decision, Finding, Frame
+from beacon.contracts import Analysis, Decision, Finding, Frame
 
 # ------------------------------------------------------------------------------------
 # small shared helpers
@@ -252,9 +252,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     This drives :func:`beacon.agent.orchestrate.run_everything` -- the agent writes and executes
     its own analysis, the run is replayed under its own recorded alternatives, and the result is
-    graded against a measured noise floor. It used to drive the eleven-stage pipeline with the
-    model called only for framing, which meant the command shipped in this repository ran the
-    superseded system rather than the one the work is about.
+    graded against a measured noise floor.
 
     An API key is required. There is no offline path any more: the previous ``--no-agent`` flag
     substituted a hand-built frame so the pipeline could run without a model, and the agent has

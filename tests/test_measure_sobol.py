@@ -13,13 +13,13 @@ import numpy as np
 import pytest
 
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
-from beacon.stages.s07_measure import (
+from beacon.measure.sensitivity import (
     exact_sobol_indices,
     jaccard_shift,
     membership_matrix,
     noise_floor,
 )
-from beacon.stages import s07_measure
+from beacon.measure import sensitivity as s07_measure
 
 
 def _indices(fn, levels):

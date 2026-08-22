@@ -164,12 +164,10 @@ it ranks follows from what was asked: census tracts, hospitals, schools, shelter
 | **Compute the geography, never describe it** | Size, true edge-to-edge distance, the topological predicates, and which candidates are nearest to each target are operators the analysis calls, not statements it writes. Asked to describe a spatial pattern without computing one, a language model produces a fluent and invented answer; these return numbers instead |
 | **Check independently** | A critic reads the run record and the outputs rather than the reasoning that produced them, and reports what it finds — including choices the analysis never read, and ties that the priority-set cutoff split arbitrarily |
 
-The same analysis also exists as an eleven-stage deterministic pipeline. The stages live in
-`beacon.stages`, and the agent reuses several of them as tools -- region alignment, the exact
-variance decomposition, the critic and the routing gate. `beacon.pipeline` wires them as a fixed
-sequence and passes its own tests. It is kept as a reference to compare an agent-composed answer
-against: the same question, answered without an agent choosing the path. It is not the entry
-point -- `beacon run` and both UIs drive the agent.
+`beacon.pipeline` wires the same analysis as a fixed sequence and passes its own tests. It is
+a reference point: the same question answered without an agent choosing the path. It is not the
+entry point -- `beacon run` and both UIs drive the agent, and nothing under `beacon.agent`
+imports it.
 
 ## Data
 

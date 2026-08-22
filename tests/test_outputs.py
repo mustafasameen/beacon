@@ -1,7 +1,7 @@
 """Tests for the OUTPUTS stage, and for the small INPUTS and REPAIR stubs it ships beside.
 
 Everything here is offline and in memory: a small synthetic GeoDataFrame stands in for
-``state.units``, and a :class:`~beacon.stages.contracts.PrioritySet` is built by hand rather
+``state.units``, and a :class:`~beacon.contracts.PrioritySet` is built by hand rather
 than produced by a real pipeline run. Where the exact content of a file matters, the fixture
 is built so the expected content follows by hand from how it was constructed.
 """
@@ -17,7 +17,7 @@ from shapely.geometry import box
 
 from beacon.manifest import Choice, ChoiceKind, Fetch, Manifest, Settlement
 from beacon.stages import s01_inputs, s08a_repair, s10_outputs
-from beacon.stages.contracts import (
+from beacon.contracts import (
     Analysis,
     Decision,
     Effect,

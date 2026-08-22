@@ -28,7 +28,7 @@ route depends on the kind of choice as well as its magnitude.
 from __future__ import annotations
 
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
-from beacon.stages.contracts import Decision, Sensitivity
+from beacon.contracts import Decision, Sensitivity
 
 
 def route_choice(choice: Choice, sensitivity: Sensitivity) -> Decision:

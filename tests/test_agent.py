@@ -32,8 +32,9 @@ from beacon.agent.tools import (
 from beacon.manifest import ChoiceKind, Manifest, Settlement
 from beacon.sandbox import ExecutionSandbox
 from beacon.sources import registry as source_registry
-from beacon.stages import s02_frame, s04_align
-from beacon.stages.contracts import HAZARD_VOCABULARY, Request
+from beacon.spatial import align as s04_align
+from beacon.stages import s02_frame
+from beacon.contracts import HAZARD_VOCABULARY, Request
 
 # --------------------------------------------------------------------------------------
 # Fakes: a minimal stand-in for the SDK surface AgentRuntime actually calls.
@@ -1050,9 +1051,9 @@ def test_frame_accepts_hazard_in_any_case_and_normalises_it() -> None:
 
 
 def test_frame_accepts_other_with_hazard_detail_which_validate_hazard_then_refuses() -> None:
-    """"other" is a legitimate token in :data:`~beacon.stages.contracts.HAZARD_VOCABULARY` --
+    """"other" is a legitimate token in :data:`~beacon.contracts.HAZARD_VOCABULARY` --
     FRAME must accept it, carrying the hazard actually named in ``hazard_detail`` -- but it is
-    not in :data:`s04_align.SUPPORTED_HAZARDS <beacon.stages.s04_align.SUPPORTED_HAZARDS>`, so
+    not in :data:`s04_align.SUPPORTED_HAZARDS <beacon.spatial.align.SUPPORTED_HAZARDS>`, so
     the Frame it produces must still be refused downstream at ALIGN's own hazard gate. This is
     the vocabulary doing its job: a hazard this pipeline cannot run is named honestly rather
     than forced onto "flood" or any other listed token."""

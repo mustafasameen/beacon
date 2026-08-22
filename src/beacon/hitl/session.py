@@ -1,6 +1,6 @@
 """GATE's missing half: put every ``ask`` decision to a person, and record what happened.
 
-GATE (:mod:`beacon.stages.s09_gate`) already decides what to ask; this module is what
+GATE (:mod:`beacon.check.gate`) already decides what to ask; this module is what
 asks it. Without it, a value-laden or unmeasured choice is decided by whatever the agent
 had already written into ``taken``, and no one ever sees that it was a question at all.
 
@@ -32,7 +32,7 @@ from beacon.hitl.model import (
 )
 from beacon.hitl.present import print_question, print_summary
 from beacon.manifest import Choice, Manifest, Settlement
-from beacon.stages.contracts import Decision, PrioritySet, Sensitivity
+from beacon.contracts import Decision, PrioritySet, Sensitivity
 
 __all__ = ["run_hitl", "run_hitl_on_priority_set"]
 

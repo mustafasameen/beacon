@@ -13,7 +13,7 @@ what the agent surfaces in the first few seconds rather than in what it eventual
 Structured output, not scraped prose
 -------------------------------------
 
-The :class:`~beacon.stages.contracts.Frame` this stage returns is built from a dedicated
+The :class:`~beacon.contracts.Frame` this stage returns is built from a dedicated
 ``submit_frame`` tool call, not parsed out of the model's closing message. A JSON-schema tool
 input is validated the way every tool call in this loop is validated -- a call missing a
 required field, or with fewer than two definitions, is rejected with a message the model can
@@ -35,7 +35,7 @@ from beacon.agent.tools import (
     make_resolve_region_tool,
 )
 from beacon.manifest import Manifest
-from beacon.stages.contracts import HAZARD_VOCABULARY, Definition, Frame, Request
+from beacon.contracts import HAZARD_VOCABULARY, Definition, Frame, Request
 
 #: This stage's name as recorded on every :class:`~beacon.manifest.Choice` it makes.
 STAGE = "FRAME"
@@ -177,7 +177,7 @@ def _make_submit_frame_tool(
 
     ``resolved_region_names`` is the same set :func:`run` hands to
     :func:`~beacon.agent.tools.make_resolve_region_tool`, so it already holds every canonical
-    :attr:`~beacon.stages.s04_align.Region.name` the ``resolve_region`` tool has returned
+    :attr:`~beacon.spatial.align.Region.name` the ``resolve_region`` tool has returned
     earlier in this run by the time this handler checks ``region`` against it -- see that
     check below, which mirrors how this same handler already guards ``hazard`` against
     :data:`HAZARD_VOCABULARY`.

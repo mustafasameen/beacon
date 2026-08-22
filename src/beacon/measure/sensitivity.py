@@ -33,7 +33,7 @@ from typing import Any, Callable, Iterable, Sequence
 import numpy as np
 
 from beacon.manifest import Choice, Manifest
-from beacon.stages.contracts import Effect, Sensitivity
+from beacon.contracts import Effect, Sensitivity
 
 
 def jaccard_shift(a: Iterable[str], b: Iterable[str]) -> float:

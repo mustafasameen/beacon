@@ -185,7 +185,7 @@ def test_an_emptied_index_is_rebuilt_from_the_staged_files(tmp_path):
 
 
 def test_the_unit_of_analysis_is_a_parameter_not_a_census_tract(tmp_path):
-    """The system used to be able to answer exactly one question: rank census tracts.
+    """A signature naming the output freezes the task whatever the prompt allows.
 
     `save_ranking` required a GEOID, so a request about hospitals, road segments or shelters had
     nowhere to put its answer whatever the prompt said. Track A's own text asks for "flood risk

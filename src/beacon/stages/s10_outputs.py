@@ -23,7 +23,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from beacon.analysis.tradeoff import stability, weight_sweep  # noqa: E402
-from beacon.stages.contracts import (  # noqa: E402
+from beacon.contracts import (  # noqa: E402
     PrioritySet,
     Ranking,
     Sensitivity,
@@ -56,7 +56,7 @@ def _id_column(units: Any) -> str | None:
     ``GEOID`` is the convention the rest of this codebase uses for the tract identifier
     (``s05_state.py`` merges layers on it, ``s06_analyze.py`` keys its rankings on it). When
     it is missing, the caller falls back to the GeoDataFrame's own index, which is the same
-    fallback ``s06_analyze._unit_ids`` uses, so a :class:`~beacon.stages.contracts.State`
+    fallback ``s06_analyze._unit_ids`` uses, so a :class:`~beacon.contracts.State`
     built either way still produces a correct join here.
     """
     columns = getattr(units, "columns", None)

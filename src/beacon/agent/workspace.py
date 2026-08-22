@@ -761,12 +761,11 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
     person could take on the weighting maps to a selection that was actually computed. Without
     it the run reports one weighting and cannot say what a different one would have chosen.
 
-    The unit is a parameter and not a constant on purpose. This function used to be
-    ``save_ranking`` and required a GEOID, which meant the only answer the system could give was
-    a ranking of census tracts -- so a request about hospitals, road segments or shelters had
-    nowhere to put its answer, no matter what the prompt said. ``objectives`` widens the same
-    seam one step further: the answer shape was still one set of units carrying one scalar, so a
-    trade-off curve -- named twice in the challenge text -- had nowhere to go.
+    The unit is a parameter and not a constant on purpose. A signature that names the output --
+    requiring a census-tract GEOID, say -- freezes the task no matter what the prompt allows,
+    because a request about hospitals, road segments or shelters then has nowhere to put its
+    answer. ``objectives`` widens the same seam one step further: without it the answer shape is
+    one set of units carrying one scalar, and a trade-off curve has nowhere to go.
     """
     if unit_column not in frame.columns:
         raise ValueError(

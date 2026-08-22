@@ -19,13 +19,13 @@ from typing import Any
 
 from beacon.errors import CRSError
 from beacon.manifest import Manifest
-from beacon.stages.contracts import Layer, State
+from beacon.contracts import Layer, State
 
 STAGE = "s05_state"
 
 
 def run(layers: dict[str, Layer], manifest: Manifest) -> State:
-    """Assemble ``layers`` into a :class:`~beacon.stages.contracts.State`, or raise.
+    """Assemble ``layers`` into a :class:`~beacon.contracts.State`, or raise.
 
     Raises rather than returning a best-effort store, matching the fail-closed convention the
     rest of this package follows (see ``beacon.manifest``'s own module docstring): a store built

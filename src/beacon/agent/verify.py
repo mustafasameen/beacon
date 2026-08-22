@@ -36,9 +36,11 @@ from typing import Any
 from beacon.agent.replay import Sweep
 from beacon.hitl.model import Consequence
 from beacon.manifest import Choice, Manifest
-from beacon.stages.contracts import Finding
-from beacon.stages import s07_measure, s08_critic, s09_gate
-from beacon.stages.contracts import Decision, Sensitivity
+from beacon.contracts import Finding
+from beacon.check import critic as s08_critic
+from beacon.check import gate as s09_gate
+from beacon.measure import sensitivity as s07_measure
+from beacon.contracts import Decision, Sensitivity
 
 #: Used when no measured floor is supplied. Zero means every non-zero effect clears it, which
 #: overstates what has been shown; callers that can measure a floor should. It is not silently

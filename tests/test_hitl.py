@@ -29,7 +29,7 @@ from beacon.hitl import (
     run_hitl_on_priority_set,
 )
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
-from beacon.stages.contracts import Analysis, Decision, Frame, PrioritySet, Request, Sensitivity
+from beacon.contracts import Analysis, Decision, Frame, PrioritySet, Request, Sensitivity
 
 
 def _choice(
@@ -505,7 +505,7 @@ def test_a_value_choice_shows_its_cost_from_the_sensitivity(tmp_path):
     seeing both is right to distrust the panel.
     """
     from beacon.hitl.model import describe_cost
-    from beacon.stages.contracts import Effect, Sensitivity
+    from beacon.contracts import Effect, Sensitivity
 
     choice = Choice(
         stage="analyst",
@@ -534,7 +534,7 @@ def test_a_value_choice_shows_its_cost_from_the_sensitivity(tmp_path):
 def test_run_hitl_passes_consequences_through_to_the_question(tmp_path):
     """The consequence machinery exists; this is the wire that reaches the person using it."""
     from beacon.hitl import Consequence, run_hitl
-    from beacon.stages.contracts import Decision
+    from beacon.contracts import Decision
 
     manifest = Manifest(run_id="t", prompt="t")
     choice = Choice(
@@ -573,7 +573,7 @@ def test_commit_first_withholds_which_option_the_agent_would_pick(tmp_path):
     """
     from beacon.hitl.model import build_question
     from beacon.hitl.present import render_question
-    from beacon.stages.contracts import Decision
+    from beacon.contracts import Decision
 
     choice = Choice(
         stage="analyst",
@@ -602,7 +602,7 @@ def test_the_panel_asks_the_agents_question_not_the_variable_name(tmp_path):
     """A planner reads the question. 'loss_weight' is nobody's idea of one."""
     from beacon.hitl.model import build_question
     from beacon.hitl.present import render_question
-    from beacon.stages.contracts import Decision
+    from beacon.contracts import Decision
 
     choice = Choice(
         stage="analyst",
@@ -629,7 +629,7 @@ def test_a_choice_with_no_question_still_renders(tmp_path):
     """Older records, and technical choices, carry no question and must not break."""
     from beacon.hitl.model import build_question
     from beacon.hitl.present import render_question
-    from beacon.stages.contracts import Decision
+    from beacon.contracts import Decision
 
     choice = Choice(
         stage="analyst",

@@ -7,7 +7,7 @@ Interpretation belongs in FRAME, where it can be recorded as a choice.
 
 from __future__ import annotations
 
-from beacon.stages.contracts import Request
+from beacon.contracts import Request
 
 __all__ = ["run"]
 

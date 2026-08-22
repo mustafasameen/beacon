@@ -1,4 +1,4 @@
-"""Tests for beacon.stages.s07_measure: the Jaccard-shift metric and the noise floor
+"""Tests for beacon.measure.sensitivity: the Jaccard-shift metric and the noise floor
 built on top of it.
 
 jaccard_shift is the single number the rest of the sensitivity analysis is built on, so
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-from beacon.stages.s07_measure import jaccard_shift, noise_floor
+from beacon.measure.sensitivity import jaccard_shift, noise_floor
 
 
 def test_jaccard_shift_identical_sets_is_zero():

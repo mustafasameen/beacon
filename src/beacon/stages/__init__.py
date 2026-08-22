@@ -1,7 +1,7 @@
 """The pipeline stages.
 
 Eleven stages, one module each. The types passing between them are fixed in
-:mod:`beacon.stages.contracts`; the bodies are not. Working against the contract rather than
+:mod:`beacon.contracts`; the bodies are not. Working against the contract rather than
 against a neighbouring stage is what lets several people build different stages at once.
 
   1  INPUTS    the written request, carried forward unchanged
@@ -18,6 +18,6 @@ against a neighbouring stage is what lets several people build different stages 
   11 FEEDBACK  re-entry when an answer or a priority changes
 """
 
-from beacon.stages import contracts
+from beacon import contracts
 
 __all__ = ["contracts"]

@@ -1,4 +1,4 @@
-"""Tests for beacon.stages.s09_gate: the routing gate that turns a recorded choice
+"""Tests for beacon.check.gate: the routing gate that turns a recorded choice
 into settle, span, or ask.
 
 This is the highest-stakes file in the suite: get the routing wrong and the run either
@@ -12,8 +12,8 @@ from __future__ import annotations
 
 
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
-from beacon.stages.contracts import Sensitivity
-from beacon.stages.s09_gate import route_choice, run
+from beacon.contracts import Sensitivity
+from beacon.check.gate import route_choice, run
 
 
 def _choice(

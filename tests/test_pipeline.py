@@ -17,7 +17,7 @@ import pytest
 
 from beacon import cli, pipeline
 from beacon.manifest import Manifest
-from beacon.stages.contracts import (
+from beacon.contracts import (
     Analysis,
     Finding,
     Frame,
@@ -314,11 +314,9 @@ def _priority_set(**overrides) -> PrioritySet:
 def test_cmd_run_refuses_without_a_key_rather_than_falling_back(monkeypatch, capsys):
     """``beacon run`` drives the agent now, and the agent is not optional.
 
-    It used to drive the eleven-stage pipeline with the model called only for framing, and
-    ``--no-agent`` substituted a hand-built frame so it could run offline. That meant the command
-    shipped in this repository ran the superseded system rather than the one the work is about.
-    There is no offline equivalent for the agent: writing the analysis is the thing it does, so
-    the honest behaviour without a key is a clear refusal naming the commands that still work.
+    There is no offline equivalent: writing the analysis is the thing the agent does, so a
+    substituted hand-built frame would exercise everything except the part that matters. The
+    honest behaviour without a key is a clear refusal naming the commands that still work.
     """
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 

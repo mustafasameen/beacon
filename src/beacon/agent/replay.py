@@ -246,7 +246,7 @@ def sweep(
 
     Complete rather than sampled, because the factors are categorical and few: enumerating the
     product makes the variance decomposition exact rather than estimated, with no convergence
-    question to argue about (see :func:`beacon.stages.s07_measure.exact_sobol_indices`). A
+    question to argue about (see :func:`beacon.measure.sensitivity.exact_sobol_indices`). A
     choice recorded with no alternatives contributes one level and therefore no variance, which
     is the correct treatment of something that was never actually in question.
     """

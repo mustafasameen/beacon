@@ -1,4 +1,4 @@
-"""Tests for region resolution in ``beacon.stages.s04_align``: resolving ``frame.region`` to FIPS
+"""Tests for region resolution in ``beacon.spatial.align``: resolving ``frame.region`` to FIPS
 identifiers and, when one is known, an analysis CRS.
 
 :data:`s04_align.REGIONS` is checked first and matched verbatim; those tests are offline, exactly
@@ -28,7 +28,7 @@ import pytest
 from shapely.geometry import box
 
 from beacon.manifest import ChoiceKind, Manifest
-from beacon.stages import s04_align
+from beacon.spatial import align as s04_align
 
 RUN_NETWORK_TESTS = os.environ.get("BEACON_RUN_NETWORK_TESTS") == "1"
 
@@ -113,7 +113,7 @@ def test_county_name_with_an_apostrophe_matches_via_pandas_offline() -> None:
     counties = _synthetic_counties(
         [("24", "033", "Prince George's County"), ("24", "031", "Prince William County")]
     )
-    with patch("beacon.stages.s04_align._pygris_table", return_value=counties):
+    with patch("beacon.spatial.align._pygris_table", return_value=counties):
         county_fips, name = s04_align._resolve_county_fips(
             "Prince George's County", "24", "Maryland"
         )
@@ -129,7 +129,7 @@ def test_harris_bare_is_ambiguous_with_harrison_offline() -> None:
     the identical matching logic in ``_resolve_county_fips`` against a synthetic table instead
     of a live one."""
     counties = _synthetic_counties([("48", "201", "Harris County"), ("48", "203", "Harrison County")])
-    with patch("beacon.stages.s04_align._pygris_table", return_value=counties):
+    with patch("beacon.spatial.align._pygris_table", return_value=counties):
         with pytest.raises(ValueError) as excinfo:
             s04_align._resolve_county_fips("Harris", "48", "Texas")
     message = str(excinfo.value)
@@ -143,7 +143,7 @@ def test_harris_county_fully_named_does_not_match_harrison_offline() -> None:
     though it is also a string-prefix of a genuinely different county's NAMELSAD ("Harrison
     County" starts with "Harris" but not with "Harris County")."""
     counties = _synthetic_counties([("48", "201", "Harris County"), ("48", "203", "Harrison County")])
-    with patch("beacon.stages.s04_align._pygris_table", return_value=counties):
+    with patch("beacon.spatial.align._pygris_table", return_value=counties):
         county_fips, name = s04_align._resolve_county_fips("Harris County", "48", "Texas")
     assert county_fips == "201"
     assert name == "Harris County"
@@ -163,7 +163,7 @@ def test_live_region_cache_hit_never_calls_pygris() -> None:
     key = "Test County, TS (cache test)"
     s04_align._LIVE_REGION_CACHE[key] = cached
     try:
-        with patch("beacon.stages.s04_align._pygris_table") as spy:
+        with patch("beacon.spatial.align._pygris_table") as spy:
             result = s04_align._resolve_region_live(key)
         assert result is cached
         spy.assert_not_called()
@@ -234,7 +234,7 @@ def test_a_live_resolved_county_does_not_get_a_seeded_states_crs() -> None:
 def test_county_name_with_an_apostrophe_resolves_live() -> None:
     """Prince George's County, MD is a real US county whose name contains a single quote, which
     a plain pandas string comparison (see ``s04_align._resolve_county_fips``) handles natively,
-    unlike the ArcGIS REST ``where`` clause this lookup used to be embedded in."""
+    unlike an ArcGIS REST ``where`` clause, which this lookup is not."""
     _skip_unless_network_enabled()
     region = s04_align._resolve_region("Prince George's County, Maryland")
     assert region.state_fips == "24"

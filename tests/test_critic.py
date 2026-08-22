@@ -12,8 +12,8 @@ import geopandas as gpd
 from shapely.geometry import Polygon
 
 from beacon.manifest import Choice, ChoiceKind, Fetch, Manifest, Settlement
-from beacon.stages.contracts import Analysis, Effect, Finding, Layer, Ranking, Sensitivity, State
-from beacon.stages.s08_critic import run
+from beacon.contracts import Analysis, Effect, Finding, Layer, Ranking, Sensitivity, State
+from beacon.check.critic import run
 
 # ----------------------------------------------------------------------------------------
 # Fixtures and small factories

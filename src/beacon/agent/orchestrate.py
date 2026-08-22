@@ -837,7 +837,7 @@ def _report(run: FullRun) -> str:
     # person settling it. A report that contradicts the record it is drawn from is worse than
     # one that omits the section.
     from beacon.agent.verify import inert_choices
-    from beacon.stages import s08_critic
+    from beacon.check import critic as s08_critic
 
     # The critic is re-run so it sees the human's answers (above), but re-running it alone drops
     # the inert-choice findings that verify() adds -- and those are the blocking ones. A wildfire
@@ -916,11 +916,9 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
     ranking.to_csv(path, index=False)
     written["ranking"] = path
 
-    # The priority set now exists on disk, so the run has delivered. Without this every
-    # successful agent run serialised itself as "incomplete: no priority set was produced" with
-    # `delivered: false`, because the flag was only ever set by the old pipeline's outputs stage
-    # (beacon.stages.s10_outputs). A run that reports itself as having produced nothing, while
-    # shipping a ranking, a map and a report, teaches a reader to ignore the field.
+    # The priority set now exists on disk, so the run has delivered. Set here because this is
+    # where it becomes true: a run that reports itself as having produced nothing, while shipping
+    # a ranking, a map and a report, teaches a reader to ignore the field.
     run.manifest.delivered = True
 
     # Anything already on disk was drawn by the agent: this runs after its loop, and every

@@ -24,9 +24,9 @@ Why MEASURE and GATE can run at all
 ACQUIRE fetches every source exactly once; ALIGN and ANALYZE are both pure functions of
 already-fetched payloads plus a configuration, taking an ``overrides`` dict that forces a
 specific level of a recorded choice instead of that stage's own default (see
-:data:`beacon.stages.s04_align.OVERRIDABLE_CHOICES` and
+:data:`beacon.spatial.align.OVERRIDABLE_CHOICES` and
 :data:`beacon.stages.s06_analyze.OVERRIDABLE_CHOICES`). That is what lets :func:`_build_score`
-below hand :mod:`beacon.stages.s07_measure` a ``score(config)`` callable that recomputes the
+below hand :mod:`beacon.measure.sensitivity` a ``score(config)`` callable that recomputes the
 priority set under any configuration without a second fetch: re-running reconciliation is cheap
 (in-memory geopandas/pandas work only), while re-fetching is not (a full acquisition runs to
 several minutes). Before this split, no stage accepted a per-choice configuration at all, so no
@@ -41,10 +41,10 @@ evaluates, trimming every choice's alternatives evenly rather than dropping a ch
 so every recorded choice still gets an effect estimate; see that function's own docstring for
 how the cap is chosen and :data:`DEFAULT_MAX_MEASURE_CONFIGURATIONS` for the default. When
 trimming happens, the dropped levels are named in a manifest note rather than passed over
-silently, and the returned :class:`~beacon.stages.contracts.Sensitivity` has ``converged`` set
-to ``False``, because the exactness :func:`~beacon.stages.s07_measure.exact_sobol_indices`
+silently, and the returned :class:`~beacon.contracts.Sensitivity` has ``converged`` set
+to ``False``, because the exactness :func:`~beacon.measure.sensitivity.exact_sobol_indices`
 otherwise guarantees no longer holds over the full choice space. GATE, which
-:mod:`beacon.stages.s09_gate` refuses to run against a non-converged sensitivity, is skipped in
+:mod:`beacon.check.gate` refuses to run against a non-converged sensitivity, is skipped in
 that case with its own note, the same honest-degradation pattern MEASURE itself uses when there
 is nothing recorded to vary at all.
 """
@@ -59,18 +59,12 @@ from typing import Any, Callable
 from beacon.agent.runtime import AgentRuntime
 from beacon.errors import BeaconError
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
-from beacon.stages import (
-    s02_frame,
-    s03_acquire,
-    s04_align,
-    s05_state,
-    s06_analyze,
-    s07_measure,
-    s08_critic,
-    s09_gate,
-    s10_outputs,
-)
-from beacon.stages.contracts import (
+from beacon.check import critic as s08_critic
+from beacon.check import gate as s09_gate
+from beacon.measure import sensitivity as s07_measure
+from beacon.spatial import align as s04_align
+from beacon.stages import s02_frame, s03_acquire, s05_state, s06_analyze, s10_outputs
+from beacon.contracts import (
     HAZARD_VOCABULARY,
     Analysis,
     Finding,
@@ -349,7 +343,7 @@ def _build_score(
     against a fresh scratch :class:`~beacon.manifest.Manifest` each time. A sensitivity sweep
     can call ``score`` thousands of times; recording each call's Choice objects and notes onto
     the real run's own manifest would bloat it enormously and would make
-    :func:`beacon.stages.s09_gate.route_choice` see the same choice name over and over. The
+    :func:`beacon.check.gate.route_choice` see the same choice name over and over. The
     scratch manifest is simply discarded once ``score`` returns the one thing MEASURE actually
     needs from it: the reference ranking's top-k. This function takes already-fetched
     ``payloads`` rather than a ``Frame`` to fetch from, since no network access happens here
@@ -359,7 +353,7 @@ def _build_score(
     ``analyze_choice_names``; each key is routed to whichever stage's caller said actually
     recorded that choice on this run's own baseline manifest, so a caller does not need to
     split the dict itself. Those two sets are passed in by the caller (:func:`_run_measure`)
-    rather than read here from :data:`beacon.stages.s04_align.OVERRIDABLE_CHOICES` /
+    rather than read here from :data:`beacon.spatial.align.OVERRIDABLE_CHOICES` /
     :data:`beacon.stages.s06_analyze.OVERRIDABLE_CHOICES` directly, so this function does not
     depend on ``s04_align``/``s06_analyze`` still naming the real modules at call time -- a
     caller that replaces either with a double for testing supplies whatever set makes sense for
@@ -367,7 +361,7 @@ def _build_score(
 
     One cache dict is created here, outside ``score``, and reused by every call: ALIGN's own
     most expensive reconciliation step (see
-    :func:`beacon.stages.s04_align._flood_overlap_area`'s docstring) depends only on
+    :func:`beacon.spatial.align._flood_overlap_area`'s docstring) depends only on
     ``analysis_crs`` and ``flood_high_risk_definition``, so nearly every configuration in a
     sweep over nine choices can reuse a result an earlier call already paid for instead of
     recomputing it. Without this, MEASURE's own Cartesian product is a multi-day computation
@@ -441,10 +435,10 @@ def _prepare_measure_choices(
     expensive combination standing.
 
     The full Cartesian product over every choice ALIGN and ANALYZE record can run to tens of
-    thousands of configurations, and :func:`beacon.stages.s07_measure.run` always enumerates
+    thousands of configurations, and :func:`beacon.measure.sensitivity.run` always enumerates
     the complete product of whatever ``choices`` it is given -- it has no sampling or
     truncation of its own (see its own docstring on
-    :func:`~beacon.stages.s07_measure.exact_sobol_indices` for why: the exact-Sobol
+    :func:`~beacon.measure.sensitivity.exact_sobol_indices` for why: the exact-Sobol
     decomposition depends on the design actually being a complete
     product). The only lever available here is which choices, and at how many levels each, get
     passed in at all.
@@ -525,7 +519,7 @@ def _run_measure(
     Effect sizes are copied back onto the *real* recorded :class:`~beacon.manifest.Choice`
     objects in ``manifest.choices`` by name, not onto whatever ``choices`` list MEASURE was
     actually given: when :func:`_prepare_measure_choices` trims alternatives, the objects it
-    hands to :func:`beacon.stages.s07_measure.run` are copies, and
+    hands to :func:`beacon.measure.sensitivity.run` are copies, and
     ``s07_measure.run``'s own bookkeeping mutates whatever list it was given, not the run's
     real manifest. Without this step the real manifest's choices would carry no measured
     effect at all whenever a cap was applied.
@@ -548,7 +542,7 @@ def _run_measure(
     # not one.
     try:
         from beacon.measure.noise_floor import measure_floor
-        from beacon.stages.s04_align import _resolve_region
+        from beacon.spatial.align import _resolve_region
 
         fips = _resolve_region(frame.region).geoid_prefix
         floor = measure_floor(fips, k=20, draws=200, manifest=manifest)

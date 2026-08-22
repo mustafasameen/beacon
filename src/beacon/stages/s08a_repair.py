@@ -15,7 +15,7 @@ just what it concluded. It must never report a finding fixed that it cannot veri
 from __future__ import annotations
 
 from beacon.manifest import Manifest
-from beacon.stages.contracts import Finding
+from beacon.contracts import Finding
 
 __all__ = ["run"]
 

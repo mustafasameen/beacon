@@ -1,6 +1,6 @@
 """Human-in-the-loop: put GATE's ``ask`` decisions to a person, and record what happened.
 
-GATE (:mod:`beacon.stages.s09_gate`) already decides what to ask; this package is what
+GATE (:mod:`beacon.check.gate`) already decides what to ask; this package is what
 asks it. :func:`run_hitl` is the whole public surface most callers need -- give it a
 manifest and the decisions GATE routed, and it presents every ``ask`` as a question,
 resolves an answer for it (supplied, prompted, or defaulted), and records who or what
