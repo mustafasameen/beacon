@@ -286,7 +286,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         with ExecutionSandbox(timeout=300, workdir=workdir) as sandbox:
             run = run_everything(
                 prompt=args.prompt,
-                runtime=AgentRuntime(),
+                runtime=AgentRuntime(manifest=manifest, state_dir=workdir),
                 workspace=Workspace(workdir),
                 sandbox=sandbox,
                 manifest=manifest,

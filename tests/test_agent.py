@@ -1426,3 +1426,69 @@ def test_unparseable_code_is_named_precisely_rather_than_passed_to_the_sandbox(t
     message = str(caught.value)
     assert "not valid Python" in message
     assert "line" in message, "the agent needs to be told where"
+
+
+# --------------------------------------------------------------------------------------
+# Picking a dead run back up
+# --------------------------------------------------------------------------------------
+
+
+def test_a_run_that_dies_leaves_a_checkpoint_and_the_next_one_continues_it(tmp_path):
+    """The scenario this exists for: a run stops partway and the conversation is not lost.
+
+    The layers it fetched are files and are still there. What a restart would otherwise cost is
+    every tool result the agent reasoned over and every question a person already answered.
+    """
+    from beacon.agent import checkpoint
+
+    # A first process that gets two steps in and then dies on a transport failure.
+    dying = FakeClient([
+        message(stop_reason="tool_use", content=[
+            text_block("looking"), tool_use_block("t1", "echo", {"value": "one"}),
+        ]),
+        anthropic.APIConnectionError(
+            request=httpx.Request("POST", "https://example.invalid/v1/messages")
+        ),
+    ])
+    echo = ToolSpec(
+        name="echo", description="Echo back 'value'.", input_schema=permissive_schema(),
+        handler=lambda tool_input: {"echo": tool_input["value"]},
+    )
+    first = AgentRuntime(client=dying, max_steps=6, state_dir=tmp_path)
+    with pytest.raises(AgentRuntimeError):
+        first.run(system="sys", prompt="rank them", tools=[echo])
+
+    saved = checkpoint.load(tmp_path, prompt="rank them", model=config.DEFAULT_MODEL)
+    assert saved is not None, "a run that raised must leave its state behind"
+
+    # A second process, same question, fresh client. It should not start from nothing.
+    second_client = FakeClient([message(stop_reason="end_turn", content=[text_block("done")])])
+    second = AgentRuntime(client=second_client, max_steps=6, state_dir=tmp_path)
+    result = second.run(system="sys", prompt="rank them", tools=[echo])
+
+    assert result.text == "done"
+    sent = second_client.messages.calls[0]["messages"]
+    assert len(sent) > 1, "the resumed run sent its inherited history, not a bare prompt"
+    assert sent[0]["content"] == "rank them"
+    # Steps already spent count against the cap rather than being handed back.
+    assert result.steps > 1
+
+
+def test_a_run_that_finished_leaves_nothing_to_resume_into(tmp_path):
+    """A stale checkpoint would let a later run with the same prompt continue a done conversation."""
+    from beacon.agent import checkpoint
+
+    client = FakeClient([message(stop_reason="end_turn", content=[text_block("done")])])
+    AgentRuntime(client=client, max_steps=3, state_dir=tmp_path).run(
+        system="sys", prompt="rank them", tools=[]
+    )
+
+    assert checkpoint.load(tmp_path, prompt="rank them", model=config.DEFAULT_MODEL) is None
+
+
+def test_without_a_state_dir_nothing_is_written(tmp_path):
+    """Off by default. Every test and every short run wants no files left behind."""
+    client = FakeClient([message(stop_reason="end_turn", content=[text_block("done")])])
+    AgentRuntime(client=client, max_steps=3).run(system="sys", prompt="rank them", tools=[])
+
+    assert not list(tmp_path.iterdir())

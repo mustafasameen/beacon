@@ -787,6 +787,10 @@ def _run_initial(prompt: str) -> None:
     runtime = AgentRuntime(
         model=_model(), max_steps=MAX_STEPS, manifest=manifest, on_say=on_say,
         on_tool_call=on_tool_call, should_stop=stop_flag.is_set,
+        # The session's own directory, where the layers already live. A browser tab closed
+        # mid-run, or a spent budget, leaves the conversation recoverable instead of costing
+        # every fetch and every question a person already answered.
+        state_dir=workdir,
     )
 
     try:

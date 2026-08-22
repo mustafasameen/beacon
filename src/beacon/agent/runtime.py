@@ -26,6 +26,7 @@ from typing import Any, Callable
 import anthropic
 
 from beacon import config
+from beacon.agent import checkpoint
 from beacon.agent.tools import ToolError, ToolSpec
 from beacon.manifest import Manifest
 
@@ -169,6 +170,7 @@ class AgentRuntime:
         should_stop: Callable[[], bool] | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
+        state_dir: Any = None,
     ) -> None:
         """Configure a runtime. ``max_steps`` is a hard cap, not a suggestion: it is
         validated eagerly, not on first use, because a bound that cannot be honoured as
@@ -200,6 +202,9 @@ class AgentRuntime:
         # that awaits it makes the client say the run stopped while the loop keeps calling the
         # model and running code. Asking is the only way to actually stop it.
         self.should_stop = should_stop
+        #: Where to save the loop's state after each step, and where to look for one to resume.
+        #: ``None`` disables both, which is what every test and every short run wants.
+        self.state_dir = state_dir
         self.base_url = base_url or config.base_url()
         self._api_key = api_key or config.api_key()
         self._client = client
@@ -222,6 +227,16 @@ class AgentRuntime:
             self._client = anthropic.Anthropic(**kwargs)
         return self._client
 
+    def _done(self) -> None:
+        """Drop the checkpoint: the loop returned, so there is nothing left to resume into.
+
+        Called on every return and on none of the exception paths. A process that raises still
+        has its state on disk; one that answered does not need it, and a stale checkpoint would
+        let a later run with the same prompt resume into a finished conversation.
+        """
+        if self.state_dir is not None:
+            checkpoint.clear(self.state_dir)
+
     def run(self, system: str, prompt: str, tools: list[ToolSpec]) -> AgentResult:
         """Run the loop from a fresh user turn to a terminal turn, a refusal, or the cap.
 
@@ -242,15 +257,37 @@ class AgentRuntime:
         api_tools = [_to_api_tool(tool) for tool in tools]
         messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
         tool_calls: list[ToolCallRecord] = []
-
         steps_used = 0
+
+        if self.state_dir is not None:
+            resumed = checkpoint.load(self.state_dir, prompt=prompt, model=self.model)
+            if resumed is not None:
+                # The layers this run fetched are still on disk, so what is being restored is
+                # the conversation about them. Steps already spent count against the cap: a
+                # resumed run gets the rest of the budget, not a fresh one.
+                messages = resumed.messages
+                steps_used = resumed.steps
+                if self.manifest is not None:
+                    self.manifest.note(
+                        f"runtime: resumed after {resumed.steps} step(s) and "
+                        f"{resumed.tool_calls_before} tool call(s) from a previous process"
+                    )
+
         while steps_used < self.max_steps:
             if self.should_stop is not None and self.should_stop():
+                self._done()
                 return AgentResult(
                     text="", messages=messages, steps=steps_used, hit_step_cap=False,
                     refused=False, refusal_category=None, tool_calls=tool_calls, stopped=True,
                 )
             steps_used += 1
+            # Before the call, not after: the state that survives is the last complete exchange,
+            # and a process that dies during a model call should not lose the step before it.
+            if self.state_dir is not None:
+                checkpoint.save(
+                    self.state_dir, prompt=prompt, model=self.model, messages=messages,
+                    steps=steps_used - 1, tool_calls=len(tool_calls), manifest=self.manifest,
+                )
             response = self._send(system=system, messages=messages, api_tools=api_tools)
 
             if response.stop_reason == "refusal":
@@ -260,6 +297,7 @@ class AgentRuntime:
                 )
                 if self.manifest is not None:
                     self.manifest.note(f"agent runtime: refused (category={category!r})")
+                self._done()
                 return AgentResult(
                     text="",
                     messages=messages,
@@ -329,6 +367,7 @@ class AgentRuntime:
             # special-case: a real answer exists, so this is where the loop ends.
             if response.stop_reason == "max_tokens" and self.manifest is not None:
                 self.manifest.note("agent runtime: response truncated at max_tokens")
+            self._done()
             return AgentResult(
                 text=_extract_text(response.content),
                 messages=messages,
@@ -343,6 +382,7 @@ class AgentRuntime:
             self.manifest.note(
                 f"agent runtime: reached the step cap ({self.max_steps}) before a final turn"
             )
+        self._done()
         return AgentResult(
             text=_last_assistant_text(messages),
             messages=messages,
