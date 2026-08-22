@@ -160,6 +160,7 @@ class AgentRuntime:
         *,
         model: str | None = None,
         max_steps: int = DEFAULT_MAX_STEPS,
+        recovery_steps: int | None = None,
         effort: str = "high",
         sandbox: Any = None,
         manifest: Manifest | None = None,
@@ -205,6 +206,10 @@ class AgentRuntime:
         #: Where to save the loop's state after each step, and where to look for one to resume.
         #: ``None`` disables both, which is what every test and every short run wants.
         self.state_dir = state_dir
+        #: How many wholly-failed steps may be handed back. Half the budget by default: enough
+        #: to survive a service being down through several retries, not enough for a run that
+        #: is failing at everything to keep going indefinitely.
+        self.recovery_steps = max_steps // 2 if recovery_steps is None else recovery_steps
         self.base_url = base_url or config.base_url()
         self._api_key = api_key or config.api_key()
         self._client = client
@@ -258,6 +263,13 @@ class AgentRuntime:
         messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
         tool_calls: list[ToolCallRecord] = []
         steps_used = 0
+        # Steps that bought nothing: every tool call in them failed. A run that meets a flaky
+        # service spends its budget on retries and arrives at the analysis with nothing left --
+        # one live run lost 8 of 40 steps to a service that was down, recovered correctly by
+        # subdividing the county, and then had no room to finish. Those steps are handed back,
+        # up to a bound, so a transient outage costs time rather than the answer. The bound is
+        # what stops an agent that is simply failing from running forever.
+        spent_on_failure = 0
 
         if self.state_dir is not None:
             resumed = checkpoint.load(self.state_dir, prompt=prompt, model=self.model)
@@ -273,7 +285,7 @@ class AgentRuntime:
                         f"{resumed.tool_calls_before} tool call(s) from a previous process"
                     )
 
-        while steps_used < self.max_steps:
+        while steps_used < self.max_steps + min(spent_on_failure, self.recovery_steps):
             if self.should_stop is not None and self.should_stop():
                 self._done()
                 return AgentResult(
@@ -334,9 +346,11 @@ class AgentRuntime:
                     if getattr(block, "type", None) == "tool_use"
                 ]
                 results = []
+                failures_this_step = 0
                 for block in tool_use_blocks:
                     record = _execute_tool(block, tool_by_name)
                     tool_calls.append(record)
+                    failures_this_step += bool(record.is_error)
                     if self.on_tool_call is not None:
                         # Progress is only observable from inside this loop: a caller holding
                         # the AgentResult sees the whole trace at once, after the run is over,
@@ -360,6 +374,11 @@ class AgentRuntime:
                 # Every result from one assistant turn goes back in a single user message.
                 # Splitting them across separate messages is what silently trains a model
                 # out of making parallel tool calls.
+                # Handed back only when the step achieved nothing at all. A step that fetched
+                # two sources and failed on a third made progress and is not refunded, or a run
+                # could extend itself indefinitely by pairing one failure with each success.
+                if tool_use_blocks and failures_this_step == len(tool_use_blocks):
+                    spent_on_failure += 1
                 messages.append({"role": "user", "content": results})
                 continue
 
@@ -379,8 +398,15 @@ class AgentRuntime:
             )
 
         if self.manifest is not None:
+            refunded = min(spent_on_failure, self.recovery_steps)
             self.manifest.note(
-                f"agent runtime: reached the step cap ({self.max_steps}) before a final turn"
+                f"agent runtime: reached the step cap ({self.max_steps}"
+                + (
+                    f" plus {refunded} returned for step(s) where every tool call failed"
+                    if refunded
+                    else ""
+                )
+                + ") before a final turn"
             )
         self._done()
         return AgentResult(

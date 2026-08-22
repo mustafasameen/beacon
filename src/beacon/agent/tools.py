@@ -20,6 +20,7 @@ it crash the loop; a tool call that fails is a normal, recorded event, not a fat
 from __future__ import annotations
 
 import inspect
+import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -365,6 +366,52 @@ def _unfence(code: str) -> str:
     return "\n".join(body[:closing]).strip()
 
 
+#: A warning line names where it came from. The sandbox compiles the agent's own code under
+#: this name, so anything else is an installed library grumbling about itself.
+_AGENT_CODE = "<sandboxed>"
+_WARNING_LINE = re.compile(r"^(?P<where>.+?):(?P<line>\d+): (?P<kind>\w*Warning): ")
+
+
+def agent_visible_stderr(stderr: str) -> tuple[str, int]:
+    """Drop warnings raised inside installed libraries. Keep everything from the agent's code.
+
+    A NumPy or shapely deprecation notice is addressed to whoever maintains the library, not to
+    the agent, but it arrives in the same stream as a traceback and looks exactly like a problem
+    with the code just submitted. An agent that reads one reasonably tries to fix it, and there
+    is nothing there to fix -- which is the shape of every harness defect found in this system:
+    the agent is told something is wrong in words that do not describe anything it can act on.
+
+    Only lines that name a source file other than the agent's own are removed, together with the
+    source line each warning quotes underneath itself. A warning the agent's code raised stays,
+    because that one really is about what it wrote. The count of removed lines is returned so a
+    caller can say the filtering happened rather than silently showing less than there was.
+    """
+    if not stderr:
+        return stderr, 0
+
+    kept: list[str] = []
+    removed = 0
+    lines = stderr.splitlines()
+    index = 0
+    while index < len(lines):
+        match = _WARNING_LINE.match(lines[index])
+        if match and match.group("where") != _AGENT_CODE:
+            removed += 1
+            index += 1
+            # A warning prints the offending source line indented beneath it. Left behind on its
+            # own it is a bare fragment of somebody else's code with no context at all.
+            if index < len(lines) and lines[index].startswith(("  ", "\t")):
+                index += 1
+            continue
+        kept.append(lines[index])
+        index += 1
+
+    text = "\n".join(kept)
+    if stderr.endswith("\n") and text:
+        text += "\n"
+    return text, removed
+
+
 def make_run_code_tool(
     *,
     sandbox: ExecutionSandbox,
@@ -414,10 +461,19 @@ def make_run_code_tool(
             max_attempts=active_attempts,
             manifest=manifest,
         )
+        # The full text stays in the sandbox result and in the run log; what the agent reads
+        # has other people's deprecation notices taken out of it.
+        shown, hidden = agent_visible_stderr(result.stderr)
+        if hidden:
+            shown = (
+                shown.rstrip("\n")
+                + f"\n[{hidden} warning(s) from installed libraries hidden; "
+                "they are not about your code]"
+            ).lstrip("\n")
         return {
             "ok": result.ok,
             "stdout": result.stdout,
-            "stderr": result.stderr,
+            "stderr": shown,
             "timed_out": result.timed_out,
             "returncode": result.returncode,
             "seconds": round(result.seconds, 3),

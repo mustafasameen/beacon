@@ -1492,3 +1492,69 @@ def test_without_a_state_dir_nothing_is_written(tmp_path):
     AgentRuntime(client=client, max_steps=3).run(system="sys", prompt="rank them", tools=[])
 
     assert not list(tmp_path.iterdir())
+
+
+def test_a_step_where_every_tool_failed_is_handed_back():
+    """A flaky service should cost a run time, not its answer.
+
+    One live run lost 8 of 40 steps to a service that was down, recovered correctly by
+    subdividing the county, and then reached the analysis with nothing left to spend.
+    """
+    failing = ToolSpec(
+        name="flaky", description="Fails.", input_schema=permissive_schema(),
+        handler=lambda tool_input: (_ for _ in ()).throw(ToolError("service unavailable")),
+    )
+    responses = [
+        message(stop_reason="tool_use", content=[tool_use_block(f"t{i}", "flaky", {})])
+        for i in range(3)
+    ] + [message(stop_reason="end_turn", content=[text_block("finally")])]
+
+    client = FakeClient(responses)
+    result = AgentRuntime(client=client, max_steps=3, recovery_steps=2).run(
+        system="sys", prompt="go", tools=[failing]
+    )
+
+    # Without the allowance the third failure exhausts the budget and there is no fourth call.
+    assert result.text == "finally"
+    assert not result.hit_step_cap
+
+
+def test_a_step_that_achieved_something_is_not_handed_back():
+    """Otherwise a run extends itself indefinitely by pairing one failure with each success."""
+    ok = ToolSpec(name="ok", description="Works.", input_schema=permissive_schema(),
+                  handler=lambda tool_input: {"fine": True})
+    bad = ToolSpec(
+        name="bad", description="Fails.", input_schema=permissive_schema(),
+        handler=lambda tool_input: (_ for _ in ()).throw(ToolError("nope")),
+    )
+    mixed = [
+        message(stop_reason="tool_use", content=[
+            tool_use_block(f"a{i}", "ok", {}), tool_use_block(f"b{i}", "bad", {}),
+        ])
+        for i in range(4)
+    ]
+    client = FakeClient(mixed)
+    result = AgentRuntime(client=client, max_steps=2, recovery_steps=5).run(
+        system="sys", prompt="go", tools=[ok, bad]
+    )
+
+    assert result.hit_step_cap
+    assert result.steps == 2, "a step that did something must not be refunded"
+
+
+def test_the_allowance_is_bounded_so_a_failing_run_still_ends():
+    """The bound is what stops an agent that is failing at everything from running forever."""
+    failing = ToolSpec(
+        name="flaky", description="Fails.", input_schema=permissive_schema(),
+        handler=lambda tool_input: (_ for _ in ()).throw(ToolError("down")),
+    )
+    client = FakeClient([
+        message(stop_reason="tool_use", content=[tool_use_block(f"t{i}", "flaky", {})])
+        for i in range(50)
+    ])
+    result = AgentRuntime(client=client, max_steps=4, recovery_steps=3).run(
+        system="sys", prompt="go", tools=[failing]
+    )
+
+    assert result.hit_step_cap
+    assert result.steps <= 7, "max_steps plus the allowance is a hard ceiling"

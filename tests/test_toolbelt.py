@@ -859,3 +859,67 @@ def test_nobody_answering_is_still_distinct_from_answering_something_unmatched()
 
     assert result["answered_by"] == "nobody"
     assert result["said"] == ""
+
+
+# --------------------------------------------------------------------------------------
+# What the agent reads on stderr
+# --------------------------------------------------------------------------------------
+
+LIBRARY_WARNING = (
+    "/opt/anaconda3/lib/python3.12/site-packages/pyogrio/__init__.py:7: DeprecationWarning: "
+    "The 'shapely.geos' module is deprecated\n"
+    "  import shapely.geos  # noqa: F401\n"
+)
+OWN_WARNING = "<sandboxed>:12: UserWarning: divided by a column with zeros\n  ratio = a / b\n"
+TRACEBACK = 'Traceback (most recent call last):\n  File "<sandboxed>", line 20\nKeyError: x\n'
+
+
+def test_a_library_warning_is_not_shown_to_the_agent():
+    """It is addressed to whoever maintains the library, and arrives looking like a problem
+    with the code just submitted. An agent that reads one reasonably tries to fix it."""
+    from beacon.agent.tools import agent_visible_stderr
+
+    shown, hidden = agent_visible_stderr(LIBRARY_WARNING)
+
+    assert hidden == 1
+    assert shown.strip() == ""
+
+
+def test_a_warning_the_agent_s_own_code_raised_is_kept():
+    """That one really is about what it wrote."""
+    from beacon.agent.tools import agent_visible_stderr
+
+    shown, hidden = agent_visible_stderr(OWN_WARNING)
+
+    assert hidden == 0
+    assert "divided by a column with zeros" in shown
+    assert "ratio = a / b" in shown
+
+
+def test_a_traceback_is_never_touched():
+    """The one thing on stderr the agent must always see in full."""
+    from beacon.agent.tools import agent_visible_stderr
+
+    shown, hidden = agent_visible_stderr(LIBRARY_WARNING + TRACEBACK)
+
+    assert hidden == 1
+    assert shown.strip().startswith("Traceback")
+    assert "KeyError: x" in shown
+
+
+def test_the_agent_s_own_warning_survives_beside_a_library_one():
+    from beacon.agent.tools import agent_visible_stderr
+
+    shown, hidden = agent_visible_stderr(LIBRARY_WARNING + OWN_WARNING + TRACEBACK)
+
+    assert hidden == 1
+    assert "pyogrio" not in shown
+    assert "divided by a column with zeros" in shown
+    assert "KeyError: x" in shown
+
+
+def test_empty_and_ordinary_output_pass_through_unchanged():
+    from beacon.agent.tools import agent_visible_stderr
+
+    assert agent_visible_stderr("") == ("", 0)
+    assert agent_visible_stderr("just some text\n") == ("just some text\n", 0)
