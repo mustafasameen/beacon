@@ -798,3 +798,24 @@ def test_the_agent_s_sections_come_before_the_evidence_and_the_evidence_is_fixed
         assert source.index(fixed) > agent_sections, (
             f"{fixed} must stay after the agent's own account"
         )
+
+
+def test_selection_counts_are_not_presented_as_probabilities():
+    """A count over configurations is not a likelihood, and the report has to say so.
+
+    Reading "appeared in half the configurations" as "50% likely to belong" assumes every
+    configuration is equally likely to be correct and that they are interchangeable. Neither
+    holds here: the alternatives were proposed by the agent and never weighed against each
+    other. The counts are still worth reporting, and the interpretation has to travel with them.
+    """
+    import inspect
+
+    from beacon.agent import orchestrate
+
+    source = inspect.getsource(orchestrate._report)
+    assert "not probabilities" in source
+    assert "equally likely" in source
+    # The lead is what was preserved and what was contested, not a frequency band.
+    preserved = source.index("under every \"\n            \"configuration tried")
+    band = source.index("at least 90%")
+    assert preserved < band, "the possibility statement must lead, not the frequency bands"

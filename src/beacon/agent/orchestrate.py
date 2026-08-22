@@ -708,11 +708,20 @@ def _report(run: FullRun) -> str:
         else:
             lines.append("- no configuration produced a usable number")
     else:
+        contested = [u for u in v.units_seen if u not in set(v.robust_core)]
         lines += [
-            f"- {len(v.robust_core)} unit(s) appear in every one",
-            f"- {len(v.selected_at_least(0.9))} appear in at least 90%",
-            f"- {len(v.selected_at_least(0.5))} appear in at least half",
-            f"- {len(v.units_seen)} appear at all",
+            f"- {len(v.robust_core)} unit(s) were in the priority set under every "
+            "configuration tried",
+            f"- {len(contested)} were in it under some and not others, so their place "
+            "depends on a choice rather than on the data",
+            f"- {len(v.units_seen)} appeared at all",
+            "",
+            f"Of the contested ones, {len(v.selected_at_least(0.9))} came up in at least 90% of "
+            f"configurations and {len(v.selected_at_least(0.5))} in at least half. **These are "
+            "counts over the configurations that were run, not probabilities.** Reading them as "
+            "likelihoods would assume every configuration is equally likely to be the right one "
+            "and that they are interchangeable, which is not something this run establishes -- "
+            "the alternatives were proposed by the agent, not weighed against each other.",
         ]
     lines += []
     if v.failed_configurations:
