@@ -215,10 +215,26 @@ def _narrative(full_run: Any) -> str:
     # the agent cannot know: how far the answer moved when its own calls were varied.
     headline = str(result_meta_of(full_run).get("headline", "")).strip()
     lines: list[str] = [headline] if headline else []
-    if not v.configurations:
+    # A quantity answer has no ranking to cover anything, and no top-k to be stable. Said in
+    # the ranking's words it came out as "That ranking covers 1 in Harris County".
+    is_number = str(result_meta_of(full_run).get("kind", "ranking")) == "number"
+    if not v.configurations and not is_number:
         lines.append(f"That ranking covers {len(ranking):,} {units} in {region}.")
 
-    if v.configurations:
+    if v.configurations and is_number:
+        produced = [r.value for r in full_run.sweep.results if r.ok and r.value is not None]
+        if produced:
+            lines.append(
+                f"I reran that analysis {v.configurations} times, once for every combination of "
+                f"the calls I said I could reasonably have made differently. Across those it "
+                f"came out between **{min(produced):,.4g}** and **{max(produced):,.4g}**."
+                + (
+                    " It did not move at all, so nothing about it turns on those judgement calls."
+                    if min(produced) == max(produced)
+                    else " That spread is what your answer depends on."
+                )
+            )
+    elif v.configurations:
         everywhere = v.selected_at_least(1.0)
         half = v.selected_at_least(0.5)
         if v.units_seen and len(everywhere) == len(v.units_seen):

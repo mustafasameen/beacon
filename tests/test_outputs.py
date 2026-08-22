@@ -819,3 +819,31 @@ def test_selection_counts_are_not_presented_as_probabilities():
     preserved = source.index("under every \"\n            \"configuration tried")
     band = source.index("at least 90%")
     assert preserved < band, "the possibility statement must lead, not the frequency bands"
+
+
+def test_every_renderer_asks_what_kind_of_answer_it_is_holding():
+    """A standing audit, added because the same defect appeared in three places at once.
+
+    When answers could only be ranked sets, every renderer could assume one. They now cannot,
+    and a renderer that forgets produces confident nonsense rather than an error: "1 units
+    ranked", "That ranking covers 1", "3 of the top 20 come up whatever I assume" about a
+    single number. Each of those reads as an answer.
+    """
+    import pathlib
+
+    unaware = []
+    for path in (
+        pathlib.Path("src/beacon/agent/orchestrate.py"),
+        pathlib.Path("src/beacon/agent/transcript.py"),
+        pathlib.Path("src/beacon/ui/chat.py"),
+    ):
+        source = path.read_text()
+        renders_a_ranking = "ranked" in source or "ranking covers" in source
+        checks_the_kind = '"kind"' in source or "_answers_with_a_number" in source
+        if renders_a_ranking and not checks_the_kind:
+            unaware.append(str(path))
+
+    assert not unaware, (
+        "renders an answer as a ranking without checking whether it is one:\n"
+        + "\n".join(unaware)
+    )

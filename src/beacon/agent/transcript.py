@@ -86,19 +86,28 @@ def render(run: Any, *, top_n: int = 10) -> str:
     meta = result_meta_of(run)
     plural = str(meta.get("units") or "units").strip()
     unit_word = plural[:-1] if plural.endswith("s") else plural
-    add(
-        f"**{len(ranking)} {unit_word}s ranked** by {meta.get('what', 'score')}. The {v.k} "
-        f"highest are listed below; the full result is in `ranking.csv` and `ranking.geojson`, "
-        "and `priority_map.png` shows them in place."
-    )
-    add("")
-    add(f"| rank | {unit_word} | {meta.get('what', 'score')} |")
-    add("|---:|---|---:|")
-    for i, row in enumerate(ranking.head(top_n).itertuples(index=False), start=1):
-        add(f"| {i} | {row.unit} | {row.score:.4f} |")
-    if len(ranking) > top_n:
-        add(f"| … | *{len(ranking) - top_n:,} more in `ranking.csv`* | |")
-    add("")
+    if str(meta.get("kind", "ranking")) == "number":
+        # A quantity has no top-k and no map of the places in it. Rendered through the ranking
+        # wording it came out as "1 units ranked", which describes the file this was stored in
+        # rather than the answer.
+        value = meta.get("value")
+        shown = f"{value:,.4g}" if isinstance(value, (int, float)) else str(value)
+        add(f"**{shown}** {meta.get('what', '')}".rstrip() + ".")
+        add("")
+    else:
+        add(
+            f"**{len(ranking)} {unit_word}s ranked** by {meta.get('what', 'score')}. The {v.k} "
+            f"highest are listed below; the full result is in `ranking.csv` and "
+            "`ranking.geojson`, and `priority_map.png` shows them in place."
+        )
+        add("")
+        add(f"| rank | {unit_word} | {meta.get('what', 'score')} |")
+        add("|---:|---|---:|")
+        for i, row in enumerate(ranking.head(top_n).itertuples(index=False), start=1):
+            add(f"| {i} | {row.unit} | {row.score:.4f} |")
+        if len(ranking) > top_n:
+            add(f"| … | *{len(ranking) - top_n:,} more in `ranking.csv`* | |")
+        add("")
 
     # -- 2. the judgement calls --------------------------------------------------------
     add("## 2. What this answer depends on")
