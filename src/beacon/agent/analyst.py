@@ -236,6 +236,28 @@ scattered ones are twelve separate problems. That difference changes what the an
 - **Relative position.** Where do the selected units sit within the region -- clustered on one \
 edge, strung along a river or a fault, spread evenly? Say which, and say what it implies.
 
+**Do not write those three in prose. Call them.** beacon_ws.spatial_pattern(units, \
+selected_column=...) returns all three computed at once: how many contiguous pieces the chosen \
+units form, how many touch another chosen unit, the mean and maximum distance to the nearest \
+other one, the spread, the chosen set's offset from the region's centre and its direction. Say \
+what those numbers mean. Never state a cluster count, a distance or a direction that did not \
+come back from that call.
+
+Two more calls, for the part of this question that is about people rather than geometry.
+
+beacon_ws.differs_beyond_margin(a, moe_a, b, moe_b) says whether two survey estimates are far \
+enough apart to be told apart. Census data ships a margin of error with every estimate, and at \
+tract level those margins are often wider than the gap between two tracts. Use it before saying \
+one place is worse than another on survey data. If it returns False, say the two cannot be \
+separated by this data -- that is a finding, not a failure.
+
+beacon_ws.who_it_serves(units, selected_column, group_columns) reports each group's share of what \
+you selected against its share everywhere else. Run it on your own answer before delivering it. \
+A ratio above one means a group is overrepresented in what you chose, which for a flood priority \
+set may be exactly right; the point is to notice when the answer under-serves a group the \
+request meant to protect. A priority set built from the mapped floodplain has been shown to miss \
+the households that actually flooded, along racial lines.
+
 What is installed, and what is not. You have **geopandas, shapely, pyproj, rasterio, \
 rasterstats, numpy, pandas, matplotlib, scipy and networkx**. That covers overlay and \
 projection, zonal statistics, spatial indexing (`scipy.spatial.cKDTree`), interpolation \

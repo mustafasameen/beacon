@@ -7,6 +7,8 @@ because staging and reading are testable in-process and the import path that con
 
 from __future__ import annotations
 
+import json
+
 import geopandas as gpd
 import pandas as pd
 import pytest
@@ -757,3 +759,122 @@ def test_layers_that_do_not_overlap_are_refused_rather_than_returning_zeros(tmp_
 
     assert not result.ok
     assert "do not overlap" in result.stderr
+
+
+# --------------------------------------------------------------------------------------
+# Spatial pattern, margins, and who the answer serves
+# --------------------------------------------------------------------------------------
+
+
+def _grid():
+    """A 5x4 grid of 1 km cells, with a corridor and a scattered set marked."""
+    from shapely.geometry import box
+
+    cells, ids = [], []
+    for row in range(4):
+        for col in range(5):
+            cells.append(box(col * 1000, row * 1000, (col + 1) * 1000, (row + 1) * 1000))
+            ids.append(f"{row}{col}")
+    grid = gpd.GeoDataFrame({"id": ids}, geometry=cells, crs="EPSG:3857")
+    grid["corridor"] = grid["id"].isin(["00", "01", "02", "03"])
+    grid["scattered"] = grid["id"].isin(["00", "04", "30", "34"])
+    return grid
+
+
+def _in_sandbox(tmp_path, body: str):
+    workspace = Workspace(tmp_path)
+    workspace.stage("cells", _grid())
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        return sandbox.run("import beacon_ws, json\ncells = beacon_ws.load('cells')\n" + body)
+
+
+def test_a_corridor_and_a_scattered_set_are_told_apart_by_computed_numbers(tmp_path):
+    """Twelve touching units are a corridor to stage around; twelve scattered ones are twelve
+    separate problems. That difference is what a ranking alone cannot show, and it is the kind
+    of statement a model will otherwise invent."""
+    result = _in_sandbox(tmp_path, (
+        "for name in ('corridor', 'scattered'):\n"
+        "    print(name, json.dumps(beacon_ws.spatial_pattern(cells, selected_column=name)))\n"
+    ))
+    assert result.ok, result.stderr
+
+    lines = dict(line.split(" ", 1) for line in result.stdout.strip().splitlines())
+    corridor, scattered = json.loads(lines["corridor"]), json.loads(lines["scattered"])
+
+    assert corridor["pieces"] == 1 and corridor["touching"] == 4
+    assert corridor["nearest_km_mean"] == 1.0 and corridor["spread_km"] == 3.0
+    assert corridor["bearing"] == "south"
+
+    assert scattered["pieces"] == 4 and scattered["touching"] == 0
+    assert scattered["nearest_km_mean"] == 3.0 and scattered["spread_km"] == 5.0
+    assert scattered["bearing"] == "centred"
+
+
+def test_a_selection_that_does_not_exist_is_refused_rather_than_described(tmp_path):
+    result = _in_sandbox(tmp_path, (
+        "cells['none'] = False\n"
+        "beacon_ws.spatial_pattern(cells, selected_column='none')\n"
+    ))
+    assert not result.ok
+    assert "no units were selected" in result.stderr
+
+
+def test_estimates_within_their_margins_are_reported_as_indistinguishable(tmp_path):
+    """The check nobody runs. At tract level ACS margins are routinely wider than the gap
+    between two tracts, and ranking on point estimates treats that gap as real."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("cells", _grid())
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws, json\n"
+            "print(json.dumps(beacon_ws.differs_beyond_margin(1200, 300, 1160, 280)))\n"
+            "print(json.dumps(beacon_ws.differs_beyond_margin(1200, 50, 900, 40)))\n"
+        )
+    assert result.ok, result.stderr
+
+    close, apart = [json.loads(line) for line in result.stdout.strip().splitlines()]
+    # 40 apart, margins of 300 and 280: not separable.
+    assert close["differs"] is False and close["difference"] == 40.0
+    # 300 apart, margins of 50 and 40: separable.
+    assert apart["differs"] is True
+
+
+def test_who_the_answer_serves_is_computed_against_everywhere_else(tmp_path):
+    """A priority set that never checks who it selected has skipped the part that matters."""
+    grid = _grid()
+    # Everyone in the corridor is in group A; everyone outside is in group B.
+    grid["group_a"] = [100 if c else 10 for c in grid["corridor"]]
+    grid["group_b"] = [10 if c else 100 for c in grid["corridor"]]
+
+    workspace = Workspace(tmp_path)
+    workspace.stage("cells", grid)
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws, json\n"
+            "cells = beacon_ws.load('cells')\n"
+            "print(json.dumps(beacon_ws.who_it_serves(cells, 'corridor', ['group_a','group_b'])))\n"
+        )
+    assert result.ok, result.stderr
+
+    served = json.loads(result.stdout.strip())
+    assert served["group_a"]["ratio"] > 1, "group A must read as overrepresented in the selection"
+    assert served["group_b"]["ratio"] < 1
+
+
+def test_comparing_a_selection_to_itself_is_refused(tmp_path):
+    """Selecting everything leaves nothing to compare against, and a ratio of 1.0 would read
+    as a finding of perfect balance rather than as an absent comparison."""
+    grid = _grid()
+    grid["all"] = True
+    grid["pop"] = 10
+
+    workspace = Workspace(tmp_path)
+    workspace.stage("cells", grid)
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws\n"
+            "cells = beacon_ws.load('cells')\n"
+            "beacon_ws.who_it_serves(cells, 'all', ['pop'])\n"
+        )
+    assert not result.ok
+    assert "no comparison to make" in result.stderr

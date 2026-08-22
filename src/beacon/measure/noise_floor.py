@@ -1,5 +1,12 @@
 """Noise floor for the CDC/ATSDR Social Vulnerability Index, propagated from published margins.
 
+The approach is not ours: Saba & Ash (2026, PLOS One 21(8):e0354333) embed ACS
+sampling variability into the CDC SVI by Monte Carlo across eight states and report
+that a third of tracts shift ranking category against the deterministic index. What is
+done with it here is different -- the floor is used as the threshold deciding which
+analytic choices an agent may settle alone -- but the measurement itself is theirs and
+is cited rather than reinvented.
+
 The CDC SVI service exposes the entire index pipeline for the tract-level overall layer: the
 ``E_`` estimates, their ``M_`` margins of error (27 matched pairs), the ``EP_`` percentages
 computed from them, the sixteen ``EPL_`` percentile ranks computed from the percentages, the

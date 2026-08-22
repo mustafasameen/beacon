@@ -125,6 +125,202 @@ def choice(name, default=None):
     return current.get(name, default)
 
 
+def differs_beyond_margin(a, moe_a, b, moe_b):
+    """Whether two survey estimates are far enough apart to be told apart.
+
+    American Community Survey estimates are published with a margin of error, and at census-tract
+    level those margins are often large relative to the difference between two tracts. Ranking on
+    the point estimates alone treats a gap of 40 people between two tracts as real when both
+    carry margins of 300.
+
+    This is the Census Bureau's own published test for comparing two estimates: the difference is
+    distinguishable when it exceeds the square root of the sum of the squared margins. Nothing
+    clever, and it is the check nobody runs.
+
+    Returns a dict with ``differs`` (bool), the ``difference``, and ``threshold`` it had to beat.
+
+    Use it before saying one place is worse than another on survey data. If it comes back False,
+    the honest statement is that the two cannot be separated by this data -- which is a finding,
+    not a failure.
+    """
+    a, b = float(a), float(b)
+    moe_a, moe_b = abs(float(moe_a)), abs(float(moe_b))
+    difference = abs(a - b)
+    threshold = (moe_a ** 2 + moe_b ** 2) ** 0.5
+    return {
+        "differs": bool(difference > threshold),
+        "difference": round(difference, 4),
+        "threshold": round(threshold, 4),
+    }
+
+
+def who_it_serves(units, selected_column, group_columns, population_column=None):
+    """Who is inside the chosen set and who is outside it, by group.
+
+    The question this system exists to support is who gets helped first, so an answer that never
+    checks who it selected has skipped the part that matters. This computes, for each named
+    group, its share of the selected units against its share everywhere else, and the ratio
+    between them.
+
+    ``group_columns`` are counts by group -- the SVI and ACS both publish these per tract.
+    ``population_column`` is the denominator; without it the group counts are summed to make one.
+
+    A ratio above 1 means the group is overrepresented in what was chosen relative to the rest of
+    the region. This is a description of the selection, not a judgement about it: a priority set
+    for flood risk *should* overrepresent people in floodplains. What it is for is noticing when
+    the answer under-serves a group the request was meant to protect, which is exactly what a
+    priority set built from a mapped floodplain has been shown to do.
+    """
+    missing = [c for c in list(group_columns) + ([population_column] if population_column else [])
+               if c not in units.columns]
+    if missing:
+        raise ValueError(
+            "no column(s) %s on the units; got: %s" % (missing, list(units.columns))
+        )
+    if selected_column not in units.columns:
+        raise ValueError(
+            "no column %r to say what was selected; got: %s"
+            % (selected_column, list(units.columns))
+        )
+
+    mask = units[selected_column].astype(bool)
+    if not mask.any():
+        raise ValueError("nothing was selected, so there is nobody to compare.")
+    if mask.all():
+        raise ValueError(
+            "every unit was selected, so there is no comparison to make -- the chosen set and "
+            "the region are the same thing."
+        )
+
+    inside, outside = units[mask], units[~mask]
+    out = {}
+    for group in group_columns:
+        in_n, out_n = float(inside[group].sum()), float(outside[group].sum())
+        if population_column:
+            in_d, out_d = float(inside[population_column].sum()), float(
+                outside[population_column].sum())
+        else:
+            in_d = float(inside[list(group_columns)].sum().sum())
+            out_d = float(outside[list(group_columns)].sum().sum())
+        in_share = in_n / in_d if in_d else 0.0
+        out_share = out_n / out_d if out_d else 0.0
+        out[group] = {
+            "share_selected": round(in_share, 4),
+            "share_elsewhere": round(out_share, 4),
+            "ratio": round(in_share / out_share, 3) if out_share else None,
+        }
+    return out
+
+
+def spatial_pattern(units, selected_column=None, selected=None):
+    """Compute where the chosen units actually are. Returns numbers, not a description.
+
+    A ranking is an ATTRIBUTE operation: the geometry is a lookup key, and the answer would be
+    the same if the map were shuffled. The three things that are not attributes -- how far apart
+    the chosen units are, whether they touch, and where they sit in the region -- are what make
+    an answer geographic, and a language model asked to describe them without computing them
+    will produce a fluent and entirely invented answer. That is measured behaviour, and this
+    system has done it: one run reported clusters and kilometre distances with no geometry
+    operation anywhere in its code.
+
+    So this returns the numbers rather than asking for a description of them. Say what the
+    numbers mean; do not say anything this did not return.
+
+    Give either ``selected_column`` (a boolean column on ``units``) or ``selected`` (a list of
+    values matching the frame's index or first column). Returns a dict:
+
+    * ``pieces`` -- how many contiguous groups the chosen units form once dissolved. Twelve
+      touching units are a corridor to stage around; twelve scattered ones are twelve problems.
+    * ``touching`` -- how many chosen units share a boundary with another chosen unit.
+    * ``nearest_km_mean`` / ``_max`` -- distance from each chosen unit to the nearest other
+      chosen one. A unit far from any other is a different problem from one with neighbours.
+    * ``spread_km`` -- the greatest distance between any two chosen units.
+    * ``offset_km`` and ``bearing`` -- how far the chosen units' centre sits from the centre of
+      all units, and in which direction. This is what "concentrated in the north-east" means
+      when it is measured rather than guessed.
+    * ``share_of_area`` -- the chosen units' share of the total area.
+    """
+    import numpy as _np
+
+    frame = units
+    if selected_column is not None:
+        if selected_column not in frame.columns:
+            raise ValueError(
+                "no column %r on the units; got: %s" % (selected_column, list(frame.columns))
+            )
+        mask = frame[selected_column].astype(bool)
+    elif selected is not None:
+        key = frame.columns[0]
+        mask = frame[key].astype(str).isin({str(v) for v in selected})
+    else:
+        raise ValueError(
+            "give selected_column= (a boolean column) or selected= (the identifiers of the "
+            "chosen units). Without one of them there is no selection to describe."
+        )
+
+    chosen = frame[mask]
+    if chosen.empty:
+        raise ValueError("no units were selected, so there is no pattern to compute.")
+
+    # Distances and areas are meaningless in degrees, so everything below is metric.
+    crs = frame.crs
+    work = frame if (crs is not None and not crs.is_geographic) else frame.to_crs(
+        frame.estimate_utm_crs()
+    )
+    picked = work[mask.values]
+
+    dissolved = picked.geometry.union_all() if hasattr(picked.geometry, "union_all") \
+        else picked.geometry.unary_union
+    pieces = len(getattr(dissolved, "geoms", [dissolved]))
+
+    touching = 0
+    if len(picked) > 1:
+        for i, geom in enumerate(picked.geometry):
+            others = picked.geometry.drop(picked.geometry.index[i])
+            if others.touches(geom).any() or others.intersects(geom).any():
+                touching += 1
+
+    centres = picked.geometry.centroid
+    if len(picked) > 1:
+        coords = _np.column_stack([centres.x.to_numpy(), centres.y.to_numpy()])
+        diff = coords[:, None, :] - coords[None, :, :]
+        dist = _np.sqrt((diff ** 2).sum(-1))
+        _np.fill_diagonal(dist, _np.inf)
+        nearest = dist.min(axis=1)
+        _np.fill_diagonal(dist, 0.0)
+        spread = float(dist.max())
+    else:
+        nearest = _np.array([float("nan")])
+        spread = 0.0
+
+    all_centre = work.geometry.union_all().centroid if hasattr(work.geometry, "union_all") \
+        else work.geometry.unary_union.centroid
+    picked_centre = dissolved.centroid
+    dx = picked_centre.x - all_centre.x
+    dy = picked_centre.y - all_centre.y
+    offset = float((dx ** 2 + dy ** 2) ** 0.5)
+    compass = ["east", "north-east", "north", "north-west",
+               "west", "south-west", "south", "south-east"]
+    bearing = compass[int(round(_np.degrees(_np.arctan2(dy, dx)) % 360 / 45)) % 8]
+
+    total_area = float(work.geometry.area.sum())
+    return {
+        "units_selected": int(len(picked)),
+        "units_total": int(len(work)),
+        "pieces": int(pieces),
+        "touching": int(touching),
+        "nearest_km_mean": None if _np.isnan(nearest).all() else round(
+            float(_np.nanmean(nearest)) / 1000, 3),
+        "nearest_km_max": None if _np.isnan(nearest).all() else round(
+            float(_np.nanmax(nearest)) / 1000, 3),
+        "spread_km": round(spread / 1000, 3),
+        "offset_km": round(offset / 1000, 3),
+        "bearing": bearing if offset > 0 else "centred",
+        "share_of_area": round(float(picked.geometry.area.sum()) / total_area, 4)
+        if total_area else None,
+    }
+
+
 def areal_interpolate(source, target, value_column, kind, method, weights=None,
                       weight_column=None):
     """Move a value from one set of polygons onto another that does not line up with it.
