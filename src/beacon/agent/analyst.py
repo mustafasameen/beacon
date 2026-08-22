@@ -236,8 +236,19 @@ scattered ones are twelve separate problems. That difference changes what the an
 - **Relative position.** Where do the selected units sit within the region -- clustered on one \
 edge, strung along a river or a fault, spread evenly? Say which, and say what it implies.
 
-You have geopandas, shapely and pyproj: `sjoin_nearest`, `.distance`, `.touches`, `.buffer`, \
-`dissolve` and `unary_union` are all available and none of them needs a new library.
+What is installed, and what is not. You have **geopandas, shapely, pyproj, rasterio, \
+rasterstats, numpy, pandas, matplotlib, scipy and networkx**. That covers overlay and \
+projection, zonal statistics, spatial indexing (`scipy.spatial.cKDTree`), interpolation \
+(`scipy.interpolate`) and graphs (`networkx` for shortest path, connected components, service \
+areas). `sjoin_nearest`, `.distance`, `.touches`, `.buffer`, `dissolve` and `unary_union` need \
+nothing new.
+
+Do not import anything else -- the sandbox will refuse it and you will lose the step. In \
+particular there is **no arcpy** (this system does not use ArcGIS), no pykrige, no scikit-learn, \
+no osmnx and no geopy. Reach for what is there instead: `scipy.interpolate` rather than pykrige, \
+`networkx` on a graph you build from your own geometry rather than osmnx, and `resolve_region` \
+rather than a geocoder. If the analysis genuinely cannot be done with the stack above, say so \
+in your answer rather than importing something and failing.
 
 **Compute it or do not say it.** Every spatial statement you make must come from a number your \
 code produced in the same run, and the code must print that number so it appears in your \

@@ -274,3 +274,45 @@ def test_run_with_repair_rejects_out_of_range_max_attempts():
             run_with_repair(sandbox, "print(1)", lambda c, r: c, max_attempts=11)
         with pytest.raises(ValueError):
             run_with_repair(sandbox, "print(1)", lambda c, r: c, max_attempts=0)
+
+
+def test_the_computation_libraries_the_analysis_needs_are_importable(tmp_path):
+    """Reachability, not installation. These were installed and off the allowlist, so whole
+    categories of question -- access to a hospital, egress, service coverage -- were
+    inexpressible: none of them can be answered without a graph."""
+    from beacon.sandbox import ExecutionSandbox
+
+    code = (
+        "import networkx as nx, scipy.spatial as sp, rasterstats, numpy as np\n"
+        "g = nx.Graph(); g.add_edge('a','b',weight=3); g.add_edge('b','c',weight=4)\n"
+        "print('path', nx.shortest_path_length(g,'a','c',weight='weight'))\n"
+        "print('near', round(float(sp.cKDTree(np.array([[0,0],[3,4]])).query([[0,0]])[0][0]), 1))\n"
+    )
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(code)
+
+    assert result.ok, result.stderr
+    assert "path 7" in result.stdout
+    assert "near 0.0" in result.stdout
+
+
+def test_what_the_policy_holds_back_is_still_held_back(tmp_path):
+    """Check the checker: widening the allowlist must not have widened it generally."""
+    from beacon.sandbox import ExecutionSandbox
+
+    for blocked, reason in (
+        ("subprocess", "external programs"),
+        ("socket", "network connections"),
+        ("ctypes", "native code"),
+    ):
+        with ExecutionSandbox(timeout=60, workdir=tmp_path) as sandbox:
+            result = sandbox.run(f"import {blocked}\n")
+        assert not result.ok, f"{blocked} must stay blocked"
+        # Named modules say why, rather than only that they are absent: the reason is what
+        # tells the agent to solve the problem differently instead of trying a synonym.
+        assert reason in result.stderr, f"{blocked} must say why it is blocked"
+
+    with ExecutionSandbox(timeout=60, workdir=tmp_path) as sandbox:
+        unlisted = sandbox.run("import pykrige\n")
+    assert not unlisted.ok
+    assert "allowlist" in unlisted.stderr

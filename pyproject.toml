@@ -17,6 +17,9 @@ dependencies = [
     "pyproj>=3.6",
     "rasterio>=1.3",
     "rasterstats>=0.19",
+    # Reachable from the sandbox, so declared rather than relied on as a transitive import.
+    "scipy>=1.11",
+    "networkx>=3.0",
     "numpy>=1.26",
     "pandas>=2.0",
     "pygris>=0.2",

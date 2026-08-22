@@ -76,6 +76,20 @@ ALLOWED_IMPORTS: frozenset[str] = frozenset(
         "numpy",
         "pandas",
         "matplotlib",
+        # Computation the analysis genuinely needs and could not otherwise reach. Each is
+        # already an installed dependency and each is pure computation -- no network, no
+        # subprocess, no native-code handle beyond what numpy and rasterio already carry --
+        # so they sit in the same class as the stack above rather than widening what this
+        # policy is holding back.
+        #
+        # Without them the agent cannot answer whole categories of question the challenge
+        # names. networkx is the sharpest: nothing about access to a hospital, egress from a
+        # neighbourhood, or service coverage is expressible without a graph. scipy carries
+        # spatial indexing and interpolation; rasterstats is the zonal machinery the
+        # deterministic path already uses and the agent could only reach through a tool.
+        "scipy",
+        "networkx",
+        "rasterstats",
         # This package's own modules.
         "beacon",
         # The workspace helper this run staged into the sandbox's own working directory: it is

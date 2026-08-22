@@ -499,3 +499,40 @@ def test_raw_components_are_preferred_over_a_blended_composite():
     flat = SYSTEM.replace("\\\n", "")
     assert "double-count" in flat
     assert "raw components" in flat.lower()
+
+
+def test_the_prompt_names_what_is_not_installed_as_well_as_what_is():
+    """Sandbox enforcement and a prompt rule are complements, not alternatives.
+
+    The import guard refuses `arcpy` at the moment of import, which costs the agent a step and
+    tells it only that something was refused. Naming the absent libraries and their replacements
+    up front is what stops the attempt being made -- models trained on GIS corpora reach for
+    arcpy by default, and the guard alone was reported insufficient for smaller models.
+    """
+    from beacon.agent.analyst import SYSTEM
+
+    flat = SYSTEM.replace("\\\n", "")
+    for absent in ("arcpy", "pykrige", "scikit-learn", "osmnx"):
+        assert absent in flat, f"the prompt must name {absent} as unavailable"
+    for present in ("scipy", "networkx", "rasterstats"):
+        assert present in flat, f"the prompt must name {present} as available"
+    assert "scipy.interpolate" in flat, "an unavailable library needs its replacement named"
+
+
+def test_the_prompt_and_the_sandbox_allowlist_agree():
+    """A prompt promising a library the guard refuses costs a step and reads as a broken tool.
+
+    The reverse -- an allowed library nobody mentions -- is a capability the agent never uses.
+    """
+    from beacon.agent.analyst import SYSTEM
+    from beacon.sandbox.policy import ALLOWED_IMPORTS
+
+    flat = SYSTEM.replace("\\\n", "")
+    for promised in ("geopandas", "shapely", "pyproj", "rasterio", "rasterstats",
+                     "numpy", "pandas", "matplotlib", "scipy", "networkx"):
+        assert promised in flat
+        assert promised in ALLOWED_IMPORTS, f"the prompt promises {promised}; the guard blocks it"
+    for named_absent in ("arcpy", "pykrige", "osmnx"):
+        assert named_absent not in ALLOWED_IMPORTS, (
+            f"the prompt says {named_absent} is unavailable but the guard allows it"
+        )
