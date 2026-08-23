@@ -42,6 +42,19 @@ immediate life safety against long-term recovery, and no amount of measurement r
 system routes each choice accordingly: settle it, report a range across the alternatives, or put it
 to a person.
 
+**A measurement over recorded choices is worth what the record is worth.** A decision the
+analysis made without recording it is fixed for the whole sweep, so the sweep cannot see it and
+reports a stability the run does not have. Running one request several times and comparing the
+spread between answers against the spread the record reproduces says what share of the system's
+own variability its record accounts for.
+
+Two readers run over finished runs. One ranks the walls runs hit by how many separate runs hit
+each, since a failure in six runs is a defect and a failure in one is an incident. The other
+checks every number in a write-up against the code that ran: a quantity is computed when it
+appears in a cell's output and nowhere in that cell's source, and typed when it appears in both.
+A measurement that was typed was not measured, and that difference is invisible in the output
+alone.
+
 The deliverable is therefore not a single map. It is a result under each competing definition,
 the core that survives all of them, and a plain statement of what was decided by whom.
 
@@ -101,6 +114,7 @@ beacon check            # probe every source for liveness
 beacon run "assess flood risk to hospitals in Harris County, Texas"
 beacon run "which census tracts in Sonoma County, California are most exposed to wildfire"
 beacon failures runs/   # read run transcripts back and report what fails across them
+beacon trace runs/      # check every number in each write-up against the code that ran
 ```
 
 The hazard and the county come from the request. Any US county resolves live against the Census
@@ -137,6 +151,12 @@ PYTHONPATH=src streamlit run src/beacon/ui/app.py
 ```
 
 ## A worked example
+
+[`examples/battery/`](examples/battery/) holds the twelve requests the system is evaluated
+against: six question shapes over three hazards and three unit types, across five counties in
+three states, each annotated with the capability it reaches. Nothing scores them against an
+expected answer, because a priority set has none; the runs are read back with the two commands
+above.
 
 [`examples/run/`](examples/run/) holds one real run end to end, with the figures inline — the
 question, the three things it stopped to ask a person, the four figures it chose to draw, the
@@ -201,9 +221,11 @@ src/beacon/
   spatial/         coordinate-system discipline, region alignment and the
                    spatial operators, all reached from generated code so the
                    guards apply to the agent's own work
-  measure/         the measured noise floor and the exact variance decomposition
-  check/           the critic and the routing gate: what grades a run, kept
-                   where the agent cannot call it
+  measure/         the measured noise floor, the exact variance decomposition,
+                   how far a group's exclusion moves across the alternatives,
+                   and what share of a run's variability its record explains
+  check/           the critic, the routing gate and the claim-traceability
+                   audit: what grades a run, kept where the agent cannot call it
   hitl/            the human checkpoints and how a question is put
   sandbox/         kernel-enforced isolation for generated code
   analysis/        the trade-off frontier, the weight sweep and what stays
