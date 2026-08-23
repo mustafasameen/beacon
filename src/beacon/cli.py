@@ -284,7 +284,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         with ExecutionSandbox(timeout=300, workdir=workdir) as sandbox:
             run = run_everything(
                 prompt=args.prompt,
-                runtime=AgentRuntime(manifest=manifest, state_dir=workdir),
+                runtime=AgentRuntime(
+                    manifest=manifest, state_dir=workdir,
+                    **({"max_steps": args.max_steps} if args.max_steps else {}),
+                ),
                 workspace=Workspace(workdir),
                 sandbox=sandbox,
                 manifest=manifest,
@@ -294,6 +297,28 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"run failed: {type(exc).__name__}: {exc}")
         if manifest.stopped_at:
             print(f"stopped at: {manifest.stopped_at}")
+
+        # Persist what the loop did before it failed. A failed run is the one whose record is
+        # worth reading, and writing nothing here is what made the failure corpus impossible to
+        # build: every wall the agent hit was lost the moment it hit one too many.
+        partial = getattr(exc, "result", None)
+        if partial is not None:
+            from beacon.agent.runlog import write_run_log
+            from types import SimpleNamespace
+
+            try:
+                path = write_run_log(
+                    SimpleNamespace(
+                        analyst=SimpleNamespace(result=partial, result_meta={}),
+                        manifest=getattr(exc, "manifest", manifest),
+                    ),
+                    out,
+                    model=config.model(),
+                )
+                print(f"transcript written to {path}")
+                print("read it back with:  beacon failures " + str(out))
+            except Exception as writing:  # noqa: BLE001 -- a lost trace must not mask the failure
+                print(f"(the transcript could not be written: {writing})")
         return 1
 
     # Put the escalated choices to a person. Without this the gate decides what needs asking and
@@ -503,6 +528,9 @@ def cmd_manifest(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------------------------
 
 
+from beacon.agent.runtime import DEFAULT_MAX_STEPS
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="beacon",
@@ -544,6 +572,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="DIR",
         help="directory to write the run's manifest into",
+    )
+    p_run.add_argument(
+        "--max-steps", type=int, default=None, metavar="N",
+        help=(
+            "ceiling on agent loop iterations (default: %d). Raise it for a request needing "
+            "several sources; a run that reaches the ceiling says so rather than reporting a "
+            "partial answer as a finished one." % DEFAULT_MAX_STEPS
+        ),
     )
     p_run.set_defaults(func=cmd_run)
 

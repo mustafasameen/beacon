@@ -51,7 +51,13 @@ DEFAULT_MODEL = config.DEFAULT_MODEL
 #: :class:`AgentResult` (``hit_step_cap=True``) and, when a manifest is attached, written to
 #: it -- never passed over silently, the same fail-closed reasoning as
 #: ``Manifest.require_complete``.
-DEFAULT_MAX_STEPS = 12
+#:
+#: The ceiling bounds a runaway loop; it is not a target. A real request spends steps before the
+#: analysis begins at all -- resolving the region, listing sources, reading two or three
+#: handbooks, fetching, inspecting what arrived -- and a ceiling that stops the loop mid-analysis
+#: reports a failure that is the ceiling's doing rather than the agent's. Measured against a live
+#: county request, acquisition alone reached the previous ceiling of 12.
+DEFAULT_MAX_STEPS = 24
 
 #: This runtime always streams (see :meth:`AgentRuntime._send`), so the SDK's non-streaming
 #: timeout guard never applies; 64000 gives a multi-step tool-calling turn room to think and

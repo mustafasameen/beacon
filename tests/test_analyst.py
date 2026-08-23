@@ -538,3 +538,29 @@ def test_the_prompt_and_the_sandbox_allowlist_agree():
         assert named_absent not in ALLOWED_IMPORTS, (
             f"the prompt says {named_absent} is unavailable but the guard allows it"
         )
+
+
+def test_a_failed_analysis_carries_its_own_record(tmp_path):
+    """A run that fails is the one worth reading. Raising a bare message loses the trace at
+    exactly the moment it becomes evidence, so the failure carries the loop's result and the
+    manifest and a caller can persist them the way a finished run does."""
+    from beacon.agent.analyst import AnalysisFailed
+
+    responses = [message(stop_reason="end_turn", content=[text_block("I am done")])]
+    manifest = Manifest(run_id="t", prompt="rank tracts")
+    sandbox = SimpleNamespace(run=lambda *a, **k: SimpleNamespace(ok=True, stdout="", stderr=""))
+
+    with pytest.raises(AnalysisFailed) as caught:
+        run_analyst(
+            prompt="rank tracts",
+            runtime=_runtime(responses),
+            manifest=manifest,
+            workspace=Workspace(tmp_path),
+            sandbox=sandbox,
+            repair=False,
+            preflight=_declared(),
+        )
+
+    assert caught.value.result is not None
+    assert caught.value.result.steps >= 1
+    assert caught.value.manifest is manifest

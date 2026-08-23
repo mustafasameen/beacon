@@ -349,7 +349,18 @@ in the same voice: you are telling someone what you found, not filing a report a
 
 
 class AnalysisFailed(BeaconError):
-    """The agent loop ended without a result the run can verify."""
+    """The agent loop ended without a result the run can verify.
+
+    The failure carries the loop's own record. A run that fails is the run most worth reading:
+    it is the one whose transcript shows which wall was hit and how often. Raising a bare message
+    loses the trace at exactly the moment it becomes evidence, so ``result`` and ``manifest`` are
+    attached and a caller can persist them the same way a finished run does.
+    """
+
+    def __init__(self, message: str, *, result: Any = None, manifest: Any = None) -> None:
+        super().__init__(message)
+        self.result = result
+        self.manifest = manifest
 
 
 @dataclass
@@ -634,7 +645,9 @@ def run_analyst(
     if result.refused:
         raise AnalysisFailed(
             f"{STAGE}: the model refused the request "
-            f"(category: {result.refusal_category or 'unspecified'}), so no analysis was run."
+            f"(category: {result.refusal_category or 'unspecified'}), so no analysis was run.",
+            result=result,
+            manifest=manifest,
         )
 
     try:
@@ -648,7 +661,9 @@ def run_analyst(
         )
         raise AnalysisFailed(
             f"{STAGE}: the loop ended after {result.steps} step(s) without saving a ranking.{cap} "
-            f"Underlying error: {exc}"
+            f"Underlying error: {exc}",
+            result=result,
+            manifest=manifest,
         ) from exc
 
     return AnalystRun(
