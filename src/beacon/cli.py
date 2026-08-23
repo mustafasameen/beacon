@@ -376,6 +376,52 @@ def cmd_trace(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reverify(args: argparse.Namespace) -> int:
+    """Redo the decomposition, the routing and the grading on a run that already happened.
+
+    Costs compute and no tokens, so a change to how the answer is measured can be checked
+    against a real run as often as it takes.
+    """
+    from beacon.agent import reverify as rebuild_run
+    from beacon.agent.verify import verify
+
+    try:
+        rebuilt = rebuild_run.rebuild(args.path)
+    except rebuild_run.CannotRebuild as exc:
+        print(f"cannot rebuild: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"run        {rebuilt.directory.name}")
+    print(f"prompt     {rebuilt.prompt}")
+    print(f"choices    {len(rebuilt.choices)} recorded")
+    for choice in rebuilt.choices:
+        alts = ", ".join(str(a) for a in choice.alternatives) or "(none)"
+        print(f"             {choice.name} = {choice.taken!r}  against {alts}")
+
+    swept = rebuild_run.replay(rebuilt, max_configurations=args.max_configurations)
+    ran = sum(1 for r in swept.results if r.ok)
+    print(f"\nreplayed   {ran} of {len(swept.results)} configuration(s) ran")
+
+    try:
+        verified = verify(sweep=swept, manifest=rebuilt.manifest, k=args.top_k,
+                          analysis_code=rebuilt.code)
+    except ValueError as exc:
+        print(f"nothing to decompose: {exc}", file=sys.stderr)
+        return 1
+
+    print("\neffects, largest first:")
+    for effect in sorted(verified.sensitivity.effects, key=lambda e: -e.total_effect):
+        print(f"  {effect.total_effect:6.3f} total  {effect.first_order:6.3f} first  "
+              f"{effect.choice}")
+    print(f"\nfloor      {'measured' if verified.floor_measured else 'not measured in this pass'}")
+    print(f"routing    {len(verified.decisions)} decision(s)")
+    if verified.findings:
+        print(f"findings   {len(verified.findings)}")
+        for finding in verified.findings[:8]:
+            print(f"             [{getattr(finding, 'severity', '?')}] {getattr(finding, 'message', finding)}"[:150])
+    return 0
+
+
 def cmd_manifest(args: argparse.Namespace) -> int:
     """Read a written manifest and print a human-readable summary of the run."""
     path: Path = args.path
@@ -522,6 +568,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="a run directory, a directory of run directories, or one transcript.jsonl",
     )
     p_trace.set_defaults(func=cmd_trace)
+
+    p_reverify = subparsers.add_parser(
+        "reverify", help="re-run a finished run's measurement half, without calling a model"
+    )
+    p_reverify.add_argument("path", type=Path, metavar="RUN_DIR", help="a finished run directory")
+    p_reverify.add_argument(
+        "--top-k", type=int, default=20, metavar="K", help="priority set size (default: 20)"
+    )
+    p_reverify.add_argument(
+        "--max-configurations", type=int, default=None, metavar="N",
+        help="cap the replay, for a quick pass over a wide multiverse",
+    )
+    p_reverify.set_defaults(func=cmd_reverify)
 
     p_manifest = subparsers.add_parser("manifest", help="summarise a written manifest")
     p_manifest.add_argument("path", type=Path, metavar="PATH", help="path to a manifest JSON file")

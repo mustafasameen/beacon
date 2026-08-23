@@ -1,0 +1,164 @@
+"""A finished run's measurement half is redone from disk, with no model involved.
+
+Each case builds a run directory the way a real run leaves one: a transcript holding the code
+that ran, a manifest holding the choices and their alternatives, and a workspace holding the
+layers the analysis read. What is checked is that those three are enough, and that a directory
+missing one of them says which.
+"""
+
+from __future__ import annotations
+
+import json
+
+import geopandas as gpd
+import pytest
+from shapely.geometry import Point
+
+from beacon.agent.reverify import CannotRebuild, rebuild, replay
+from beacon.agent.workspace import Workspace
+
+CODE = (
+    "import beacon_ws\n"
+    "t = beacon_ws.load('tracts')\n"
+    "w = beacon_ws.choice('weighting', 0.5)\n"
+    "t['score'] = t['svi'] * w + t['eal'] * (1 - w)\n"
+    "beacon_ws.save_result(t, 'GEOID', 'score', 'a blend', 'census tracts')\n"
+)
+
+DRAFT = "import beacon_ws\nt = beacon_ws.load('tracts')\nprint(len(t))\n"
+
+
+def _tracts(n: int = 10) -> gpd.GeoDataFrame:
+    return gpd.GeoDataFrame(
+        {
+            "GEOID": [f"48201{i:04d}" for i in range(n)],
+            "svi": [round((i * 17 % 100) / 100, 2) for i in range(n)],
+            "eal": [round((i * 31 % 100) / 100, 2) for i in range(n)],
+        },
+        geometry=[Point(i % 4, i // 4) for i in range(n)],
+        crs="EPSG:4326",
+    )
+
+
+def _cell(index: int, code: str, ok: bool = True, error: bool = False) -> dict:
+    return {
+        "event": "tool_call", "index": index, "name": "run_code", "is_error": error,
+        "input": {"code": code}, "output": {"ok": ok, "stdout": "done"},
+    }
+
+
+def _run_dir(tmp_path, *, cells=None, choices=None, workspace=True, manifest=True,
+             transcript=True):
+    directory = tmp_path / "run-a"
+    directory.mkdir(parents=True, exist_ok=True)
+
+    if workspace:
+        space = Workspace(directory / "workspace")
+        space.stage("tracts", _tracts(), role="boundary", source="test")
+
+    if transcript:
+        events = [{"event": "run", "prompt": "which tracts are worst"}]
+        events += cells if cells is not None else [_cell(0, CODE)]
+        events.append({"event": "final_text", "text": "done"})
+        (directory / "transcript.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in events)
+        )
+
+    if manifest:
+        (directory / "manifest-2026.json").write_text(json.dumps({
+            "run_id": "run-a",
+            "prompt": "which tracts are worst",
+            "choices": choices if choices is not None else [{
+                "name": "weighting", "taken": 0.5, "alternatives": [0.2, 0.8],
+                "kind": "technical", "rationale": "how the two inputs balance",
+                "stage": "analyst", "settled_by": "default",
+            }],
+        }))
+    return directory
+
+
+def test_a_finished_run_yields_its_code_choices_and_layers(tmp_path):
+    rebuilt = rebuild(_run_dir(tmp_path))
+
+    assert rebuilt.prompt == "which tracts are worst"
+    assert "save_result" in rebuilt.code
+    assert [c.name for c in rebuilt.choices] == ["weighting"]
+    assert rebuilt.choices[0].alternatives == [0.2, 0.8]
+    assert "tracts" in rebuilt.workspace.layers
+
+
+def test_the_cell_that_saved_the_answer_is_the_one_recovered(tmp_path):
+    """A run usually prints a draft before it saves anything; the draft is not the analysis."""
+    rebuilt = rebuild(_run_dir(tmp_path, cells=[_cell(0, DRAFT), _cell(1, CODE)]))
+
+    assert rebuilt.code == CODE
+
+
+def test_the_last_saving_cell_wins_when_an_analysis_was_refined(tmp_path):
+    later = CODE.replace("0.5", "0.7")
+    rebuilt = rebuild(_run_dir(tmp_path, cells=[_cell(0, CODE), _cell(1, later)]))
+
+    assert "0.7" in rebuilt.code
+
+
+def test_a_failed_cell_is_not_treated_as_the_analysis(tmp_path):
+    broken = CODE.replace("save_result", "save_result")  # same call, but the cell errored
+    rebuilt = rebuild(_run_dir(
+        tmp_path, cells=[_cell(0, CODE), _cell(1, broken, ok=False, error=True)]))
+
+    assert rebuilt.code == CODE
+
+
+def test_replaying_the_recovered_analysis_runs_every_alternative(tmp_path):
+    """The point of the whole module: the sweep happens again, with no model in it."""
+    swept = replay(rebuild(_run_dir(tmp_path)), timeout=120)
+
+    assert len(swept.results) == 3          # the taken value and its two alternatives
+    assert all(r.ok for r in swept.results)
+    assert {r.assignment["weighting"] for r in swept.results} == {0.5, 0.2, 0.8}
+
+
+def test_a_replay_reproduces_the_answer_it_was_given(tmp_path):
+    """The configuration matching what the run recorded must return what the run delivered,
+    or the rebuild changed the analysis rather than repeating it."""
+    swept = replay(rebuild(_run_dir(tmp_path)), timeout=120)
+
+    taken = next(r for r in swept.results if r.assignment["weighting"] == 0.5)
+    assert taken.ranking is not None and not taken.ranking.empty
+
+
+def test_a_run_without_a_transcript_says_the_code_is_unknown(tmp_path):
+    with pytest.raises(CannotRebuild, match="no transcript"):
+        rebuild(_run_dir(tmp_path, transcript=False))
+
+
+def test_a_run_without_its_workspace_says_the_layers_are_gone(tmp_path):
+    with pytest.raises(CannotRebuild, match="no workspace"):
+        rebuild(_run_dir(tmp_path, workspace=False))
+
+
+def test_a_run_without_a_manifest_says_the_alternatives_are_unknown(tmp_path):
+    with pytest.raises(CannotRebuild, match="no manifest"):
+        rebuild(_run_dir(tmp_path, manifest=False))
+
+
+def test_a_run_that_saved_nothing_has_no_measurement_half_to_redo(tmp_path):
+    with pytest.raises(CannotRebuild, match="saved an answer"):
+        rebuild(_run_dir(tmp_path, cells=[_cell(0, DRAFT)]))
+
+
+def test_a_shortened_code_field_is_refused_rather_than_run_in_part(tmp_path):
+    """Long fields are stored head-and-tail. Executing the halves would run a different
+    analysis, and reporting the result as a rebuild would be wrong."""
+    clipped = {
+        "event": "tool_call", "index": 0, "name": "run_code", "is_error": False,
+        "input": {"code": {"clipped": True, "head": "import beacon_ws", "tail": "save_result(x)"}},
+        "output": {"ok": True, "stdout": ""},
+    }
+    with pytest.raises(CannotRebuild, match="shortened copy"):
+        rebuild(_run_dir(tmp_path, cells=[clipped]))
+
+
+def test_a_directory_that_is_not_one_says_so(tmp_path):
+    with pytest.raises(CannotRebuild, match="is not a directory"):
+        rebuild(tmp_path / "nowhere")
