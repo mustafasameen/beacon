@@ -349,6 +349,33 @@ def cmd_failures(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_trace(args: argparse.Namespace) -> int:
+    """Report which of a write-up's numbers were computed, typed, or produced by nothing.
+
+    Reports each run separately. A rate over a pile of runs would hide the case that matters,
+    which is one sentence carrying an operational recommendation built on a quantity nothing
+    measured.
+    """
+    from beacon.agent.failures import find_logs, read_log
+    from beacon.check.traceability import audit, report
+
+    path: Path = args.path
+    if not path.exists():
+        print(f"could not read {path}: no such file or directory", file=sys.stderr)
+        return 1
+
+    logs = list(find_logs(path))
+    if not logs:
+        print("No transcripts found.")
+        return 0
+
+    for index, log in enumerate(logs):
+        if len(logs) > 1:
+            print(f"{'' if index == 0 else chr(10)}{log.parent.name}")
+        print(report(audit(read_log(log))))
+    return 0
+
+
 def cmd_manifest(args: argparse.Namespace) -> int:
     """Read a written manifest and print a human-readable summary of the run."""
     path: Path = args.path
@@ -486,6 +513,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="how many distinct failures to list (default: 10)",
     )
     p_failures.set_defaults(func=cmd_failures)
+
+    p_trace = subparsers.add_parser(
+        "trace", help="check that every number in a run's write-up came from something that ran"
+    )
+    p_trace.add_argument(
+        "path", type=Path, metavar="PATH",
+        help="a run directory, a directory of run directories, or one transcript.jsonl",
+    )
+    p_trace.set_defaults(func=cmd_trace)
 
     p_manifest = subparsers.add_parser("manifest", help="summarise a written manifest")
     p_manifest.add_argument("path", type=Path, metavar="PATH", help="path to a manifest JSON file")
