@@ -130,8 +130,8 @@
   <g class="icoT" stroke="#3f8a79" transform="translate(16,10)">
     <path d="M2.5 1h7l3.5 3.5v8h-10.5z"/><path d="M5 8h5M5 10.5h3.4"/></g>
   <text x="40" y="21" class="sup-t" fill="#16211c">Spatial operators</text>
-  <text x="14" y="41" class="sup-s" fill="#57685f">Size, distance, topology, nearest.</text>
-  <text x="14" y="53" class="sup-s" fill="#57685f">Projected first: metres, not degrees.</text>
+  <text x="14" y="41" class="sup-s" fill="#57685f">Size, distance, topology, nearest,</text>
+  <text x="14" y="53" class="sup-s" fill="#57685f">across granularities. Metres, not degrees.</text>
 </g>
 
 <!-- sandbox note -->
