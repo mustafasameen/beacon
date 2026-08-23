@@ -38,6 +38,7 @@ from beacon.agent.tools import (
     make_describe_source_tool,
     make_list_sources_tool,
     make_readings_tool,
+    make_take_reading_tool,
     make_record_choice_tool,
     make_resolve_region_tool,
     make_run_code_tool,
@@ -83,9 +84,9 @@ is the wrong answer, however well computed.
 Say what the contested words mean before you compute with them. Call readings(term) first: \
 this project writes down the defensible readings of words like vulnerable, fair and best, and \
 taking one of those beats inventing your own, because a reading a field recognises and a \
-plausible invention look the same from where you sit. Take one, record it with record_choice as \
-a VALUE choice whose alternatives are the other ids it returned, and read it back through \
-beacon_ws.choice so the analysis branches on it. If readings(term) comes back empty nobody has \
+plausible invention look the same from where you sit. Take one by calling \
+take_reading(term, reading_id) with the id exactly as it was given, never the sentence \
+describing it, and read it back through beacon_ws.choice so the analysis branches on it. If readings(term) comes back empty nobody has \
 written that word down, so state your own reading and record it the same way. \
 A request about which places \
 are most "vulnerable", most "at risk", "equitably" served or "optimally" covered does not name a \
@@ -585,6 +586,7 @@ def build_tools(
         make_list_sources_tool(),
         make_describe_source_tool(),
         make_readings_tool(),
+        make_take_reading_tool(manifest=manifest, stage=STAGE),
         make_resolve_region_tool(manifest=manifest),
         make_fetch_tool(workspace, manifest),
         make_inspect_tool(workspace),

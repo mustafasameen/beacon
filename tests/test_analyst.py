@@ -29,6 +29,7 @@ EXPECTED_TOOLS = {
     "list_sources",
     "describe_source",
     "readings",
+    "take_reading",
     "resolve_region",
     "fetch",
     "inspect",

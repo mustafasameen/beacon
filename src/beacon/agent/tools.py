@@ -284,6 +284,97 @@ def make_readings_tool() -> ToolSpec:
     )
 
 
+def make_take_reading_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
+    """Record which reading of a contested word the analysis took, by its id.
+
+    Splitting this from ``record_choice`` is enforcement rather than tidiness. Told to record a
+    reading, a model records the sentence describing it, because the sentence is what it just
+    read and what it would say to a person. A sentence cannot be bound back to code, so the
+    replay has nothing to vary and the choice is decorative: it appears in the record, reports no
+    effect, and reads as stability the run never demonstrated.
+
+    Here the id is the only thing that can be recorded, an unknown id is refused with the valid
+    ones listed, and the alternatives are filled in from the file rather than retyped. The tool
+    also returns the reading's columns, so the code that follows has what it needs to compute
+    the reading it just committed to.
+    """
+
+    def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
+        term = str(tool_input.get("term", "")).strip().lower()
+        chosen = str(tool_input.get("reading_id", "")).strip()
+        if not term or not chosen:
+            raise ToolError("take_reading requires a 'term' and a 'reading_id'.")
+
+        try:
+            available = knowledge.readings_for(term)
+        except knowledge.DefinitionError as exc:
+            raise ToolError(str(exc)) from exc
+        if not available:
+            raise ToolError(
+                f"no readings are written down for {term!r}. Call readings first to see which "
+                f"terms have them; for a term with none, state your own reading and record it "
+                f"with record_choice."
+            )
+
+        match = next((r for r in available if r.id == chosen), None)
+        if match is None:
+            raise ToolError(
+                f"{chosen!r} is not a reading of {term!r}. Pass one of these ids exactly: "
+                f"{', '.join(r.id for r in available)}. Record the id, not the sentence "
+                f"describing it: the id is what the analysis reads back and what the replay "
+                f"varies."
+            )
+
+        name = f"{term}_reading"
+        manifest.record_choice(
+            Choice(
+                name=name,
+                taken=match.id,
+                alternatives=knowledge.alternatives(available, match.id),
+                kind=ChoiceKind.VALUE,
+                rationale=match.statement,
+                stage=stage,
+                settled_by=Settlement.DEFAULT,
+            )
+        )
+        return {
+            "recorded_as": name,
+            "taken": match.id,
+            "alternatives": knowledge.alternatives(available, match.id),
+            "statement": match.statement,
+            "columns": list(match.columns),
+            "operation": match.operation,
+            "next": (
+                f"Read it back in your code with beacon_ws.choice({name!r}, {match.id!r}) and "
+                f"branch on the value, so the analysis actually computes the reading it recorded."
+            ),
+        }
+
+    return ToolSpec(
+        name="take_reading",
+        description=(
+            "Commit to one of the readings that 'readings' returned, by its id. Call this "
+            "instead of record_choice for any contested word that has written readings: it "
+            "records the choice with the other ids as its alternatives, and returns the columns "
+            "that reading is computed from. Pass the id exactly as 'readings' gave it, never the "
+            "sentence describing it. A reading recorded as a sentence cannot be varied by the "
+            "replay, so it would report no effect however much it actually matters."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "term": {"type": "string", "description": "The contested word, for example 'vulnerability'."},
+                "reading_id": {
+                    "type": "string",
+                    "description": "The id of the reading taken, exactly as 'readings' returned it.",
+                },
+            },
+            "required": ["term", "reading_id"],
+        },
+        handler=handler,
+    )
+
+
 def make_resolve_region_tool(
     *, resolved_names: set[str] | None = None, manifest: Manifest | None = None
 ) -> ToolSpec:
@@ -617,6 +708,36 @@ _SETTLEMENT_BY_KIND: dict[ChoiceKind, Settlement] = {
 _RECORD_CHOICE_REQUIRED_FIELDS = ("name", "taken", "alternatives", "kind", "rationale")
 
 
+#: A choice naming one of these alongside a term that has written readings is the definitional
+#: choice for that term, not some other decision that mentions it: a weighting called
+#: ``vulnerability_weight`` is unaffected, while ``vulnerability_reading_selection`` is not.
+_DEFINITIONAL = ("reading", "definition", "meaning", "interpretation", "construct")
+
+
+def _refuse_prose_reading(name: str, taken: Any) -> None:
+    """Refuse a definitional choice recorded as anything but a written reading's id."""
+    lowered = name.lower()
+    if not any(word in lowered for word in _DEFINITIONAL):
+        return
+    try:
+        available = knowledge.load()
+    except knowledge.DefinitionError:
+        return
+
+    for term, readings in available.items():
+        if term not in lowered:
+            continue
+        ids = [r.id for r in readings]
+        if str(taken) in ids:
+            return
+        raise ToolError(
+            f"{taken!r} is not a written reading of {term!r}, so nothing could replay this "
+            f"choice under the alternatives. Call take_reading({term!r}, one of "
+            f"{', '.join(ids)}) instead, which records the id and fills in the alternatives. "
+            f"Record the id, never the sentence describing it."
+        )
+
+
 def make_record_choice_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
     """Build the ``record_choice`` tool, bound to one manifest and the stage calling it.
 
@@ -659,6 +780,12 @@ def make_record_choice_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
             ) from exc
 
         settled_by = _SETTLEMENT_BY_KIND[kind]
+        # A definitional choice recorded as prose is decorative: the replay has nothing to
+        # bind, so it reports no effect however much the reading actually matters. Telling the
+        # model to record the id does not hold -- across repeated runs it records the sentence
+        # it just read instead -- so the refusal lives here, where the recording happens.
+        _refuse_prose_reading(str(tool_input["name"]), tool_input["taken"])
+
         choice = Choice(
             stage=stage,
             name=str(tool_input["name"]),
