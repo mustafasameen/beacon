@@ -21,7 +21,14 @@ or inside a string. It may still be correct: a threshold the analysis chose and 
 typed and legitimate, and so is a year. But a *measurement* that is typed was not measured, and
 that distinction is invisible in the output alone.
 
-**absent** -- the number appears in no output from any cell. Nothing that ran produced it.
+**rounded** -- no cell printed the number, but one printed a value it is a rounding of. Prose
+rounds: an analysis that computes 1.603 writes "1.6x overrepresented", and demanding the full
+precision in a sentence would be asking for a worse report. The rounding is recorded rather than
+waved through, because the same test cannot tell a rounding from a coincidence and a reader may
+want to check which it was.
+
+**absent** -- the number appears in no output from any cell, and is not a rounding of one.
+Nothing that ran produced it.
 
 Years, thresholds and small counts are routinely typed for good reasons, so a raw ``typed``
 count is not a defect count. Read the contexts: the question each row asks is whether *this*
@@ -44,6 +51,21 @@ _NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
 #: clause the number is used to justify: an unbacked quantity matters most when a recommendation
 #: has been built on it, and a window that stops at the number hides exactly that.
 CONTEXT_CHARS = 160
+
+
+def _rounds_to(printed: str, claimed: str) -> bool:
+    """Whether ``claimed`` is what ``printed`` becomes when written to fewer decimal places."""
+    try:
+        source, target = float(printed), float(claimed)
+    except ValueError:
+        return False
+    if source == target:
+        return False
+    # Half a unit in the last place written, rather than round(): a value like 1.115 sits
+    # fractionally below 1.115 in binary, so round(1.115, 2) gives 1.11 while any reader and any
+    # model writes 1.12. The tolerance is what "rounds to" actually means.
+    places = len(claimed.partition(".")[2])
+    return abs(source - target) <= 0.5 * (10 ** -places) + 1e-12
 
 
 def _normalise(token: str) -> str:
@@ -134,7 +156,7 @@ class Audit:
 
     @property
     def summary(self) -> dict[str, int]:
-        return {v: len(self.of(v)) for v in ("computed", "typed", "absent")}
+        return {v: len(self.of(v)) for v in ("computed", "rounded", "typed", "absent")}
 
 
 def cells_from(events: Iterable[dict[str, Any]]) -> list[Cell]:
@@ -215,6 +237,15 @@ def audit(events: Iterable[dict[str, Any]], write_up: str | None = None) -> Audi
             result.claims.append(Claim(token, "typed", context, printed_in))
             continue
 
+        rounded_from = next(
+            (c.index for c in cells
+             if any(_rounds_to(p, token) for p in c.printed if p not in c.typed)),
+            None,
+        )
+        if rounded_from is not None:
+            result.claims.append(Claim(token, "rounded", context, rounded_from))
+            continue
+
         result.claims.append(Claim(token, "absent", context, None))
     return result
 
@@ -228,7 +259,8 @@ def report(result: Audit) -> str:
 
     lines = [
         f"{total} number(s) in the write-up across {result.cells} executed cell(s): "
-        f"{counts['computed']} computed, {counts['typed']} typed, {counts['absent']} absent.",
+        f"{counts['computed']} computed, {counts['rounded']} rounded from a computed value, "
+        f"{counts['typed']} typed, {counts['absent']} absent.",
     ]
     for verdict, heading in (
         ("absent", "Claimed, but produced by nothing that ran:"),

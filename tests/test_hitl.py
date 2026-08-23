@@ -718,3 +718,32 @@ def test_run_hitl_shows_the_recommendation_when_not_committing_first():
 
     assert "the agent recommends this" in text
     assert "the agent would have picked" not in text
+
+
+def test_one_question_sent_as_a_bare_string_is_one_question(tmp_path):
+    """A string is iterable, so listing its characters produced a declaration of 128 open
+    judgements from a single sentence, and the count reached the report as though it were real."""
+    from beacon.agent.preflight import Preflight, make_declare_tool
+    from beacon.manifest import Manifest
+
+    manifest = Manifest(run_id="t", prompt="t")
+    preflight = Preflight()
+    tool = make_declare_tool(preflight, manifest)
+
+    tool.handler({"has_open_questions": True, "questions": "Whether tracts with no residents count"})
+
+    assert preflight.open_questions == ["Whether tracts with no residents count"]
+    assert "1 open judgement(s)" in " ".join(manifest.notes)
+
+
+def test_a_list_of_questions_is_still_a_list(tmp_path):
+    from beacon.agent.preflight import Preflight, make_declare_tool
+    from beacon.manifest import Manifest
+
+    manifest = Manifest(run_id="t", prompt="t")
+    preflight = Preflight()
+    make_declare_tool(preflight, manifest).handler(
+        {"has_open_questions": True, "questions": ["first one", "second one"]}
+    )
+
+    assert preflight.open_questions == ["first one", "second one"]

@@ -59,7 +59,7 @@ def test_a_computed_measurement_is_traced_to_the_cell_that_produced_it():
 
     result = audit(events)
 
-    assert result.summary == {"computed": 1, "typed": 0, "absent": 0}
+    assert result.summary == {"computed": 1, "rounded": 0, "typed": 0, "absent": 0}
     assert result.of("computed")[0].cell == 0
 
 
@@ -129,7 +129,7 @@ def test_a_failed_cell_backs_nothing():
         "Mean exposure is 7.4.",
     )
 
-    assert audit(events).summary == {"computed": 0, "typed": 0, "absent": 1}
+    assert audit(events).summary == {"computed": 0, "rounded": 0, "typed": 0, "absent": 1}
 
 
 def test_thousands_separators_and_trailing_zeros_do_not_hide_a_match():
@@ -179,7 +179,7 @@ def test_the_write_up_defaults_to_the_agents_own_closing_account():
 
     assert write_up_of(events) == "Mean exposure is 7.4."
     assert audit(events, write_up="Nothing numeric here.").summary == {
-        "computed": 0, "typed": 0, "absent": 0}
+        "computed": 0, "rounded": 0, "typed": 0, "absent": 0}
 
 
 def test_the_report_names_the_sentence_each_unbacked_number_sits_in():
@@ -193,9 +193,21 @@ def test_the_report_names_the_sentence_each_unbacked_number_sits_in():
     assert "requires distributed staging" in text
 
 
+def test_a_number_written_to_fewer_places_is_a_rounding_not_a_fabrication():
+    """Prose rounds. An analysis computing 1.603 writes "1.6x", and demanding full precision in
+    a sentence would ask for a worse report."""
+    events = _run([_cell(0, "print(f'{r:.3f} and {s:.3f}')", "1.603 and 1.115")],
+                  "Poverty is 1.6x overrepresented and minorities 1.12x.")
+
+    result = audit(events)
+
+    assert result.summary["rounded"] == 2
+    assert result.unbacked == []
+
+
 def test_a_write_up_with_no_numbers_says_so():
     assert "No numbers" in report(audit(_run([_cell(0, "pass", "")], "It went fine.")))
-    assert Audit().summary == {"computed": 0, "typed": 0, "absent": 0}
+    assert Audit().summary == {"computed": 0, "rounded": 0, "typed": 0, "absent": 0}
 
 
 def test_numbers_are_normalised_the_same_way_wherever_they_are_read():

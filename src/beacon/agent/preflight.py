@@ -74,6 +74,16 @@ def make_declare_tool(preflight: Preflight, manifest: Manifest) -> ToolSpec:
             )
         has_open = bool(tool_input["has_open_questions"])
         questions = tool_input.get("questions") or []
+        # One question sent as a bare string is a list of one, not a list of its characters.
+        # Iterating the string instead recorded a single question as 128 of them, one letter
+        # each, and the count reached the manifest and the report as though it were real.
+        if isinstance(questions, str):
+            questions = [questions] if questions.strip() else []
+        elif not isinstance(questions, list):
+            raise ToolError(
+                f"'questions' must be a list of question strings, or one string for a single "
+                f"question; got {type(questions).__name__}."
+            )
         if has_open and not questions:
             raise ToolError(
                 "You said this request leaves something open but listed no questions. Name "
