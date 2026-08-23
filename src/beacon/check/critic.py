@@ -1,4 +1,4 @@
-"""Stage 8 · CRITIC: check a completed run against its own manifest and outputs.
+"""Check a completed run against its own manifest and outputs.
 
 Independence is the point. A critic that shares the producing agent's context inherits its
 mistakes, so the critic reads only the manifest and the run's own output objects, never

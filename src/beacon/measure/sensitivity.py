@@ -1,4 +1,4 @@
-"""Stage 7 · MEASURE: how far the priority set moves, and what moves it.
+"""How far the priority set moves, and what moves it.
 
 Two quantities come out of this stage.
 

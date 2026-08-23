@@ -1,4 +1,4 @@
-"""Stage 9 · GATE: decide what the run settles, what it spans, and what it asks.
+"""Decide what the run settles, what it spans, and what it asks.
 
 This is where the system differs from an agent that simply produces an answer. Every choice
 recorded during the run arrives here with two things attached: what kind of choice it is,
