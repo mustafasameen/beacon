@@ -17,6 +17,7 @@ error to report, and it says more than a guess made locally would.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 #: Used when nothing names a model. This was the CLI's default; the chat UI had drifted to a
 #: smaller one, and unifying on that would have quietly downgraded every run. The work here is
@@ -40,11 +41,42 @@ def model() -> str:
     A gateway usually publishes its own names for models rather than the vendor's, so this is
     free text and is never rewritten. Whatever is set here is what gets sent.
     """
+    _load_env_file()
     return _first("BEACON_MODEL") or DEFAULT_MODEL
+
+
+#: ``.env`` is what the README tells a reader to create, so it has to be read here. Without this
+#: the file is written, ignored, and the run reports a missing credential while the credential
+#: sits on disk beside the code. Values already exported win, because an operator who set one
+#: deliberately in their shell should not be silently overridden by a file.
+_LOADED = False
+
+
+def _load_env_file() -> None:
+    """Read ``.env`` from the working directory or any parent, once per process."""
+    global _LOADED
+    if _LOADED:
+        return
+    _LOADED = True
+
+    for directory in (Path.cwd(), *Path.cwd().parents, Path(__file__).resolve().parents[2]):
+        candidate = directory / ".env"
+        if not candidate.is_file():
+            continue
+        for line in candidate.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, _, value = line.partition("=")
+            name, value = name.strip(), value.strip().strip('"').strip("'")
+            if name and name not in os.environ:
+                os.environ[name] = value
+        return
 
 
 def api_key() -> str | None:
     """The credential. ``BEACON_API_KEY``, else ``ANTHROPIC_API_KEY``, else nothing."""
+    _load_env_file()
     return _first("BEACON_API_KEY", "ANTHROPIC_API_KEY")
 
 
@@ -55,6 +87,7 @@ def base_url() -> str | None:
     API works -- a proxy, a university or company gateway, a local server -- because that is
     the API this system speaks, whoever made the model behind it.
     """
+    _load_env_file()
     return _first("BEACON_BASE_URL", "ANTHROPIC_BASE_URL")
 
 
