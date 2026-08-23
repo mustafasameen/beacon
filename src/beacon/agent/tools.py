@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
 from beacon.sandbox import ExecutionResult, ExecutionSandbox, run_with_repair
+from beacon import knowledge
 from beacon.sources import registry as source_registry
 from beacon.spatial import region as region_lookup
 
@@ -220,6 +221,67 @@ def _source_parameters(cls: type) -> Any:
 # ------------------------------------------------------------------------------------------
 # resolve_region
 # ------------------------------------------------------------------------------------------
+
+
+def make_readings_tool() -> ToolSpec:
+    """Hand the agent the readings a domain expert wrote down for a contested word.
+
+    The agent can always state a reading of its own, and does so for any term nobody has written
+    readings for. What this adds is the readings a field actually recognises, which the agent has
+    no way to know it is missing: a plausible invented reading and the one an agency works from
+    look identical from inside the model.
+
+    Returning nothing for an unknown term is the honest answer rather than an error. It means no
+    expert has written that word down, so the agent states its own reading and records it, and a
+    reader can see afterwards which terms were settled by the project and which by the run.
+    """
+
+    def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
+        term = tool_input.get("term")
+        if not isinstance(term, str) or not term.strip():
+            raise ToolError("readings requires a non-empty 'term' string.")
+        try:
+            available = knowledge.load()
+        except knowledge.DefinitionError as exc:
+            raise ToolError(str(exc)) from exc
+
+        found = available.get(term.strip().lower(), [])
+        return {
+            "term": term.strip().lower(),
+            "readings": [r.as_dict() for r in found],
+            "terms_with_readings": sorted(available),
+        }
+
+    return ToolSpec(
+        name="readings",
+        description=(
+            "Look up the defensible readings of a contested word, as written down for this "
+            "project. Call this for any word in the request that names an argument rather than "
+            "a quantity, such as vulnerable, fair, equitable, best or optimal, BEFORE you fetch "
+            "the data a reading commits you to. Returns a list of readings, each with an id, a "
+            "one-sentence statement of what the word is taken to mean, and either the columns it "
+            "is computed from or the operation it applies. Take one of them, record it with "
+            "record_choice as a VALUE choice whose alternatives are the other ids returned here, "
+            "and read it back through beacon_ws.choice so the analysis actually branches on it. "
+            "An empty 'readings' list means nobody has written that word down, so state your own "
+            "reading and record it the same way. 'terms_with_readings' lists every word that has "
+            "readings, so you can tell an unwritten term from a misspelt one."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "term": {
+                    "type": "string",
+                    "description": (
+                        "The contested word, singular and lowercase, for example 'vulnerability', "
+                        "'equity' or 'optimality'."
+                    ),
+                }
+            },
+            "required": ["term"],
+        },
+        handler=handler,
+    )
 
 
 def make_resolve_region_tool(

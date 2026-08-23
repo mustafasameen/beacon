@@ -28,6 +28,7 @@ def _declared() -> Preflight:
 EXPECTED_TOOLS = {
     "list_sources",
     "describe_source",
+    "readings",
     "resolve_region",
     "fetch",
     "inspect",

@@ -1,0 +1,25 @@
+# Readings of "fair" or "equitable" as a property of a priority set. Starting points.
+
+[[reading]]
+id = "exclusion"
+statement = "A priority set is fair when no group is disproportionately left outside it, measured as the share of each group living outside the selected places."
+columns = ["E_MINRTY", "E_POV150", "E_AGE65", "E_DISABL"]
+operation = "share_outside"
+source = "The exclusion-error framing used to evaluate targeting of assistance."
+note = "Weighted by population, so a place holding most of a group counts for more than one holding almost none."
+
+[[reading]]
+id = "representation"
+statement = "A priority set is fair when each group's share of the selected places matches its share of the region."
+columns = ["E_MINRTY", "E_POV150", "E_AGE65", "E_DISABL"]
+operation = "share_ratio"
+source = "The representation ratio used in environmental-justice comparisons of hotspots against elsewhere."
+note = "Moves with how many places are selected, so two sets of different sizes are not directly comparable."
+
+[[reading]]
+id = "burden_matched"
+statement = "A priority set is fair when the groups it reaches are those carrying the greatest hazard burden, rather than those matching the population."
+columns = ["E_MINRTY", "E_POV150", "EAL_VALT"]
+operation = "burden_ratio"
+source = "Hazard-burden framings, which treat proportionality to exposure rather than to population as the target."
+note = "Requires a burden column alongside the group counts."

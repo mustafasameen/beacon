@@ -1,0 +1,22 @@
+# Readings of "best" when a request weighs more than one goal. Starting points.
+
+[[reading]]
+id = "non_dominated"
+statement = "A place is among the best when no other place does better on every goal at once."
+operation = "non_domination"
+source = "Non-domination over the objectives the analysis declares."
+note = "Returns a set rather than an ordering, and commits to no weighting between the goals."
+
+[[reading]]
+id = "weighted_sum"
+statement = "A place is among the best when it scores highest on a single blend of the goals at a stated weighting."
+operation = "weighted_sum"
+source = "The weighted composite most ranking exercises use."
+note = "Needs the weighting stated, which is itself a choice a person should see."
+
+[[reading]]
+id = "worst_case"
+statement = "A place is among the best when its weakest standing across the goals is stronger than any other place's weakest standing."
+operation = "maximin"
+source = "Maximin, which protects against the goal a place does worst on."
+note = "Favours places that are uniformly poor over places that are extreme on one goal."

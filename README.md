@@ -168,9 +168,10 @@ least half.
 
 ![BEACON architecture](docs/figure1-architecture.svg)
 
-The agent holds nine tools; the five that define how it works are drawn above. Alongside them its
+The agent holds ten tools; the five that define how it works are drawn above. Alongside them its
 sandbox carries a set of spatial operators it calls from its own code. It reads a source's
-handbook before spending a call on it, records each judgement call with the alternatives it
+handbook before spending a call on it, looks up the readings this project has written down for a
+contested word before it computes with one, records each judgement call with the alternatives it
 rejected, runs its own code in a sandbox that the fetched data enters and the model's context
 does not, and draws the figures that answer the question rather than a fixed set chosen for it.
 Nothing it holds can reach the check: the replay, the variance decomposition, the critic and the
@@ -230,6 +231,10 @@ src/beacon/
   sandbox/         kernel-enforced isolation for generated code
   analysis/        the trade-off frontier, the weight sweep and what stays
                    stable across it
+  knowledge.py     the competing readings of a contested word, loaded from
+                   files a domain expert edits without touching Python
+  definitions/     one file per contested term: what "vulnerable", "fair" or
+                   "best" may be taken to mean, and the data each reading uses
   contracts.py     the types every part of the system agrees on
   ui/              a conversational view (Chainlit) and a run view (Streamlit)
   manifest.py      the run record: every fetch attempted, every choice made,
@@ -240,6 +245,13 @@ src/beacon/
 ```
 
 ## Extending it
+
+A contested word is one file under `src/beacon/definitions/`, named for the term, holding two or
+more readings. Each reading carries an id the run records, one sentence saying what the word is
+taken to mean under it, and either the columns it is computed from or the operation it applies. A
+term with a single reading is refused: that is a definition handed down rather than a choice, and
+it would reach the record with no alternatives to replay against. Nothing else changes; the agent
+asks for readings by term and picks from what it finds.
 
 A data source is one module under `src/beacon/sources/`, subclassing `Source` or
 `ArcGISFeatureSource` and registered by name with `@register`. Alongside the endpoint it carries a
