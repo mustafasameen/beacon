@@ -1,0 +1,118 @@
+"""A sensitivity analysis is worth what its record is worth, and these tests measure the gap.
+
+Each case constructs runs whose answer is known by design: runs that agree, runs that disagree in
+ways their own declared alternatives reproduce, and runs that disagree in ways they do not. The
+third case is the one the metric exists for, because nothing inside a single run can see it.
+"""
+
+from __future__ import annotations
+
+from beacon.measure.coverage import Coverage, dispersion, measure, report
+
+
+def test_identical_sets_are_zero_apart_and_disjoint_sets_are_one():
+    assert dispersion([["a", "b"], ["a", "b"]]) == 0.0
+    assert dispersion([["a", "b"], ["c", "d"]]) == 1.0
+
+
+def test_a_single_set_has_nothing_to_be_compared_against():
+    assert dispersion([["a", "b"]]) == 0.0
+    assert dispersion([]) == 0.0
+
+
+def test_configurations_that_produced_nothing_are_left_out():
+    """A failed replay is not an alternative answer, and averaging it in would invent distance."""
+    assert dispersion([["a", "b"], [], ["a", "b"]]) == 0.0
+
+
+def test_a_record_that_explains_everything_reports_full_coverage():
+    """Two runs disagree exactly as much as each run's own declared alternatives disagree."""
+    result = measure([
+        ("run-a", ["a", "b"], [["a", "b"], ["c", "d"]]),
+        ("run-b", ["c", "d"], [["a", "b"], ["c", "d"]]),
+    ])
+
+    assert result.across == 1.0
+    assert result.within == 1.0
+    assert result.coverage == 1.0
+    assert result.undeclared == 0.0
+
+
+def test_a_record_that_explains_none_of_it_reports_the_gap():
+    """The case the metric exists for: each run is internally stable and they disagree anyway,
+    so something moved the answer that no run wrote down."""
+    result = measure([
+        ("run-a", ["a", "b"], [["a", "b"], ["a", "b"]]),
+        ("run-b", ["c", "d"], [["c", "d"], ["c", "d"]]),
+    ])
+
+    assert result.across == 1.0
+    assert result.within == 0.0
+    assert result.coverage == 0.0
+    assert result.undeclared == 1.0
+
+
+def test_partial_coverage_lands_between_the_two():
+    result = measure([
+        ("run-a", ["a", "b"], [["a", "b"], ["a", "c"]]),
+        ("run-b", ["c", "d"], [["c", "d"], ["c", "e"]]),
+    ])
+
+    assert 0.0 < result.coverage < 1.0
+
+
+def test_runs_that_all_agree_leave_nothing_to_account_for():
+    """Reported as undefined rather than as perfect: nothing tested the record."""
+    result = measure([
+        ("run-a", ["a", "b"], [["a", "b"], ["c", "d"]]),
+        ("run-b", ["a", "b"], [["a", "b"], ["c", "d"]]),
+    ])
+
+    assert result.across == 0.0
+    assert result.coverage is None
+    assert result.undeclared is None
+    assert "no variability was available to explain" in report(result)
+
+
+def test_a_record_wider_than_the_observed_spread_is_not_credited_past_full():
+    """Declaring more alternatives than the request actually varied by is not extra coverage."""
+    result = measure([
+        ("run-a", ["a", "b"], [["a", "b"], ["x", "y"]]),
+        ("run-b", ["a", "c"], [["a", "c"], ["x", "y"]]),
+    ])
+
+    assert result.within > result.across
+    assert result.coverage == 1.0
+    assert result.undeclared == 0.0
+
+
+def test_the_declared_spread_is_pooled_rather_than_taken_from_one_run():
+    """One run's sweep can be narrow for reasons that say nothing about the record."""
+    result = measure([
+        ("narrow", ["a", "b"], [["a", "b"], ["a", "b"]]),
+        ("wide", ["c", "d"], [["c", "d"], ["e", "f"]]),
+    ])
+
+    assert result.runs[0].within == 0.0
+    assert result.runs[1].within == 1.0
+    assert result.within == 0.5
+
+
+def test_one_run_is_reported_as_not_enough_rather_than_as_a_result():
+    result = measure([("only", ["a", "b"], [["a", "b"], ["c", "d"]])])
+
+    assert "at least" in report(result)
+    assert report(Coverage()) == "No runs to compare."
+
+
+def test_the_report_carries_both_dispersions_and_the_per_run_configuration_counts():
+    result = measure([
+        ("run-a", ["a", "b"], [["a", "b"], ["a", "b"]]),
+        ("run-b", ["c", "d"], [["c", "d"], []]),
+    ])
+
+    text = report(result)
+
+    assert "spread between runs" in text and "spread declared within" in text
+    assert "undeclared" in text
+    assert "run-b" in text and "1 configuration" in text
