@@ -47,6 +47,27 @@ class Resumed:
     tool_calls_before: int
 
 
+def _plain(value: Any) -> Any:
+    """Turn SDK response blocks into the plain dicts the API accepts back.
+
+    An assistant turn is stored as the response's own content blocks, which are model objects
+    rather than dicts. ``json.dumps(..., default=str)`` will happily write each one as its repr,
+    and the file then looks complete: it has the right roles, the right number of turns, and text
+    a reader recognises. What it no longer has is a structure the API will take, so the resumed
+    request is rejected for sending a string where a content block belongs.
+
+    Converting here rather than relying on the fallback keeps the failure impossible instead of
+    invisible.
+    """
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json", exclude_none=True)
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
+
+
 def save(
     directory: str | Path,
     *,
@@ -68,7 +89,7 @@ def save(
         "model": model,
         "steps": steps,
         "tool_calls": tool_calls,
-        "messages": messages,
+        "messages": _plain(messages),
     }
     if manifest is not None and hasattr(manifest, "to_dict"):
         try:

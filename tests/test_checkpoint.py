@@ -116,3 +116,42 @@ def test_clearing_is_safe_when_there_is_nothing_to_clear(tmp_path):
     checkpoint.save(tmp_path, prompt="p", model="m", messages=_messages(), steps=1, tool_calls=0)
     checkpoint.clear(tmp_path)
     assert checkpoint.load(tmp_path, prompt="p", model="m") is None
+
+
+def test_an_assistant_turn_survives_the_round_trip_as_structure(tmp_path):
+    """The saved file has to hold content blocks the API will accept back. Written as repr
+    strings it still looks like a complete checkpoint, and the resumed request is rejected for
+    sending a string where a block belongs."""
+    import json
+
+    from beacon.agent import checkpoint
+
+    class Block:
+        """Stands in for an SDK content block: an object, not a dict."""
+
+        def __init__(self, text):
+            self._text = text
+
+        def model_dump(self, **_):
+            return {"type": "text", "text": self._text}
+
+        def __str__(self):  # what default=str would have written instead
+            return f"Block(text={self._text!r})"
+
+    messages = [
+        {"role": "user", "content": "rank them"},
+        {"role": "assistant", "content": [Block("thinking about it")]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+    ]
+    checkpoint.save(tmp_path, prompt="rank them", model="a-model", messages=messages,
+                    steps=2, tool_calls=1, manifest=None)
+
+    written = json.loads((tmp_path / "run-state.json").read_text())
+    block = written["messages"][1]["content"][0]
+
+    assert isinstance(block, dict), f"stored as {type(block).__name__}: {block!r}"
+    assert block == {"type": "text", "text": "thinking about it"}
+
+    resumed = checkpoint.load(tmp_path, prompt="rank them", model="a-model")
+    assert resumed is not None
+    assert resumed.messages[1]["content"][0]["type"] == "text"
