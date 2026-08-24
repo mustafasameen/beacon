@@ -239,6 +239,83 @@ def inert_choices(
     return findings
 
 
+def unread_after_binding(analysis_code: str | None) -> list[Finding]:
+    """Findings for a choice the code reads and then never uses.
+
+    Between the two checks either side of this one there was a gap wide enough for a whole run to
+    fall through. :func:`inert_choices` asks whether the analysis read the choice, and it did.
+    :func:`identical_branches` asks whether the branches on it do the same thing, and there were
+    no branches. A value bound from ``beacon_ws.choice`` and then mentioned nowhere else passes
+    both, so the sweep varies it, every configuration computes the same answer, and the
+    decomposition reports an effect of exactly zero.
+
+    Zero is what a choice that does not matter looks like. It is also what a choice nobody wired
+    up looks like, and the difference is the whole point of recording choices, so the two must
+    not be reported the same way. Observed on a live run whose three recorded choices all read
+    back cleanly, none of which reached the computation: every effect came out 0.000 and the
+    report presented that as an answer robust to its own assumptions.
+
+    Detected structurally: the name is bound from a choice and then appears nowhere else in the
+    module. A name used anywhere at all is left alone, since whether a use is meaningful is not
+    something a checker can decide.
+    """
+    if not analysis_code:
+        return []
+    try:
+        tree = ast.parse(analysis_code)
+    except SyntaxError:
+        return []
+
+    bound: dict[str, str] = {}
+    binding_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+            continue
+        func = node.value.func
+        if not (isinstance(func, ast.Attribute) and func.attr == "choice"):
+            continue
+        args = node.value.args
+        if not args or not isinstance(args[0], ast.Constant):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                bound[target.id] = str(args[0].value)
+                binding_nodes.add(id(target))
+
+    if not bound:
+        return []
+
+    used = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and id(node) not in binding_nodes
+    }
+
+    findings = []
+    for name, choice in sorted(bound.items()):
+        if name in used:
+            continue
+        findings.append(
+            Finding(
+                severity="blocking",
+                stage="verify",
+                message=(
+                    f"choice {choice!r} is read into {name!r} and then never used, so every "
+                    f"alternative computes the same answer and its effect comes back as exactly "
+                    f"zero. That zero means the choice was not wired up, not that it does not "
+                    f"matter."
+                ),
+                remedy=(
+                    f"Use {name!r} in the analysis -- branch on it, or read the column it names "
+                    f"-- or stop recording it. A choice that reaches no computation cannot be "
+                    f"measured, and reporting its effect as zero presents an untested assumption "
+                    f"as a robust one."
+                ),
+            )
+        )
+    return findings
+
+
 def identical_branches(analysis_code: str | None) -> list[Finding]:
     """Findings for a choice the code branches on where the branches do the same thing.
 
@@ -499,6 +576,7 @@ def verify(
     findings = critic.run(manifest, sensitivity=sensitivity)
     findings = findings + inert_choices(sweep, manifest, analysis_code, k)
     findings = findings + identical_branches(analysis_code)
+    findings = findings + unread_after_binding(analysis_code)
     findings = findings + resolution_findings(ranking, k, unit_word)
 
     sets = [set(s) for s in selections]

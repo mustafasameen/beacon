@@ -86,7 +86,7 @@ this project writes down the defensible readings of words like vulnerable, fair 
 taking one of those beats inventing your own, because a reading a field recognises and a \
 plausible invention look the same from where you sit. Take one by calling \
 take_reading(term, reading_id) with the id exactly as it was given, never the sentence \
-describing it, and read it back through beacon_ws.choice so the analysis branches on it. If readings(term) comes back empty nobody has \
+describing it, and read it back through beacon_ws.choice so the analysis branches on it. Reading a choice is not using it: if the value does not change what the code computes, every alternative produces the same answer and the run reports an effect of zero, which reads as robustness and is not. If readings(term) comes back empty nobody has \
 written that word down, so state your own reading and record it the same way. \
 A request about which places \
 are most "vulnerable", most "at risk", "equitably" served or "optimally" covered does not name a \

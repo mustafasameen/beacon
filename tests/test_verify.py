@@ -628,3 +628,66 @@ def test_code_that_does_not_parse_yields_nothing_rather_than_raising():
     assert identical_branches("if x ==\n") == []
     assert identical_branches(None) == []
     assert identical_branches("") == []
+
+
+# -- a choice that reaches no computation --------------------------------------------------------
+
+
+def test_a_choice_read_and_then_never_used_is_blocking():
+    """The gap between the two checks either side of it. Reading the choice satisfies the one
+    that asks whether the code read it; having no branches satisfies the one that asks whether
+    the branches differ. A live run passed both with three such choices and reported every
+    effect as exactly zero, which reads as an answer robust to its own assumptions."""
+    from beacon.agent.verify import unread_after_binding
+
+    code = (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "cut = beacon_ws.choice('threshold', 0.5)\n"
+        "metric = beacon_ws.choice('metric', 'eal')\n"
+        "t['score'] = t['svi']\n"
+        "beacon_ws.save_result(t, 'GEOID', 'score', 'x', 'tracts')\n"
+    )
+
+    findings = unread_after_binding(code)
+
+    assert len(findings) == 2
+    assert all(f.severity == "blocking" for f in findings)
+    assert "was not wired up" in findings[0].message
+    assert "threshold" in findings[0].message
+
+
+def test_a_choice_the_analysis_actually_uses_is_left_alone():
+    from beacon.agent.verify import unread_after_binding
+
+    code = (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "cut = beacon_ws.choice('threshold', 0.5)\n"
+        "t = t[t.svi >= cut]\n"
+        "beacon_ws.save_result(t, 'GEOID', 'svi', 'x', 'tracts')\n"
+    )
+
+    assert unread_after_binding(code) == []
+
+
+def test_a_choice_used_only_to_report_itself_is_not_accused():
+    """Whether a use is meaningful is not something a checker can decide, and a false accusation
+    sends someone rewriting correct code."""
+    from beacon.agent.verify import unread_after_binding
+
+    code = (
+        "import beacon_ws\n"
+        "cut = beacon_ws.choice('threshold', 0.5)\n"
+        "print(f'cut at {cut}')\n"
+    )
+
+    assert unread_after_binding(code) == []
+
+
+def test_code_with_no_choices_and_code_that_does_not_parse_are_silent():
+    from beacon.agent.verify import unread_after_binding
+
+    assert unread_after_binding("import beacon_ws\nt = beacon_ws.load('tracts')\n") == []
+    assert unread_after_binding("def (:") == []
+    assert unread_after_binding(None) == []
