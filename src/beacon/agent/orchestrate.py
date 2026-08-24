@@ -927,6 +927,15 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
     ranking.to_csv(path, index=False)
     written["ranking"] = path
 
+    # The delivered answer's own description, kept in the run directory rather than left in the
+    # workspace. The sweep re-executes the analysis once per configuration and each execution
+    # rewrites the workspace's result files, so after a run those hold the last configuration's
+    # output rather than the answer that was delivered. Anything reading them afterwards -- a
+    # report, an audit, a person -- would be reading a different analysis.
+    answer_path = directory / "answer.json"
+    answer_path.write_text(json.dumps(dict(run.analyst.result_meta), indent=2, default=str))
+    written["answer"] = answer_path
+
     # The priority set now exists on disk, so the run has delivered. Set here because this is
     # where it becomes true: a run that reports itself as having produced nothing, while shipping
     # a ranking, a map and a report, teaches a reader to ignore the field.

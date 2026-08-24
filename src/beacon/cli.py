@@ -397,7 +397,7 @@ def cmd_trace(args: argparse.Namespace) -> int:
     for index, log in enumerate(logs):
         if len(logs) > 1:
             print(f"{'' if index == 0 else chr(10)}{log.parent.name}")
-        print(report(audit(read_log(log))))
+        print(report(audit(read_log(log), run_dir=log.parent)))
     return 0
 
 

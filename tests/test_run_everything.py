@@ -123,3 +123,22 @@ def test_the_run_writes_files_a_person_can_open(tmp_path, code):
     assert (out / "sweep.csv").exists()
     assert any(p.name.startswith("manifest-") for p in out.iterdir())
     assert written["report"].exists()
+
+
+def test_the_delivered_answer_survives_the_sweep_that_overwrites_the_workspace(tmp_path):
+    """Every replay configuration rewrites the workspace's result files, so after a run those
+    describe the last configuration rather than the answer delivered. The run directory keeps
+    its own copy, and anything reading afterwards must read that one."""
+    import json
+
+    run = _run(tmp_path, RANKING)
+    out = tmp_path / "out"
+    write_outputs(run, out, model="a-model")
+
+    delivered = json.loads((out / "answer.json").read_text())
+    assert delivered["unit_column"] == "GEOID"
+    assert delivered["headline"].startswith("the eastern tracts")
+
+    workspace_copy = json.loads((tmp_path / "result_meta.json").read_text())
+    assert set(delivered) >= {"kind", "unit_column", "score_column"}
+    assert workspace_copy["kind"] == delivered["kind"]

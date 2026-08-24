@@ -39,7 +39,9 @@ data never made.
 from __future__ import annotations
 
 import ast
+import json
 import re
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -202,15 +204,45 @@ def _text_of(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-def write_up_of(events: Iterable[dict[str, Any]]) -> str:
-    """The agent's own prose about what it found."""
+def write_up_of(events: Iterable[dict[str, Any]], run_dir: Any = None) -> str:
+    """The agent's own prose about what it found.
+
+    Its closing account, plus the headline and sections it wrote for the report when those are
+    available. All three are the agent describing its own results, which is what this audit is
+    about.
+
+    **The rendered report is deliberately not the unit.** Most of its numbers come from the
+    deterministic layer -- effect sizes, the noise floor, configuration counts -- and are computed
+    outside the sandbox by design, so no cell ever printed them. Auditing those against the
+    agent's own cells reports twenty findings and means nothing: the question this asks is whether
+    the *agent* stated a quantity its code did not produce.
+    """
+    parts = []
     for event in events:
         if event.get("event") == "final_text":
-            return _text_of(event.get("text"))
-    return ""
+            parts.append(_text_of(event.get("text")))
+            break
+
+    if run_dir is not None:
+        # The run directory's own copy, never the workspace's: the sweep overwrites the
+        # workspace files, so those describe the last configuration rather than the answer.
+        meta_path = Path(run_dir) / "answer.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text())
+            except (OSError, json.JSONDecodeError):
+                meta = {}
+            if isinstance(meta.get("headline"), str):
+                parts.append(meta["headline"])
+            for section in meta.get("sections") or []:
+                if isinstance(section, dict):
+                    parts.append(str(section.get("heading", "")))
+                    parts.append(str(section.get("body", "")))
+    return "\n\n".join(p for p in parts if p)
 
 
-def audit(events: Iterable[dict[str, Any]], write_up: str | None = None) -> Audit:
+def audit(events: Iterable[dict[str, Any]], write_up: str | None = None,
+          run_dir: Any = None) -> Audit:
     """Classify every number in the write-up against the cells that ran.
 
     ``write_up`` defaults to the agent's closing account of the run. Pass a rendered report to
@@ -218,7 +250,7 @@ def audit(events: Iterable[dict[str, Any]], write_up: str | None = None) -> Audi
     """
     events = list(events)
     cells = cells_from(events)
-    text = write_up if write_up is not None else write_up_of(events)
+    text = write_up if write_up is not None else write_up_of(events, run_dir)
 
     result = Audit(cells=len(cells))
     for token, offset in numbers_in(text):
