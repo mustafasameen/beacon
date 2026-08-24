@@ -1026,3 +1026,37 @@ def test_asking_for_the_nearest_none_is_refused(tmp_path):
     result = _with_zone(tmp_path, "beacon_ws.nearest_to(zone, shelters, k=0)\n")
     assert not result.ok
     assert "at least 1" in result.stderr
+
+
+def test_a_section_body_written_as_text_is_still_a_body(tmp_path):
+    """A run was lost at its last step for calling the field 'text' rather than 'body'. The
+    intent is unambiguous, and a naming preference is not worth a failed analysis."""
+    import geopandas as gpd
+    from shapely.geometry import Point
+
+    from beacon.agent.workspace import Workspace
+    from beacon.sandbox import ExecutionSandbox
+
+    space = Workspace(tmp_path)
+    space.stage(
+        "tracts",
+        gpd.GeoDataFrame(
+            {"GEOID": ["a", "b"], "score": [0.9, 0.1]},
+            geometry=[Point(0, 0), Point(1, 1)],
+            crs="EPSG:4326",
+        ),
+        role="boundary",
+        source="test",
+    )
+
+    code = (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "beacon_ws.save_result(t, 'GEOID', 'score', 'a score', 'tracts',\n"
+        "    sections=[{'heading': 'Where it concentrates', 'text': 'Two tracts.'}])\n"
+    )
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(code)
+
+    assert result.ok, result.stderr
+    assert space.result_meta()["sections"][0]["body"] == "Two tracts."

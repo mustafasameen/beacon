@@ -814,6 +814,14 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
         for entry in sections:
             if isinstance(entry, (list, tuple)) and len(entry) == 2:
                 entry = {"heading": entry[0], "body": entry[1]}
+            if isinstance(entry, dict) and entry.get("body") is None:
+                # "text" and "content" mean the same thing here, and a run has been lost at the
+                # last step for using one of them. The name a caller reaches for is not worth a
+                # failed analysis when the intent is unambiguous.
+                for alias in ("text", "content", "prose"):
+                    if entry.get(alias):
+                        entry = {**entry, "body": entry[alias]}
+                        break
             if not isinstance(entry, dict) or not entry.get("heading") or not entry.get("body"):
                 raise ValueError(
                     "each section needs a 'heading' and a 'body', both non-empty. Got: %r"

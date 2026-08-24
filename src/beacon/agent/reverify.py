@@ -143,6 +143,12 @@ def rebuild(directory: str | Path) -> Rebuilt:
     for choice in _choices_from_manifest(raw):
         manifest.record_choice(choice)
 
+    # The notes carry the county the run resolved, and the noise floor is measured for that
+    # county. Rebuilding the choices alone leaves the floor unmeasurable, so a rebuilt pass would
+    # route every effect against zero while the original had a real threshold.
+    for note in raw.get("notes", []) or []:
+        manifest.note(str(note))
+
     return Rebuilt(
         directory=directory,
         prompt=manifest.prompt,

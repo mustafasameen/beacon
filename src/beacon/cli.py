@@ -427,9 +427,20 @@ def cmd_reverify(args: argparse.Namespace) -> int:
     ran = sum(1 for r in swept.results if r.ok)
     print(f"\nreplayed   {ran} of {len(swept.results)} configuration(s) ran")
 
+    # Without the floor every effect is compared against zero, which routes noise as signal.
+    # The original run measures it for its own region; a rebuilt pass measures the same one
+    # from the same fetch record, so the two are comparable rather than merely similar.
+    floor = None
+    if not args.no_floor:
+        from beacon.agent.orchestrate import measure_floor_for
+
+        floor, _ = measure_floor_for(rebuilt.manifest, k=args.top_k, draws=args.floor_draws)
+        print(f"floor      {floor:.4f} measured" if floor is not None
+              else "floor      could not be measured; see the manifest notes")
+
     try:
         verified = verify(sweep=swept, manifest=rebuilt.manifest, k=args.top_k,
-                          analysis_code=rebuilt.code)
+                          noise_floor=floor, analysis_code=rebuilt.code)
     except ValueError as exc:
         print(f"nothing to decompose: {exc}", file=sys.stderr)
         return 1
@@ -438,7 +449,13 @@ def cmd_reverify(args: argparse.Namespace) -> int:
     for effect in sorted(verified.sensitivity.effects, key=lambda e: -e.total_effect):
         print(f"  {effect.total_effect:6.3f} total  {effect.first_order:6.3f} first  "
               f"{effect.choice}")
-    print(f"\nfloor      {'measured' if verified.floor_measured else 'not measured in this pass'}")
+    if verified.floor_measured:
+        above = [e for e in verified.sensitivity.effects if e.total_effect > (floor or 0)]
+        print(f"\nabove the floor: {len(above)} of {len(verified.sensitivity.effects)} choice(s)")
+        for effect in above:
+            print(f"  {effect.total_effect:.3f}  {effect.choice}")
+    else:
+        print("\nfloor      not measured, so every choice is routed against zero")
     print(f"routing    {len(verified.decisions)} decision(s)")
     if verified.findings:
         print(f"findings   {len(verified.findings)}")
@@ -615,6 +632,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_reverify.add_argument(
         "--max-configurations", type=int, default=None, metavar="N",
         help="cap the replay, for a quick pass over a wide multiverse",
+    )
+    p_reverify.add_argument(
+        "--no-floor", action="store_true",
+        help=(
+            "skip measuring the noise floor. Faster, and the effects are still comparable to "
+            "the original, but every choice is then routed against zero rather than against "
+            "the data's own noise, so the routing is not"
+        ),
+    )
+    p_reverify.add_argument(
+        "--floor-draws", type=int, default=400, metavar="N",
+        help="resampling draws for the floor (default: 400)",
     )
     p_reverify.set_defaults(func=cmd_reverify)
 
