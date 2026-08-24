@@ -31,6 +31,23 @@ from typing import Any
 MAX_FIELD_CHARS = 20_000
 
 
+def plain(value: Any) -> Any:
+    """Turn SDK response blocks into plain data before anything serialises them.
+
+    ``json.dumps(..., default=str)`` writes a content block as its repr, and the file then looks
+    complete while holding text no reader and no API can use. Converting before the fallback
+    keeps that impossible rather than invisible. Shared with the checkpoint, which stores the
+    same objects for a different purpose and lost them the same way.
+    """
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json", exclude_none=True)
+    if isinstance(value, dict):
+        return {key: plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [plain(item) for item in value]
+    return value
+
+
 def _clip(value: Any) -> Any:
     """Return ``value`` JSON-ready, marking it when it had to be shortened."""
     if isinstance(value, str) and len(value) > MAX_FIELD_CHARS:
@@ -103,9 +120,9 @@ def events_for(run: Any, model: str | None = None) -> list[dict[str, Any]]:
                 "event": "message",
                 "index": index,
                 "role": (message or {}).get("role") if isinstance(message, dict) else None,
-                "content": _clip((message or {}).get("content"))
+                "content": _clip(plain((message or {}).get("content")))
                 if isinstance(message, dict)
-                else _clip(message),
+                else _clip(plain(message)),
             }
         )
 

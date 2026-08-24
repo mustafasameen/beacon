@@ -4,6 +4,8 @@ A run holds two kinds of state and only one of them survives a crash. The layers
 fetched are files in the workspace and are still there afterwards. Its conversation is not: the
 message history, the tool results it read, and the answers a person gave all live in memory, so a
 process that stops for any reason -- a spent budget, a lost connection, a person closing the tab
+from beacon.agent.runlog import plain
+
 -- takes them with it. Restarting then re-fetches every source and asks the person the same
 questions again, which is the expensive half of a run and the half a person notices.
 
@@ -30,6 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from beacon.agent.runlog import plain
+
 #: Name inside the workspace directory. Beside the staged layers on purpose: the layers and the
 #: conversation about them are one run's state and are only useful together.
 FILENAME = "run-state.json"
@@ -45,27 +49,6 @@ class Resumed:
     #: reliably JSON, and the loop does not read the records back -- they are the audit trail.
     #: Reporting the number lets a resumed run say how much of its own history it inherited.
     tool_calls_before: int
-
-
-def _plain(value: Any) -> Any:
-    """Turn SDK response blocks into the plain dicts the API accepts back.
-
-    An assistant turn is stored as the response's own content blocks, which are model objects
-    rather than dicts. ``json.dumps(..., default=str)`` will happily write each one as its repr,
-    and the file then looks complete: it has the right roles, the right number of turns, and text
-    a reader recognises. What it no longer has is a structure the API will take, so the resumed
-    request is rejected for sending a string where a content block belongs.
-
-    Converting here rather than relying on the fallback keeps the failure impossible instead of
-    invisible.
-    """
-    if hasattr(value, "model_dump"):
-        return value.model_dump(mode="json", exclude_none=True)
-    if isinstance(value, dict):
-        return {key: _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    return value
 
 
 def save(
@@ -89,7 +72,7 @@ def save(
         "model": model,
         "steps": steps,
         "tool_calls": tool_calls,
-        "messages": _plain(messages),
+        "messages": plain(messages),
     }
     if manifest is not None and hasattr(manifest, "to_dict"):
         try:
