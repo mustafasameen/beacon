@@ -425,7 +425,11 @@ def test_objective_shapes_a_model_actually_writes(tmp_path, objectives, accepted
 
 
 def test_pointing_an_objective_at_the_blended_score_is_named_as_such(tmp_path):
-    """The mistake that produces a frontier holding everything, which reads as a rich answer."""
+    """The mistake that produces a frontier holding everything, which reads as a rich answer.
+
+    With only three units the non-dominated share cannot distinguish that mistake from an
+    analysis legitimately ranking by one of its own objectives, so the refusal stands: too few
+    units to judge is not evidence that the frontier is informative."""
     workspace = Workspace(tmp_path)
     workspace.stage("tracts", _tracts())
 
@@ -440,6 +444,41 @@ def test_pointing_an_objective_at_the_blended_score_is_named_as_such(tmp_path):
     assert not result.ok
     assert "the column you ranked by" in result.stderr
     assert "RAW" in result.stderr
+
+
+def test_ranking_by_one_of_two_real_objectives_is_allowed_when_the_frontier_discriminates(tmp_path):
+    """An analysis that filters on one quantity and ranks the survivors by a second is ranking
+    by one of its own objectives. That is a legitimate shape, and refusing it on the column name
+    alone rejected a complete analysis after it had run, along with every configuration of its
+    replay."""
+    import geopandas as gpd
+    from shapely.geometry import Point
+
+    n = 40
+    frame = gpd.GeoDataFrame(
+        {
+            "GEOID": [f"4820100{i:02d}" for i in range(n)],
+            "svi": [round((i * 17 % 100) / 100, 2) for i in range(n)],
+            "eal": [float((i * 31) % 97) for i in range(n)],
+        },
+        geometry=[Point(i % 8, i // 8) for i in range(n)],
+        crs="EPSG:4326",
+    )
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", frame)
+
+    code = (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "beacon_ws.save_result(t, 'GEOID', 'svi', 'ranked by vulnerability', 'tracts',\n"
+        "    geometry_from=None, headline='a headline that says something',\n"
+        "    objectives=[{'name': 'vulnerability', 'column': 'svi', 'direction': 'max'},\n"
+        "                {'name': 'loss', 'column': 'eal', 'direction': 'max'}])\n"
+    )
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(code)
+
+    assert result.ok, result.stderr
 
 
 def test_two_objectives_reading_one_column_cannot_trade(tmp_path):

@@ -686,6 +686,69 @@ def save_number(value, what, headline="__unset__", sections="__unset__"):
     return number
 
 
+#: Fewest units at which the non-dominated share is worth reading. Below it the measure is
+#: dominated by how few points there are rather than by how they sit.
+MINIMUM_UNITS_TO_JUDGE_A_FRONTIER = 10
+
+
+def _refuse_if_frontier_is_degenerate(frame, objectives, entry, score_column):
+    """Refuse an objective pointing at the score only when it flattens the frontier.
+
+    A frontier holding nearly every unit tells a reader nothing: it says no unit can be dismissed,
+    which is true of any set once the axes stop discriminating. The threshold is deliberately
+    loose because a genuinely informative frontier is usually a small fraction of the units, and
+    the failure this catches is total rather than marginal.
+    """
+    columns, directions = [], []
+    for candidate in objectives:
+        if isinstance(candidate, (list, tuple)) and len(candidate) == 3:
+            candidate = {"name": candidate[0], "column": candidate[1], "direction": candidate[2]}
+        if not isinstance(candidate, dict):
+            return
+        column, direction = candidate.get("column"), str(candidate.get("direction", "")).lower()
+        if column not in frame.columns:
+            return
+        columns.append(column)
+        directions.append(-1.0 if direction.startswith("min") else 1.0)
+    if len(columns) < 2:
+        return
+
+    import pandas as pd  # the sandbox helper imports lazily; the module namespace is minimal
+
+    values = frame[columns].apply(pd.to_numeric, errors="coerce")
+    if values.isna().all().any():
+        return
+    signed = (values * directions).to_numpy(dtype=float)
+    rows = signed.shape[0]
+
+    # Below this the share means nothing: with two units both are non-dominated whatever the
+    # numbers say, and with a handful the fraction swings on one point. Too few units to measure
+    # is not evidence that the frontier is fine, so the refusal stands rather than being waived.
+    if rows < MINIMUM_UNITS_TO_JUDGE_A_FRONTIER:
+        raise ValueError(
+            "objective %r names %r, the column you ranked by, and there are only %d unit(s) -- "
+            "too few to tell an informative frontier from one holding everything. Objectives are "
+            "the RAW quantities the score blends, not the blend itself; name the underlying "
+            "column instead." % (entry["name"], score_column, rows)
+        )
+
+    non_dominated = 0
+    for i in range(rows):
+        others = signed[[j for j in range(rows) if j != i]]
+        if others.size and ((others >= signed[i]).all(axis=1) & (others > signed[i]).any(axis=1)).any():
+            continue
+        non_dominated += 1
+
+    if non_dominated / rows >= 0.9:
+        raise ValueError(
+            "objective %r names %r, the column you ranked by, and the frontier that produces "
+            "holds %d of %d units. A frontier that cannot dismiss anything says nothing. "
+            "Objectives are the RAW quantities the score blends, not the blend itself; name the "
+            "underlying column instead."
+            % (entry["name"], score_column, non_dominated, rows)
+        )
+
+
 def save_result(frame, unit_column, score_column, what, units, geometry_from="__unset__",
                 headline="__unset__", objectives="__unset__", sections="__unset__"):
     """Hand back the result this run produced, whatever its unit of analysis is.
@@ -895,17 +958,20 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
                     "objective %r names column %r, which is not in the frame; got: %s"
                     % (entry["name"], entry["column"], list(frame.columns))
                 )
-            # The blended score under two names makes every unit non-dominated, so the frontier
-            # comes back holding everything and reads as a rich answer. Named specifically
-            # because it is the mistake the instruction to "use the RAW columns" is guarding
-            # against, and a generic message would not connect the two.
+            # Pointing an objective at a BLENDED score makes every unit non-dominated, so the
+            # frontier comes back holding everything and reads as a rich answer. That is the
+            # mistake the "use the RAW columns" instruction guards against.
+            #
+            # It does not follow from the column matching. An analysis that filters to the worst
+            # on one quantity and then ranks the survivors by a second is ranking by one of its
+            # own objectives, which is a legitimate shape and produces a perfectly informative
+            # frontier. Refusing on the name alone rejected exactly that analysis, after it had
+            # run, and every configuration of its replay with it.
+            #
+            # So the concern is measured rather than assumed: build the frontier these
+            # objectives describe and refuse only if it really does hold nearly everything.
             if entry["column"] == score_column:
-                raise ValueError(
-                    "objective %r names %r, which is the column you ranked by. Objectives are "
-                    "the RAW quantities the score blends, not the blend -- pointing one at the "
-                    "score makes every unit non-dominated and the frontier meaningless. Name "
-                    "the underlying column instead." % (entry["name"], score_column)
-                )
+                _refuse_if_frontier_is_degenerate(frame, objectives, entry, score_column)
             if entry["column"] in seen_columns:
                 raise ValueError(
                     "objective %r reuses column %r, which another objective already names. Two "
