@@ -171,3 +171,42 @@ def test_a_run_with_no_measured_floor_writes_no_floor_file(tmp_path):
     assert run.floor_detail is None
     assert "noise_floor" not in written
     assert not (tmp_path / "out" / "noise_floor.json").exists()
+
+
+def test_the_workspace_describes_the_delivered_answer_after_the_sweep(tmp_path):
+    """What a follow-up computes against.
+
+    Every configuration re-executes the analysis in the same workspace, so without this the
+    result files describe whichever ran last. On `mia-flood-02` that set shared none of the
+    delivered set's twenty units, and a follow-up asking why the top unit ranked where it did
+    would have answered about a unit that was never on the page.
+    """
+    import csv
+
+    run = _run(tmp_path, RANKING)
+    out = tmp_path / "out"
+    write_outputs(run, out, model="a-model")
+
+    delivered = [r["unit"] for r in csv.DictReader(open(out / "ranking.csv"))]
+    workspace = [r["unit"] for r in csv.DictReader(open(tmp_path / "result.csv"))]
+
+    assert workspace == delivered
+    assert run.sweep.results, "a sweep must actually have run, or this proves nothing"
+
+
+def test_a_file_the_sweep_created_does_not_survive_the_restore(tmp_path):
+    """The same lie the other way round: a result file the delivered answer never wrote must not
+    be left behind for a follow-up to read."""
+    from beacon.agent.orchestrate import restore_results, snapshot_results
+    from beacon.agent.workspace import Workspace
+
+    workspace = Workspace(tmp_path)
+    (tmp_path / "result.csv").write_text("unit,score\na,1\n")
+    snapshot = snapshot_results(workspace)          # objectives.csv absent at this point
+    (tmp_path / "objectives.csv").write_text("a,2\n")   # the sweep writes one
+    (tmp_path / "result.csv").write_text("unit,score\nb,9\n")
+
+    restore_results(workspace, snapshot)
+
+    assert (tmp_path / "result.csv").read_text() == "unit,score\na,1\n"
+    assert not (tmp_path / "objectives.csv").exists()

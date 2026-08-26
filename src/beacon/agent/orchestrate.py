@@ -99,6 +99,39 @@ def region_fips_from(manifest: Manifest) -> str:
     )
 
 
+#: The workspace files an analysis writes when it saves a result. Restored after the sweep so the
+#: workspace describes the delivered answer rather than the last configuration tried.
+RESULT_FILES = ("result.csv", "result_meta.json", "objectives.csv")
+
+
+def snapshot_results(workspace: Workspace) -> dict[str, bytes | None]:
+    """The delivered answer's own result files, held in memory across the sweep.
+
+    Kept as bytes rather than re-derived from the analyst's frame: the point is to put back
+    exactly what the analysis wrote, not a reconstruction of it that could differ in a column
+    order or a float's last digit.
+    """
+    snapshot: dict[str, bytes | None] = {}
+    for name in RESULT_FILES:
+        path = workspace.directory / name
+        snapshot[name] = path.read_bytes() if path.is_file() else None
+    return snapshot
+
+
+def restore_results(workspace: Workspace, snapshot: dict[str, bytes | None]) -> None:
+    """Put the delivered answer back, including deleting what it had not written.
+
+    A file absent before the sweep and present after is the sweep's, not the answer's, and
+    leaving it behind would be the same lie in the other direction.
+    """
+    for name, blob in snapshot.items():
+        path = workspace.directory / name
+        if blob is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(blob)
+
+
 def measure_floor_for(
     manifest: Manifest, *, k: int, draws: int
 ) -> tuple[float | None, dict[str, Any] | None]:
@@ -202,14 +235,27 @@ def run_everything(
 
     code = _last_successful_code(analyst)
     choices = choices_from(manifest, stage="analyst")
-    sweep = run_sweep(
-        max_configurations=_configuration_cap(max_configurations),
-        sandbox=sandbox,
-        workspace=workspace,
-        code=code,
-        choices=choices,
-        on_progress=on_sweep_progress,
-    )
+
+    # Every configuration re-executes the analysis in this same workspace and rewrites its result
+    # files, so when the sweep ends they describe whichever configuration happened to run last.
+    # The run directory keeps its own copy of the answer, which is what the report and the audit
+    # read; the *workspace* is what everything afterwards computes against -- a follow-up
+    # question, a what-if, a person opening the directory -- and it was left describing a
+    # different analysis. On one run the workspace's priority set shared none of the delivered
+    # set's twenty units, so a follow-up asking why the top unit ranked where it did would have
+    # answered, with real numbers, about a unit that was never on the page.
+    delivered_state = snapshot_results(workspace)
+    try:
+        sweep = run_sweep(
+            max_configurations=_configuration_cap(max_configurations),
+            sandbox=sandbox,
+            workspace=workspace,
+            code=code,
+            choices=choices,
+            on_progress=on_sweep_progress,
+        )
+    finally:
+        restore_results(workspace, delivered_state)
 
     floor: float | None = None
     detail: dict[str, Any] | None = None

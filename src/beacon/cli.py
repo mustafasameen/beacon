@@ -663,6 +663,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Before anything parses or probes: every command should see the same environment, whether
+    # or not it happens to need a model key.
+    config.load_env()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

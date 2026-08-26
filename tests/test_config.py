@@ -51,3 +51,25 @@ def test_no_dotenv_anywhere_is_not_an_error(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "_LOADED", False)
     config.api_key()  # must not raise
+
+
+def test_every_variable_in_the_env_file_reaches_the_process_not_only_the_model_ones(tmp_path, monkeypatch):
+    """The 23 Aug fix covered the credential and the model name, which are what the model
+    accessors ask for. A command needing no model never called one, so `beacon check` reported a
+    source dead while its key sat in the file beside the code."""
+    import os
+
+    from beacon import config
+
+    (tmp_path / ".env").write_text(
+        "BEACON_API_KEY=sk-from-file\nCENSUS_API_KEY=census-from-file\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CENSUS_API_KEY", raising=False)
+    monkeypatch.delenv("BEACON_API_KEY", raising=False)
+    monkeypatch.setattr(config, "_LOADED", False)
+
+    config.load_env()
+
+    assert os.environ["BEACON_API_KEY"] == "sk-from-file"
+    assert os.environ["CENSUS_API_KEY"] == "census-from-file"   # the one nothing asked for

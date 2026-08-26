@@ -41,7 +41,7 @@ def model() -> str:
     A gateway usually publishes its own names for models rather than the vendor's, so this is
     free text and is never rewritten. Whatever is set here is what gets sent.
     """
-    _load_env_file()
+    load_env()
     return _first("BEACON_MODEL") or DEFAULT_MODEL
 
 
@@ -52,8 +52,15 @@ def model() -> str:
 _LOADED = False
 
 
-def _load_env_file() -> None:
-    """Read ``.env`` from the working directory or any parent, once per process."""
+def load_env() -> None:
+    """Read ``.env`` from the working directory or any parent, once per process.
+
+    Called at every entry point rather than only from the model accessors below. Those cover the
+    credential and the model name, which is what the 23 Aug fix was about; but the file holds
+    other things -- ``CENSUS_API_KEY`` among them -- and a command that needs no model never
+    called an accessor, so it never read the file. ``beacon check`` then reported a source dead
+    while its key sat on disk beside the code, which is the same defect one level out.
+    """
     global _LOADED
     if _LOADED:
         return
@@ -76,7 +83,7 @@ def _load_env_file() -> None:
 
 def api_key() -> str | None:
     """The credential. ``BEACON_API_KEY``, else ``ANTHROPIC_API_KEY``, else nothing."""
-    _load_env_file()
+    load_env()
     return _first("BEACON_API_KEY", "ANTHROPIC_API_KEY")
 
 
@@ -87,7 +94,7 @@ def base_url() -> str | None:
     API works -- a proxy, a university or company gateway, a local server -- because that is
     the API this system speaks, whoever made the model behind it.
     """
-    _load_env_file()
+    load_env()
     return _first("BEACON_BASE_URL", "ANTHROPIC_BASE_URL")
 
 

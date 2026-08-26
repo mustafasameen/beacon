@@ -51,6 +51,8 @@ import chainlit as cl
 from beacon.agent import progress as agent_progress
 from beacon.agent.analyst import AnalysisFailed, build_tools
 from beacon.agent.orchestrate import (
+    restore_results,
+    snapshot_results,
     _unit_word,
     result_meta_of,
     run_everything,
@@ -72,6 +74,12 @@ from beacon.sandbox import ExecutionSandbox
 #: Resolved by AgentRuntime at construction rather than bound here. A module-level constant is
 #: fixed at import, so a BEACON_MODEL that arrives afterwards -- from a .env read at startup --
 #: would never be seen, and the UI would disagree with `beacon run` about who answered.
+#: At import, so every source this UI later constructs sees the same environment the CLI does.
+#: Reading it lazily from the model accessor alone leaves anything that needs a different
+#: variable -- a data provider's key, say -- looking at an environment the file never reached.
+config.load_env()
+
+
 def _model() -> str:
     return config.model()
 
@@ -941,13 +949,23 @@ def _what_if(full_run: Any, choice: Any, value: Any) -> None:
     assignment[choice.name] = value
 
     _send(f"Re-running with **{_pretty(choice.name)}** set to `{value}`.")
-    with ExecutionSandbox(timeout=SANDBOX_TIMEOUT, workdir=workdir) as sandbox:
-        result = replay_once(
-            sandbox=sandbox,
-            workspace=Workspace(workdir),
-            code=full_run.analysis_code,
-            assignment=assignment,
-        )
+    # A what-if is a hypothetical shown beside the answer, not a replacement for it. Re-running
+    # the analysis writes its result into the same workspace, so without putting the delivered
+    # one back, the next follow-up would load the hypothetical while the prompt promises it "the
+    # result you already produced". The button sits in the follow-up invitation, so clicking it
+    # and then asking a question is the ordinary path, not an unusual one.
+    workspace = Workspace(workdir)
+    delivered_state = snapshot_results(workspace)
+    try:
+        with ExecutionSandbox(timeout=SANDBOX_TIMEOUT, workdir=workdir) as sandbox:
+            result = replay_once(
+                sandbox=sandbox,
+                workspace=workspace,
+                code=full_run.analysis_code,
+                assignment=assignment,
+            )
+    finally:
+        restore_results(workspace, delivered_state)
 
     if not result.ok:
         _send_error(
