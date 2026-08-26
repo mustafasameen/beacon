@@ -434,9 +434,17 @@ def cmd_reverify(args: argparse.Namespace) -> int:
     if not args.no_floor:
         from beacon.agent.orchestrate import measure_floor_for
 
-        floor, _ = measure_floor_for(rebuilt.manifest, k=args.top_k, draws=args.floor_draws)
-        print(f"floor      {floor:.4f} measured" if floor is not None
-              else "floor      could not be measured; see the manifest notes")
+        floor, spread = measure_floor_for(rebuilt.manifest, k=args.top_k, draws=args.floor_draws)
+        if floor is None:
+            print("floor      could not be measured; see the manifest notes")
+        else:
+            # The point estimate with the band it came out of. A single number reads like a
+            # constant, and the thing it is comparing effects against has a width.
+            band = spread or {}
+            print(f"floor      {floor:.4f} measured over {args.floor_draws} draws"
+                  + (f"  (p50 {band['p50']:.4f}, p95 {band['p95']:.4f}, max {band['max']:.4f};"
+                     f" {band['identical_share']:.0%} of draws moved nothing)"
+                     if {"p50", "p95", "max", "identical_share"} <= set(band) else ""))
 
     try:
         verified = verify(sweep=swept, manifest=rebuilt.manifest, k=args.top_k,

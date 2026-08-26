@@ -936,6 +936,15 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
     answer_path.write_text(json.dumps(dict(run.analyst.result_meta), indent=2, default=str))
     written["answer"] = answer_path
 
+    # The floor is a distribution over a thousand resampling draws, and the report quotes one
+    # number out of it. Written whole because the two things anyone does with a floor need the
+    # rest: drawing it as a band rather than a line, which is what it is, and checking that the
+    # quoted figure is the one the run claims. Neither is possible from a scalar in prose.
+    if run.floor_detail:
+        floor_path = directory / "noise_floor.json"
+        floor_path.write_text(json.dumps(run.floor_detail, indent=2, default=str))
+        written["noise_floor"] = floor_path
+
     # The priority set now exists on disk, so the run has delivered. Set here because this is
     # where it becomes true: a run that reports itself as having produced nothing, while shipping
     # a ranking, a map and a report, teaches a reader to ignore the field.

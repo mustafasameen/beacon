@@ -142,3 +142,32 @@ def test_the_delivered_answer_survives_the_sweep_that_overwrites_the_workspace(t
     workspace_copy = json.loads((tmp_path / "result_meta.json").read_text())
     assert set(delivered) >= {"kind", "unit_column", "score_column"}
     assert workspace_copy["kind"] == delivered["kind"]
+
+
+def test_the_floor_reaches_disk_as_a_distribution_not_a_sentence(tmp_path):
+    """The report quotes one number out of a thousand draws. A band cannot be drawn from a
+    sentence, and a reader cannot check which percentile was quoted, so the whole record is
+    written beside the answer."""
+    import json
+
+    run = _run(tmp_path, RANKING)
+    run.floor_detail = {"floor": 0.31, "p50": 0.31, "p90": 0.44, "p95": 0.5, "max": 0.7,
+                        "identical_share": 0.12, "is_lower_bound": True}
+    out = tmp_path / "out"
+    written = write_outputs(run, out, model="a-model")
+
+    recorded = json.loads(written["noise_floor"].read_text())
+
+    assert recorded["p50"] == 0.31 and recorded["p95"] == 0.5    # both ends of the band
+    assert recorded["is_lower_bound"] is True
+
+
+def test_a_run_with_no_measured_floor_writes_no_floor_file(tmp_path):
+    """The null case: a floor that could not be measured must leave nothing behind, rather than
+    an empty file a reader would take for a measurement of zero."""
+    run = _run(tmp_path, RANKING)          # _run measures no floor
+    written = write_outputs(run, tmp_path / "out", model="a-model")
+
+    assert run.floor_detail is None
+    assert "noise_floor" not in written
+    assert not (tmp_path / "out" / "noise_floor.json").exists()
