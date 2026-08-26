@@ -27,6 +27,20 @@ precision in a sentence would be asking for a worse report. The rounding is reco
 waved through, because the same test cannot tell a rounding from a coincidence and a reader may
 want to check which it was.
 
+**restated** -- no cell printed the number, but one printed the same measurement in a different
+form, and the prose says which form. Two are recognised, and both need a marker in the sentence
+rather than being inferred:
+
+* a proportion written as a percentage. A cell prints ``0.5845`` and the sentence says ``58%``.
+  The percent sign is the marker; without it the two are unrelated numbers.
+* a value written as a bound. A cell prints ``619957.2`` and the sentence says "over $600,000".
+  The bounding word is the marker, and the claim is backed when it agrees with the printed value
+  on every digit it states -- which is what dropping the trailing digits means.
+
+A bound is weaker backing than a computation: it says a printed value satisfies the claim, not
+that anything evaluated to the claim. That is why it is its own verdict and not folded into
+``computed``.
+
 **absent** -- the number appears in no output from any cell, and is not a rounding of one.
 Nothing that ran produced it.
 
@@ -34,6 +48,11 @@ Years, thresholds and small counts are routinely typed for good reasons, so a ra
 count is not a defect count. Read the contexts: the question each row asks is whether *this*
 sentence claims a measurement, and a measurement that is typed is a claim about data that the
 data never made.
+
+**What this does not check is which quantity a number is.** A cell that prints 619957 backs a
+claim of 619957 wherever it appears, so a write-up that attaches a real figure to the wrong unit
+passes. That limit is shared by every verdict here, ``computed`` included; it is a provenance
+audit, not a reading.
 """
 
 from __future__ import annotations
@@ -45,14 +64,30 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-#: A number as it appears in prose: optional thousands separators, optional decimal part.
-#: Leading signs are excluded because a hyphen in prose is far more often a dash than a minus.
-_NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
+#: A number as it appears in prose or in output: optional thousands separators, optional decimal
+#: part, optional exponent. Leading signs are excluded because a hyphen in prose is far more often
+#: a dash than a minus. The exponent is what a printed dataframe uses for anything large -- a
+#: column of dollar losses prints as ``6.199572e+05`` -- so a pattern without it reads that cell
+#: as the two unrelated numbers 6.199572 and 5, and the value it actually printed is invisible.
+_NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?(?:[eE][+-]?\d+)?")
 
 #: How much of the sentence around a number to carry into the report. Wide enough to reach the
 #: clause the number is used to justify: an unbacked quantity matters most when a recommendation
 #: has been built on it, and a window that stops at the number hides exactly that.
 CONTEXT_CHARS = 160
+
+#: How far back from a number to look for the word that marks it as a bound. Wide enough for one
+#: preposition to govern two figures, as in "over $280,000 and $600,000 a year respectively".
+BOUND_CHARS = 48
+
+#: Words that say a number is a floor rather than a measurement. Only lower bounds: the relation
+#: this backs is the claim agreeing with a printed value on the digits it states, which always
+#: leaves the claim at or below what was printed. "nearly" and "under" assert the other side and
+#: would need the opposite test, so they are not read as markers here.
+_LOWER_BOUNDS = ("over", "more than", "at least", "upwards of", "in excess of", "north of")
+
+#: What a percentage looks like straight after the digits.
+_PERCENT = ("%", "percent", "per cent")
 
 
 def _rounds_to(printed: str, claimed: str) -> bool:
@@ -70,17 +105,69 @@ def _rounds_to(printed: str, claimed: str) -> bool:
     return abs(source - target) <= 0.5 * (10 ** -places) + 1e-12
 
 
+def _truncates_to(printed: str, claimed: str) -> bool:
+    """Whether ``claimed`` is ``printed`` with its trailing digits dropped.
+
+    This is what a bound in prose means. "Over $600,000" against a printed 619957.2 agrees on
+    the one digit it states and says nothing about the rest, so the printed value satisfies it.
+    A claim carrying a decimal part is not a bound in round figures and is not read as one.
+    """
+    try:
+        source, target = float(printed), float(claimed)
+    except ValueError:
+        return False
+    if "." in claimed or target <= 0 or target > source:
+        return False
+    whole, wanted = int(source), int(target)
+    for k in range(1, len(str(whole)) + 1):
+        step = 10 ** k
+        if whole // step * step == wanted:
+            return True
+    return False
+
+
+def _restates(printed: str, claimed: str, before: str, after: str) -> str:
+    """How the prose restated a printed value, if it did. Empty when it did not.
+
+    Both forms need their marker in the sentence. Without one, a proportion and a percentage are
+    simply two different numbers, and a rounder figure is not a bound -- it is a claim that the
+    analysis produced something it did not.
+    """
+    if after.lstrip().lower().startswith(_PERCENT):
+        try:
+            as_percent = float(printed) * 100
+        except ValueError:
+            return ""
+        if _rounds_to(f"{as_percent:.6f}", claimed) or _normalise(f"{as_percent:.6f}") == claimed:
+            return "a proportion written as a percentage"
+    if any(word in before.lower() for word in _LOWER_BOUNDS) and _truncates_to(printed, claimed):
+        return "a bound the printed value satisfies"
+    return ""
+
+
 def _normalise(token: str) -> str:
-    """Strip thousands separators and any trailing zeros a decimal point made meaningless."""
+    """One written form per value: no separators, no exponent, no meaningless trailing zeros."""
     text = token.replace(",", "")
+    if "e" in text or "E" in text:
+        try:
+            value = float(text)
+        except ValueError:
+            return text
+        text = f"{value:.6f}" if abs(value) < 1e15 else f"{value:.0f}"
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return text or "0"
 
 
+def _scan(text: str):
+    """Every number in a piece of text, normalised, paired with where it was found."""
+    for match in _NUMBER.finditer(text or ""):
+        yield _normalise(match.group(0)), match
+
+
 def numbers_in(text: str) -> list[tuple[str, int]]:
     """Every number in a piece of prose, normalised, with the offset it was found at."""
-    return [(_normalise(m.group(0)), m.start()) for m in _NUMBER.finditer(text or "")]
+    return [(token, match.start()) for token, match in _scan(text)]
 
 
 def typed_numbers(code: str) -> set[str]:
@@ -113,6 +200,11 @@ def typed_numbers(code: str) -> set[str]:
     return found
 
 
+#: Every verdict, strongest backing first. Declared once so the summary, the report and any
+#: caller counting them cannot drift apart.
+VERDICTS = ("computed", "rounded", "restated", "typed", "absent")
+
+
 @dataclass(frozen=True)
 class Cell:
     """One executed piece of code, paired with what it printed."""
@@ -138,6 +230,7 @@ class Claim:
     verdict: str
     context: str
     cell: int | None = None
+    note: str = ""
 
 
 @dataclass
@@ -158,7 +251,7 @@ class Audit:
 
     @property
     def summary(self) -> dict[str, int]:
-        return {v: len(self.of(v)) for v in ("computed", "rounded", "typed", "absent")}
+        return {v: len(self.of(v)) for v in VERDICTS}
 
 
 def cells_from(events: Iterable[dict[str, Any]]) -> list[Cell]:
@@ -253,7 +346,8 @@ def audit(events: Iterable[dict[str, Any]], write_up: str | None = None,
     text = write_up if write_up is not None else write_up_of(events, run_dir)
 
     result = Audit(cells=len(cells))
-    for token, offset in numbers_in(text):
+    for token, match in _scan(text):
+        offset = match.start()
         start = max(0, offset - CONTEXT_CHARS // 2)
         context = " ".join(text[start : offset + CONTEXT_CHARS // 2].split())
 
@@ -278,6 +372,23 @@ def audit(events: Iterable[dict[str, Any]], write_up: str | None = None,
             result.claims.append(Claim(token, "rounded", context, rounded_from))
             continue
 
+        # The prose around the number decides this one, so it is read from the text rather than
+        # from the token: a percent sign straight after it, or a bounding word before it.
+        before = text[max(0, offset - BOUND_CHARS) : offset]
+        after = text[match.end() : match.end() + 12]
+        restated = None
+        for cell in cells:
+            for printed in cell.printed - cell.typed:
+                how = _restates(printed, token, before, after)
+                if how:
+                    restated = Claim(token, "restated", context, cell.index, how)
+                    break
+            if restated:
+                break
+        if restated:
+            result.claims.append(restated)
+            continue
+
         result.claims.append(Claim(token, "absent", context, None))
     return result
 
@@ -292,11 +403,13 @@ def report(result: Audit) -> str:
     lines = [
         f"{total} number(s) in the write-up across {result.cells} executed cell(s): "
         f"{counts['computed']} computed, {counts['rounded']} rounded from a computed value, "
-        f"{counts['typed']} typed, {counts['absent']} absent.",
+        f"{counts['restated']} restated from one, {counts['typed']} typed, "
+        f"{counts['absent']} absent.",
     ]
     for verdict, heading in (
         ("absent", "Claimed, but produced by nothing that ran:"),
         ("typed", "Present in the output and also written into the source:"),
+        ("restated", "A computed value in the form the sentence asked for:"),
     ):
         rows = result.of(verdict)
         if not rows:
@@ -305,5 +418,6 @@ def report(result: Audit) -> str:
         lines.append(heading)
         for claim in rows:
             where = f"cell {claim.cell}" if claim.cell is not None else "--"
-            lines.append(f"  {claim.number:>12}  {where:>7}  {claim.context}")
+            detail = f"{claim.note} -- " if claim.note else ""
+            lines.append(f"  {claim.number:>12}  {where:>7}  {detail}{claim.context}")
     return "\n".join(lines)

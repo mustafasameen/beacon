@@ -59,7 +59,7 @@ def test_a_computed_measurement_is_traced_to_the_cell_that_produced_it():
 
     result = audit(events)
 
-    assert result.summary == {"computed": 1, "rounded": 0, "typed": 0, "absent": 0}
+    assert result.summary == {"computed": 1, "rounded": 0, "restated": 0, "typed": 0, "absent": 0}
     assert result.of("computed")[0].cell == 0
 
 
@@ -129,7 +129,7 @@ def test_a_failed_cell_backs_nothing():
         "Mean exposure is 7.4.",
     )
 
-    assert audit(events).summary == {"computed": 0, "rounded": 0, "typed": 0, "absent": 1}
+    assert audit(events).summary == {"computed": 0, "rounded": 0, "restated": 0, "typed": 0, "absent": 1}
 
 
 def test_thousands_separators_and_trailing_zeros_do_not_hide_a_match():
@@ -179,7 +179,7 @@ def test_the_write_up_defaults_to_the_agents_own_closing_account():
 
     assert write_up_of(events) == "Mean exposure is 7.4."
     assert audit(events, write_up="Nothing numeric here.").summary == {
-        "computed": 0, "rounded": 0, "typed": 0, "absent": 0}
+        "computed": 0, "rounded": 0, "restated": 0, "typed": 0, "absent": 0}
 
 
 def test_the_report_names_the_sentence_each_unbacked_number_sits_in():
@@ -207,10 +207,103 @@ def test_a_number_written_to_fewer_places_is_a_rounding_not_a_fabrication():
 
 def test_a_write_up_with_no_numbers_says_so():
     assert "No numbers" in report(audit(_run([_cell(0, "pass", "")], "It went fine.")))
-    assert Audit().summary == {"computed": 0, "rounded": 0, "typed": 0, "absent": 0}
+    assert Audit().summary == {
+        "computed": 0, "rounded": 0, "restated": 0, "typed": 0, "absent": 0}
 
 
 def test_numbers_are_normalised_the_same_way_wherever_they_are_read():
     assert [t for t, _ in numbers_in("1,115 tracts at 0.500 and 21.10 km")] == [
         "1115", "0.5", "21.1"]
     assert MAX_FIELD_CHARS > 0  # the field cap is what makes the head/tail case reachable
+
+
+# ---------------------------------------------------------------------------
+# The forms prose puts a computed value in. Each is taken from a real run whose write-up the
+# audit reported as unbacked when every one of the numbers had in fact been printed.
+# ---------------------------------------------------------------------------
+
+def test_a_value_printed_in_scientific_notation_backs_the_claim_that_quotes_it():
+    """Any dataframe column of large numbers prints this way, so a pattern that cannot read an
+    exponent reports a whole table's worth of real measurements as fabricated."""
+    events = _run([_cell(0, "print(frame)", "12086004208  6.199572e+05")],
+                  "The worst tract, 12086004208, carries 619957.2 dollars of loss a year.")
+
+    result = audit(events)
+
+    assert result.summary["computed"] == 2   # the GEOID, and the loss behind the exponent
+    assert result.unbacked == []
+
+
+def test_a_proportion_printed_as_a_fraction_backs_the_percentage_the_sentence_writes():
+    events = _run([_cell(0, "print(pattern)", "{'share_of_area': 0.5845}")],
+                  "Together they cover 58% of the county's land area.")
+
+    claim = audit(events).of("restated")[0]
+
+    assert claim.number == "58"
+    assert "percentage" in claim.note
+
+
+def test_a_bound_is_backed_by_a_printed_value_that_satisfies_it():
+    events = _run([_cell(0, "print(frame)", "44.05  2.891230e+05\n42.08  6.199572e+05")],
+                  "They carry a loss of over $280,000 and $600,000 a year respectively.")
+
+    restated = {c.number for c in audit(events).of("restated")}
+
+    assert {"280000", "600000"} <= restated   # one preposition governing both figures
+    assert audit(events).unbacked == []
+
+
+# ---------------------------------------------------------------------------
+# Check the checker. Each of these is the same shape as a case above with the one thing that
+# makes it legitimate removed, and each must come back unbacked.
+# ---------------------------------------------------------------------------
+
+def test_a_rounder_figure_with_no_bounding_word_is_not_a_bound():
+    """"Over $280,000" is a claim about a printed 289,123. A bare "$280,000" is a claim the
+    analysis produced 280,000, and it did not."""
+    events = _run([_cell(0, "print(frame)", "44.05  2.891230e+05")],
+                  "They carry a loss of $280,000 a year.")
+
+    assert {c.number for c in audit(events).unbacked} == {"280000"}
+
+
+def test_a_bound_the_printed_value_does_not_satisfy_stays_unbacked():
+    events = _run([_cell(0, "print(frame)", "44.05  2.891230e+05")],
+                  "They carry a loss of over $900,000 a year.")
+
+    assert {c.number for c in audit(events).unbacked} == {"900000"}
+
+
+def test_a_percentage_with_no_proportion_behind_it_stays_unbacked():
+    events = _run([_cell(0, "print(pattern)", "{'share_of_area': 0.5845}")],
+                  "Together they cover 71% of the county's land area.")
+
+    assert {c.number for c in audit(events).unbacked} == {"71"}
+
+
+def test_a_proportion_quoted_without_the_percent_sign_is_not_a_restatement():
+    """Without the marker the two are unrelated numbers, and reading one as the other would let
+    any printed fraction back any two-digit count in the write-up."""
+    events = _run([_cell(0, "print(pattern)", "{'share_of_area': 0.5845}")],
+                  "Together they cover 58 blocks of the county.")
+
+    assert {c.number for c in audit(events).unbacked} == {"58"}
+
+
+def test_the_fabricated_write_up_is_still_caught_once_restatement_is_allowed():
+    """The case the audit exists for, re-run against the looser rules: none of the three new
+    readings may rescue a measurement nothing took."""
+    events = _run(
+        [_cell(0, FABRICATED,
+               "  mean exposure: 7.4\n"
+               "  Geographic pattern: scattered across 19 separate clusters\n"
+               "  Average separation: 21.1 km between high-risk tracts")],
+        "The 69 high-risk tracts form over 19 separate clusters, on average 21.1 km apart.",
+    )
+
+    result = audit(events)
+
+    assert "69" in {c.number for c in result.unbacked}
+    assert result.of("restated") == []
+    assert result.summary["computed"] == 0
