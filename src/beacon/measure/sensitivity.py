@@ -110,6 +110,44 @@ def membership_matrix(selections: Sequence[Iterable[str]]) -> tuple[np.ndarray, 
     return matrix, units
 
 
+def design_is_complete(design: Sequence[Sequence[Any]],
+                       factor_names: Sequence[str] | None = None) -> tuple[bool, str]:
+    """Whether ``design`` is the full Cartesian product of the levels it contains.
+
+    The exactness of the decomposition below rests on this and on nothing else, so it is worth
+    checking rather than assuming. It is assumed on the agent path in particular: a replay
+    configuration whose analysis crashes is excluded, for a good reason -- scoring a crash as an
+    empty priority set would make a broken alternative look like a dramatic effect -- and the
+    exclusion silently leaves an incomplete product behind.
+
+    ``factor_names`` is optional and only affects the message, but a warning naming
+    ``exposure_construct`` is actionable where one naming ``factor 0`` is not.
+
+    Returns the verdict and, when it fails, which factors carry the imbalance, because that is
+    what decides whether the numbers can still be read: an effect reported for a factor with
+    equal cell counts is on firmer ground than one reported for a factor missing a quarter of
+    its cells.
+    """
+    if not design:
+        return False, "no configurations at all"
+    levels = [sorted({_level_id(row[f]) for row in design}) for f in range(len(design[0]))]
+    expected = 1
+    for column in levels:
+        expected *= len(column)
+    distinct = {tuple(_level_id(value) for value in row) for row in design}
+    if expected == len(design) and len(distinct) == len(design):
+        return True, ""
+
+    lopsided = []
+    for f, column in enumerate(levels):
+        counts = {level: sum(1 for row in design if _level_id(row[f]) == level) for level in column}
+        if len(set(counts.values())) > 1:
+            named = factor_names[f] if factor_names and f < len(factor_names) else f"factor {f}"
+            lopsided.append(f"{named} ({'/'.join(str(counts[l]) for l in column)})")
+    detail = "; ".join(lopsided) if lopsided else "cells missing without unbalancing any factor"
+    return False, f"{len(design)} of {expected} configurations present -- {detail}"
+
+
 def exact_sobol_indices(
     design: Sequence[Sequence[Any]],
     outcomes: np.ndarray,
@@ -121,6 +159,11 @@ def exact_sobol_indices(
     indices are computed **exactly** by conditional averaging rather than estimated by
     sampling. There is no estimator error and no convergence question, which is the whole
     reason for enumerating the product instead of drawing from it.
+
+    **That holds only while the product is complete**, and a caller that drops configurations
+    leaves an incomplete one. This function still computes indices over what it is given --
+    unbalanced conditional averages beat no measurement -- but the exactness is gone, and
+    :func:`design_is_complete` is how a caller finds out before reporting the numbers as exact.
 
     Two numbers per factor. The **first-order** index is the share of variance the factor
     explains alone. The **total-effect** index is the share it explains including every
@@ -247,6 +290,11 @@ def run(
             f"{len(choices)} recorded choices; noise floor {floor:.3f}"
         )
 
-    sensitivity = Sensitivity(noise_floor=floor, effects=effects, converged=True)
+    # Complete by construction on this path: the product is enumerated and every configuration
+    # is scored, so nothing can be missing without ``score`` having raised, which propagates.
+    # Stated rather than left to the default, because the agent path reaches the same
+    # decomposition through a filter and cannot say this.
+    sensitivity = Sensitivity(noise_floor=floor, effects=effects, converged=True,
+                              complete_design=True)
     sensitivity.floor_detail = floor_detail  # type: ignore[attr-defined]
     return sensitivity

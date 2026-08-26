@@ -72,6 +72,7 @@ def run(
         findings.extend(_check_effects_below_floor(sensitivity))
         findings.extend(_check_zero_floor(sensitivity))
         findings.extend(_check_convergence(sensitivity))
+        findings.extend(_check_design_completeness(sensitivity))
 
     findings.sort(key=lambda finding: _SEVERITY_ORDER[finding.severity])
     return findings
@@ -531,6 +532,40 @@ def _check_zero_floor(sensitivity: Sensitivity) -> list[Finding]:
             stage=STAGE,
             message="noise floor is exactly zero",
             remedy="confirm the resampling that measures the noise floor actually ran",
+        )
+    ]
+
+
+def _check_design_completeness(sensitivity: Sensitivity) -> list[Finding]:
+    """Say when the decomposition ran on fewer universes than were enumerated.
+
+    A warning and not a block, because the two failures are different. An unconverged
+    decomposition should not be read at all. An incomplete one is a real measurement over a real
+    subset -- it is the exactness that is lost, not the meaning -- and refusing the run would
+    throw away the only evidence there is about a specification space some of whose corners the
+    analysis cannot reach.
+
+    The remedy is deliberately not "increase the sample size", which is what the convergence
+    check says and what nothing here can act on. A configuration is missing because running it
+    raised, and that is either an alternative the analysis genuinely cannot take or an analysis
+    too brittle to take it. Both are worth knowing and neither is fixed by more draws.
+    """
+    if sensitivity.complete_design:
+        return []
+    return [
+        Finding(
+            severity="warning",
+            stage=STAGE,
+            message=(
+                "variance decomposition ran on an incomplete design, so the effect sizes are "
+                f"unbalanced estimates rather than exact: {sensitivity.design_gap}"
+            ),
+            remedy=(
+                "read the failed configurations: each is an alternative the analysis could not "
+                "take. Either the alternative does not apply and should not have been recorded, "
+                "or the analysis is brittle under it. The factors named above are the ones whose "
+                "effects are least trustworthy"
+            ),
         )
     ]
 

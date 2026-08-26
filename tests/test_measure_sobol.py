@@ -145,3 +145,50 @@ def test_jaccard_shift_matches_the_closed_form():
     a = [f"t{i}" for i in range(20)]
     b = a[:19] + ["x"]
     assert jaccard_shift(a, b) == pytest.approx(2 / 21)
+
+
+# ---------------------------------------------------------------------------
+# The exactness rests on the design being the whole product, and the agent path drops any
+# configuration whose analysis crashed. These check that the loss is noticed.
+# ---------------------------------------------------------------------------
+
+def test_a_complete_product_is_reported_complete():
+    from beacon.measure.sensitivity import design_is_complete
+
+    full = [[a, b] for a in ("area", "loss") for b in ("quartile", "decile")]
+
+    assert design_is_complete(full) == (True, "")
+
+
+def test_a_product_missing_a_cell_names_the_factors_that_lost_it():
+    """The 26 Aug case: 48 of 384 configurations shared three levels and failed together, and
+    nothing recorded that the three factors carrying the imbalance were the three largest
+    reported effects."""
+    from beacon.measure.sensitivity import design_is_complete
+
+    full = [[a, b] for a in ("area", "loss") for b in ("quartile", "decile")]
+    short = [row for row in full if row != ["area", "decile"]]
+
+    assert design_is_complete(short) == (
+        False, "3 of 4 configurations present -- factor 0 (1/2); factor 1 (1/2)")
+    # named, which is the difference between a warning someone can act on and one they cannot
+    assert design_is_complete(short, ["construct", "threshold"]) == (
+        False, "3 of 4 configurations present -- construct (1/2); threshold (1/2)")
+
+
+def test_an_incomplete_design_is_a_warning_and_not_a_block():
+    """An incomplete design is a real measurement over fewer universes. Refusing the run would
+    throw away the only evidence there is, so it warns; the convergence check is what blocks."""
+    from beacon.check import critic
+    from beacon.contracts import Sensitivity
+
+    incomplete = Sensitivity(noise_floor=0.1, converged=True, complete_design=False,
+                             design_gap="336 of 384 configurations present -- factor 0 (144/192)")
+
+    findings = critic._check_design_completeness(incomplete)
+
+    assert len(findings) == 1
+    assert findings[0].severity == "warning"
+    assert "144/192" in findings[0].message
+    assert "sample size" not in findings[0].remedy   # the remedy the convergence check gives
+    assert critic._check_design_completeness(Sensitivity(noise_floor=0.1)) == []

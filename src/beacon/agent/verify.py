@@ -38,7 +38,11 @@ from beacon.hitl.model import Consequence
 from beacon.manifest import Choice, Manifest
 from beacon.contracts import Finding
 from beacon.check import critic, gate
-from beacon.measure.sensitivity import exact_sobol_indices, membership_matrix
+from beacon.measure.sensitivity import (
+    design_is_complete,
+    exact_sobol_indices,
+    membership_matrix,
+)
 from beacon.contracts import Decision, Sensitivity
 
 #: Used when no measured floor is supplied. Zero means every non-zero effect clears it, which
@@ -543,8 +547,26 @@ def verify(
         matrix, units = membership_matrix(selections)
     effects = exact_sobol_indices(design, matrix, sweep.factor_names)
 
+    # The decomposition is exact over a complete product and an unbalanced estimate over
+    # anything less, and the exclusion above is exactly what makes it less. Without this a run
+    # that lost an eighth of its product would report its indices exactly as one that lost none,
+    # and the factors that lose cells are the ones whose alternatives break the analysis, which
+    # are rarely the inert ones.
+    #
+    # This records the gap rather than routing on it. Whether an unbalanced index should still
+    # be allowed to settle a technical choice is a question about autonomy, not about
+    # arithmetic, and it is not a checker's to answer.
+    complete, imbalance = design_is_complete(design, sweep.factor_names)
+    if not complete:
+        manifest.note(
+            f"variance decomposition ran on an incomplete design: {imbalance}. The indices are "
+            f"unbalanced estimates rather than exact, because {failed} configuration(s) could "
+            f"not be computed and were excluded."[:400]
+        )
+
     floor = ASSUMED_FLOOR if noise_floor is None else noise_floor
-    sensitivity = Sensitivity(noise_floor=floor, effects=effects, converged=True)
+    sensitivity = Sensitivity(noise_floor=floor, effects=effects, converged=True,
+                              complete_design=complete, design_gap=imbalance)
     decisions = gate.run(manifest, sensitivity)
 
     by_name: dict[str, Choice] = {c.name: c for c in manifest.choices}

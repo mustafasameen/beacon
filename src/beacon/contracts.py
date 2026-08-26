@@ -222,6 +222,14 @@ class Sensitivity:
     effects: list[Effect] = field(default_factory=list)
     #: Whether the variance decomposition converged well enough to be reported.
     converged: bool = False
+    #: Whether every configuration in the product was actually computed. The decomposition is
+    #: exact over a complete product and an unbalanced estimate over anything less, so this is
+    #: what entitles a report to the word "exact". It is separate from ``converged`` because the
+    #: two fail differently: an unconverged decomposition should not be read at all, while an
+    #: incomplete one is a real measurement over fewer universes than were enumerated.
+    complete_design: bool = True
+    #: When the design is incomplete, which factors carry the imbalance.
+    design_gap: str = ""
 
     def above_floor(self) -> list[Effect]:
         return [e for e in self.effects if e.total_effect > self.noise_floor]
