@@ -163,3 +163,55 @@ def test_the_subcommand_reports_a_missing_path_rather_than_raising(tmp_path, cap
 
     assert main(["failures", str(tmp_path / "nope")]) == 1
     assert "no such file" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# A replay re-executes one run's own recorded calls, so it reproduces that run's failures by
+# construction. Counting it as a second run doubles the evidence for exactly the shapes the
+# across-runs column exists to rank.
+# ---------------------------------------------------------------------------
+
+def _replay(root, name, run) -> None:
+    directory = root / name
+    directory.mkdir(parents=True, exist_ok=True)
+    write_run_log(run, directory, model="replayed")
+
+
+def test_a_replay_does_not_count_as_a_second_run_that_hit_the_wall(tmp_path):
+    same_failure = [_call("run_code", is_error=True, output="declare_open_questions first")]
+    _write(tmp_path, "run-a", _run(calls=same_failure))
+    _replay(tmp_path, "run-a-replay", _run(calls=same_failure))
+
+    corpus = read_corpus(tmp_path)
+    shape = next(iter(corpus.across_runs))
+
+    assert len(corpus.runs) == 2
+    assert [r.run for r in corpus.independent] == ["run-a"]
+    assert [r.run for r in corpus.replays] == ["run-a-replay"]
+    assert corpus.across_runs[shape] == 1      # one run hit it, not two
+    assert corpus.by_shape[shape] == 2         # and it was seen twice, which is still true
+
+
+def test_the_report_says_how_many_runs_were_replays(tmp_path):
+    """Otherwise a reader comparing the run count against the ranking finds numbers that do not
+    add up, and has no way to learn why."""
+    _write(tmp_path, "run-a", _run(calls=[_call("fetch", is_error=True, output="no geometry")]))
+    _replay(tmp_path, "run-a-replay", _run(calls=[_call("fetch", is_error=True, output="no geometry")]))
+
+    text = report(read_corpus(tmp_path))
+
+    assert "1 replayed a recording" in text
+    assert "run-a-replay" in text
+    assert "  1 run(s),   2 time(s)" in text
+
+
+def test_a_shape_only_a_replay_produced_is_ranked_last_rather_than_crashing(tmp_path):
+    """The two counts come from different places, so a shape can be in one and not the other."""
+    _write(tmp_path, "run-a", _run(calls=[_call("fetch")]))
+    _replay(tmp_path, "run-a-replay", _run(calls=[_call("run_code", is_error=True, output="boom")]))
+
+    corpus = read_corpus(tmp_path)
+
+    assert corpus.across_runs == {}          # no independent run failed at all
+    assert sum(corpus.by_shape.values()) == 1
+    assert "0 run(s),   1 time(s)" in report(corpus)

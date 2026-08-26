@@ -100,6 +100,11 @@ def failures_in(events: Iterable[dict[str, Any]], run: str = "") -> list[Failure
     return found
 
 
+#: What a replayed run records as its model. Written by the offline replay harness, which sends
+#: no request to any model at all.
+REPLAYED = "replayed"
+
+
 @dataclass
 class RunSummary:
     """What one transcript says about its own run."""
@@ -114,6 +119,17 @@ class RunSummary:
     @property
     def failure_rate(self) -> float:
         return len(self.failures) / self.calls if self.calls else 0.0
+
+    @property
+    def is_replay(self) -> bool:
+        """Whether this transcript is a re-execution of another run's recorded calls.
+
+        A replay feeds a recording's tool calls back through the loop with no model involved, so
+        it reproduces that run's failures by construction. It is a check on the harness and it is
+        not an independent observation of the agent, which is the only thing the across-runs
+        count is asking about.
+        """
+        return self.model == REPLAYED
 
 
 def summarise_run(path: str | Path) -> RunSummary:
@@ -174,15 +190,30 @@ class Corpus:
         return next((f for f in self.failures if f.shape == shape), None)
 
     @property
+    def independent(self) -> list[RunSummary]:
+        """The runs an agent actually drove. Replays are excluded; see :attr:`RunSummary.is_replay`."""
+        return [run for run in self.runs if not run.is_replay]
+
+    @property
+    def replays(self) -> list[RunSummary]:
+        return [run for run in self.runs if run.is_replay]
+
+    @property
     def across_runs(self) -> dict[str, int]:
         """How many *separate runs* each failure shape appears in.
 
         A shape hit twenty times inside one run is one run's bad afternoon. A shape hit once in
         each of eight runs is a defect in the system, and the second is what to fix first.
+
+        **Counted over independent runs only.** A replay re-executes one run's own recorded calls,
+        so every failure it reproduces is the same observation twice. Counting it doubled the
+        evidence for exactly the shapes this column is meant to rank, which is the one number
+        anyone would act on.
         """
         seen: dict[str, set[str]] = {}
-        for f in self.failures:
-            seen.setdefault(f.shape, set()).add(f.run)
+        for run in self.independent:
+            for f in run.failures:
+                seen.setdefault(f.shape, set()).add(f.run)
         return {shape: len(runs) for shape, runs in seen.items()}
 
 
@@ -205,6 +236,14 @@ def report(corpus: Corpus, limit: int = 10) -> str:
         else f"{len(corpus.runs)} run(s), no tool calls recorded.",
         f"{answered} of {len(corpus.runs)} reached an answer.",
     ]
+    if corpus.replays:
+        # Said rather than left implicit: a reader comparing "3 runs" against the ranking below
+        # would otherwise wonder why nothing appears in three.
+        lines.append(
+            f"{len(corpus.independent)} of those were driven by an agent; "
+            f"{len(corpus.replays)} replayed a recording and count for nothing in the "
+            f"ranking below ({', '.join(r.run for r in corpus.replays)})."
+        )
 
     if corpus.failures:
         lines.append("")
@@ -214,14 +253,14 @@ def report(corpus: Corpus, limit: int = 10) -> str:
 
         spread = corpus.across_runs
         ranked = sorted(
-            corpus.by_shape.items(), key=lambda kv: (-spread[kv[0]], -kv[1])
+            corpus.by_shape.items(), key=lambda kv: (-spread.get(kv[0], 0), -kv[1])
         )[:limit]
         lines.append("")
         lines.append("Distinct failures, by how many runs they appear in:")
         for shape, count in ranked:
             example = corpus.example_of(shape)
             lines.append(
-                f"  {spread[shape]:>3} run(s), {count:>3} time(s)  "
+                f"  {spread.get(shape, 0):>3} run(s), {count:>3} time(s)  "
                 f"{example.tool if example else '?'}: {example.excerpt if example else ''}"
             )
 
