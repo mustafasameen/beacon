@@ -1,6 +1,26 @@
 cff-version: 1.2.0
 title: "BEACON: a geospatial agent that measures how much of its answer it decided"
 message: "If you use this software, please cite it."
+authors:
+  - given-names: Mustafa
+    family-names: Sameen
+    email: mustafasameen@ufl.edu
+    affiliation: University of Florida
+  - given-names: Yuran
+    family-names: Sun
+    affiliation: University of Florida
+  - given-names: Ally
+    family-names: Recalde
+    affiliation: University of Florida
+  - given-names: Shangkun
+    family-names: Jiang
+    affiliation: University of Florida
+  - given-names: Yepeng
+    family-names: Liu
+    affiliation: University of Florida
+  - given-names: Xilei
+    family-names: Zhao
+    affiliation: University of Florida
 type: software
 license: MIT
 version: 0.1.0
