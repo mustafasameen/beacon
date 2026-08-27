@@ -1146,3 +1146,83 @@ def test_asking_for_a_result_before_one_is_saved_says_that_and_not_a_missing_lay
     assert not result.ok
     assert "no result has been saved yet" in result.stderr
     assert "save_result" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# `pieces` counts contiguous GROUPS. It counted polygon parts until 27 Aug, which is a different
+# quantity and disagrees badly: on one real selection of 71 tracts it said 60 where the groups
+# numbered 11, and on a selection of 10 it said 12 -- more pieces than units, which cannot happen.
+# ---------------------------------------------------------------------------
+
+def _groups(geoms):
+    import importlib.util
+    import tempfile
+    from pathlib import Path
+
+    from beacon.agent.workspace import _HELPER
+
+    directory = Path(tempfile.mkdtemp())
+    (directory / "beacon_ws.py").write_text(_HELPER)
+    spec = importlib.util.spec_from_file_location("beacon_ws", directory / "beacon_ws.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module._contiguous_groups(geoms)
+
+
+def test_units_meeting_at_a_single_point_are_one_group_not_two():
+    """Two squares cornered together are adjacent, and cannot union into one polygon: a valid
+    polygon may not be pinched at a point. Counting the union's parts calls them two."""
+    from shapely.geometry import box
+
+    assert _groups([box(0, 0, 1, 1), box(1, 1, 2, 2)]) == 1
+
+
+def test_a_unit_drawn_as_several_polygons_is_still_one_unit():
+    """A tract split by water, a key, an island. Counting parts calls one such tract two."""
+    from shapely.geometry import MultiPolygon, box
+
+    assert _groups([MultiPolygon([box(0, 0, 1, 1), box(9, 9, 10, 10)])]) == 1
+
+
+def test_separate_units_are_counted_separately():
+    from shapely.geometry import box
+
+    assert _groups([box(0, 0, 1, 1), box(5, 5, 6, 6)]) == 2
+    assert _groups([box(0, 0, 1, 1), box(1, 0, 2, 1)]) == 1     # sharing an edge
+    assert _groups([]) == 0
+
+
+def test_the_group_count_can_never_exceed_the_number_of_units(tmp_path):
+    """The invariant that would have caught this the day it shipped: a selection cannot form
+    more groups than it has members. The old implementation broke it on real data."""
+    from shapely.geometry import MultiPolygon, box
+
+    scattered = [MultiPolygon([box(i * 10, 0, i * 10 + 1, 1),
+                               box(i * 10 + 5, 5, i * 10 + 6, 6)]) for i in range(6)]
+
+    assert _groups(scattered) <= len(scattered)
+
+
+def test_the_pattern_report_agrees_with_itself(tmp_path):
+    """`touching` and `pieces` use the same predicate, so they cannot contradict: if every unit
+    adjoins another, the selection is one group."""
+    import geopandas as gpd
+    from shapely.geometry import box
+
+    row = gpd.GeoDataFrame(
+        {"id": list("abcd"), "pick": [True] * 4},
+        geometry=[box(i, 0, i + 1, 1) for i in range(4)], crs="EPSG:32617",
+    )
+    workspace = Workspace(tmp_path)
+    workspace.stage("row", row, role="boundary", source="test")
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(
+            "import beacon_ws\n"
+            "p = beacon_ws.spatial_pattern(beacon_ws.load('row'), selected_column='pick')\n"
+            "print(p['units_selected'], p['touching'], p['pieces'])\n"
+        )
+
+    assert result.ok, result.stderr
+    selected, touching, pieces = (int(x) for x in result.stdout.split())
+    assert (selected, touching, pieces) == (4, 4, 1)

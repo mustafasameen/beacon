@@ -391,6 +391,47 @@ def joined_well(frame, columns):
     return coverage
 
 
+def _contiguous_groups(geometry):
+    """How many connected groups a set of geometries forms, by walking their adjacency.
+
+    Union-and-count-the-parts is the obvious implementation and it answers a different question:
+    it counts the polygons the dissolved shape is drawn with. Those differ whenever a unit is
+    itself multi-part, and whenever two units meet at a single point -- adjacent, but not
+    unionable into one polygon. Both are ordinary in census geography on a coast.
+
+    Uses the same predicate as ``touching`` so the two numbers cannot contradict each other:
+    if every unit touches another, this is one group.
+    """
+    geoms = list(geometry)
+    if not geoms:
+        return 0
+    parent = list(range(len(geoms)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    try:  # a spatial index turns this from quadratic into something a large county survives
+        import geopandas as _gpd
+
+        frame = _gpd.GeoSeries(geoms)
+        left, right = frame.sindex.query(frame, predicate="intersects")
+        pairs = zip(left, right)
+    except Exception:  # noqa: BLE001 -- any index trouble falls back to the plain comparison
+        pairs = ((i, j) for i in range(len(geoms)) for j in range(len(geoms))
+                 if i < j and geoms[i].intersects(geoms[j]))
+
+    for i, j in pairs:
+        if i == j:
+            continue
+        a, b = root(int(i)), root(int(j))
+        if a != b:
+            parent[a] = b
+    return len({root(i) for i in range(len(geoms))})
+
+
 def spatial_pattern(units, selected_column=None, selected=None):
     """Compute where the chosen units actually are. Returns numbers, not a description.
 
@@ -408,8 +449,11 @@ def spatial_pattern(units, selected_column=None, selected=None):
     Give either ``selected_column`` (a boolean column on ``units``) or ``selected`` (a list of
     values matching the frame's index or first column). Returns a dict:
 
-    * ``pieces`` -- how many contiguous groups the chosen units form once dissolved. Twelve
-      touching units are a corridor to stage around; twelve scattered ones are twelve problems.
+    * ``pieces`` -- how many contiguous groups the chosen units form: the number of connected
+      components of the graph joining any two chosen units that meet. Twelve touching units are
+      a corridor to stage around; twelve scattered ones are twelve problems. It cannot exceed
+      ``units_selected``, and a selection whose units all touch is one piece however many
+      separate polygons the shapes are drawn with.
     * ``touching`` -- how many chosen units share a boundary with another chosen unit.
     * ``gap_km_mean`` / ``gap_km_max`` -- true edge-to-edge distance from each chosen unit to
       the nearest other chosen one. Zero when they touch, which is the honest answer and is not
@@ -454,7 +498,15 @@ def spatial_pattern(units, selected_column=None, selected=None):
 
     dissolved = picked.geometry.union_all() if hasattr(picked.geometry, "union_all") \
         else picked.geometry.unary_union
-    pieces = len(getattr(dissolved, "geoms", [dissolved]))
+
+    # Contiguous GROUPS, counted over the adjacency graph -- not parts of the dissolved shape.
+    # Counting the parts is what this did until it was checked against a selection of ten units
+    # and reported twelve of them, which cannot happen. Two causes, and the second is the large
+    # one: a single tract may itself be multi-part (a key, an island, a tract split by water),
+    # and two units meeting at one point are adjacent but cannot union into one polygon, since
+    # a valid polygon may not be pinched. On one real selection of 71 units the part count said
+    # 60 where the groups numbered 11.
+    pieces = _contiguous_groups(picked.geometry)
 
     touching = 0
     if len(picked) > 1:
