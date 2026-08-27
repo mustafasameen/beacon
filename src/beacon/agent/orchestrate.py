@@ -770,7 +770,11 @@ def _report(run: FullRun) -> str:
             value, above = "not measured", "--"
         else:
             value = f"{effect.total_effect:.3f}"
-            above = "yes" if effect.total_effect > floor else "no"
+            # Compared at the precision shown. An effect of 0.0004 against an unmeasured floor of
+            # zero printed as "0.000" and "yes", which reads as nonsense and is: a run reported a
+            # choice as mattering and as having no effect, in one row. If it rounds to nothing at
+            # the precision a reader is given, it is not something to act on.
+            above = "yes" if round(effect.total_effect, 3) > round(floor, 3) else "no"
         lines.append(f"| {choice.name} | {str(choice.taken)[:48]} | {value} | {above} |")
 
     # What the sweep left out of the design in the first place. `Sweep` records both so a report

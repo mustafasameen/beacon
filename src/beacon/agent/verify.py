@@ -232,11 +232,18 @@ def inert_choices(
                     stage="verify",
                     message=(
                         f"choice {name!r} was varied across {len(slice_)} values and every one "
-                        "produced an identical answer."
+                        "produced an identical answer, with every other choice held at the "
+                        "value the analysis took. This is a one-at-a-time result and does not "
+                        "mean the choice does not matter: check its total effect in the table "
+                        "above, which counts what it does in combination with the others."
                     ),
                     remedy=(
                         "Check that the branches on this choice actually differ. If they do, "
-                        "this is a real robustness finding and worth saying so explicitly."
+                        "this is a real robustness finding and worth saying so explicitly -- "
+                        "and if its total effect is large while this says it changed nothing "
+                        "alone, that is the more interesting finding: the choice matters only "
+                        "together with another one, which a one-at-a-time analysis would report "
+                        "as harmless."
                     ),
                 )
             )

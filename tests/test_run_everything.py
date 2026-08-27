@@ -352,3 +352,41 @@ def test_a_cell_that_needed_no_repair_replays_the_agents_own_argument(tmp_path):
             tool_calls = [Record()]
 
     assert _last_successful_code(Analyst()) == RANKING
+
+
+def test_a_run_whose_code_needed_repairing_still_replays(tmp_path):
+    """End to end, which is where this defect lived.
+
+    Run 2 on 27 Aug died here: a cell failed, the repair loop rewrote it, the rewrite ran and
+    saved the answer, and the sweep then replayed the *original* broken source and killed the run
+    after the report had been written. The unit tests cover the seam; this covers the whole path,
+    because every stage passed on its own while the handover between two of them did not.
+    """
+    broken = RANKING.replace("t['svi'] * w", "t['svi'] * 'not a number'")
+    repaired_holder = {"code": RANKING}
+
+    responses = [
+        message(stop_reason="tool_use", content=[
+            tool_use_block("d1", "declare_open_questions", {"has_open_questions": False})]),
+        message(stop_reason="tool_use", content=[
+            tool_use_block("c1", "record_choice", {
+                "name": "weighting", "taken": 0.5, "alternatives": [0.2],
+                "kind": "technical", "rationale": "how the two inputs are balanced"})]),
+        message(stop_reason="tool_use", content=[tool_use_block("r1", "run_code", {"code": broken})]),
+        message(stop_reason="end_turn", content=[text_block(repaired_holder["code"])]),  # the repair
+        message(stop_reason="end_turn", content=[text_block("done")]),
+    ]
+    runtime = AgentRuntime(client=FakeClient(responses), max_steps=8)
+
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts(), role="boundary", source="tigerweb")
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        run = run_everything(
+            prompt="which tracts carry the most risk?", runtime=runtime, workspace=workspace,
+            sandbox=sandbox, manifest=Manifest(run_id="t", prompt="which tracts carry the most risk?"),
+            k=4, measure_noise_floor=False,
+        )
+
+    # The sweep must have executed against the repaired source rather than the broken one.
+    assert any(r.ok for r in run.sweep.results), "every configuration failed: the replay got the broken source"
+    assert len(run.analyst.ranking) > 0
