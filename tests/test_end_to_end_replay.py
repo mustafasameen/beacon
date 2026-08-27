@@ -47,6 +47,8 @@ def test_a_recorded_run_still_runs_end_to_end(tmp_path):
     recording = _recording()
     if recording is None:
         pytest.skip("no recorded run available; this check runs where one exists")
+    if not TOOLS.is_dir():
+        pytest.skip("the replay driver lives outside the repository and is not present here")
 
     sys.path.insert(0, str(TOOLS))
     try:
