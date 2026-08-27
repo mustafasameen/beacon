@@ -504,19 +504,19 @@ def test_objectives_survive_the_fence_and_whitespace_paths(tmp_path):
     the agent was told something that did not name the real problem. This asserts the new
     argument rides through the same unfencing path rather than reintroducing a shape check.
     """
-    from beacon.agent.tools import _unfence
+    from beacon.agent.tools import unfence
 
     body = _save_with(
         "[{'name': 'a', 'column': 'eal', 'direction': 'max'},"
         " {'name': 'b', 'column': 'svi', 'direction': 'max'}]"
     )
     fenced = "﻿Here is the analysis:\n\n```python\n" + body + "```\n\nThat should do it."
-    assert _unfence(fenced).strip() == body.strip()
+    assert unfence(fenced).strip() == body.strip()
 
     workspace = Workspace(tmp_path)
     workspace.stage("tracts", _tracts())
     with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
-        result = sandbox.run(_unfence(fenced))
+        result = sandbox.run(unfence(fenced))
     assert result.ok, result.stderr
     assert workspace.read_objectives() is not None
 

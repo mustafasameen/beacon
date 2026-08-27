@@ -36,7 +36,7 @@ import anthropic
 from beacon import config
 from beacon.agent import checkpoint
 from beacon.agent.recall import Recall
-from beacon.agent.tools import ToolError, ToolSpec
+from beacon.agent.tools import ToolError, ToolSpec, unfence
 from beacon.manifest import Manifest
 
 #: The only model this runtime is verified against. Never append a date suffix: the
@@ -471,7 +471,12 @@ class AgentRuntime:
                 messages=[{"role": "user", "content": request}],
                 api_tools=[],
             )
-            return _extract_text(response.content)
+            # Unfenced, like any other code the model hands over. The instruction above says
+            # no fences, and `unfence` exists because models emit them anyway -- it was applied
+            # to the run_code argument and not here, which is the one request that asks for bare
+            # source and so the one most likely to come back wrapped. A fence reaching the
+            # compiler fails on line 1 and spends the remaining repair attempts on the wrapper.
+            return unfence(_extract_text(response.content))
 
         return repair
 

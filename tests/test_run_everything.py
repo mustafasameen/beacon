@@ -266,3 +266,41 @@ def test_a_follow_up_is_answered_about_the_answer_that_was_delivered(tmp_path):
 
     assert f"priority set {delivered}" in printed
     assert last_config not in printed
+
+
+def test_a_choice_that_was_never_varied_is_not_reported_as_one_that_did_not_matter(tmp_path):
+    """Three states printed as "0.000 / no": measured and inert, pinned by screening, and varied
+    with every alternative crashing. Only the first is evidence about the world; the other two
+    are facts about the run, and a reader given all three identically concludes the wrong thing.
+    """
+    from beacon.agent.orchestrate import _levels_actually_run
+
+    run = _run(tmp_path, RANKING)
+    ran = _levels_actually_run(run.sweep)
+    assert ran, "the sweep must expose which levels executed, or the table cannot tell them apart"
+
+    # This fixture varies its one choice for real, so it must read as measured, not as unvaried.
+    assert len(ran["weighting"]) == 2
+    written = write_outputs(run, tmp_path / "out", model="a-model")
+    report = written["report"].read_text()
+    assert "| weighting |" in report
+    assert "not varied" not in report
+
+
+def test_the_table_says_not_varied_when_only_one_level_ever_ran(tmp_path):
+    """The check-the-checker direction: force the state and confirm the wording changes."""
+    from beacon.agent.orchestrate import _levels_actually_run
+
+    run = _run(tmp_path, RANKING)
+    # Drop every configuration that used the alternative, which is what a crash would do.
+    keep = [(c, r) for c, r in zip(run.sweep.design, run.sweep.results)
+            if str(c[0]) == str(run.manifest.choices[0].taken)]
+    run.sweep.design = [c for c, _ in keep]
+    run.sweep.results = [r for _, r in keep]
+
+    assert len(_levels_actually_run(run.sweep)["weighting"]) == 1
+    report = write_outputs(run, tmp_path / "out2", model="a-model")["report"].read_text()
+
+    assert "| weighting | 0.5 | not varied | -- |" in report
+    assert "Not varied: weighting" in report
+    assert "this run did not find out" in report

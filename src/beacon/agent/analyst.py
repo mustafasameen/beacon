@@ -142,7 +142,13 @@ by, and what says in a few words what that quantity is ("expected annual loss in
 until egress"), and units the plain plural word for what you scored ("hospitals", "census \
 tracts", "road segments"), because a bare number called "score" over rows called "FACILITY_ID" \
 tells a reader nothing. Computing a result \
-and not saving it means the run produced nothing.
+and not saving it means the run produced nothing. It takes more than those five: \
+headline= is your own two or three sentences about what the answer means and is the first thing \
+anyone reads, geometry_from= names the staged layer whose shapes should be drawn, and \
+objectives= and sections= are described in its docstring. Call \
+help(beacon_ws.save_result) and pass what applies -- a run that omits headline ships a report \
+whose opening line is blank, and one that omits geometry_from leaves the map to be guessed at by \
+matching column values.
 5a. Read every discretionary value through beacon_ws.choice("name", default) rather than writing \
 it as a literal, and use the same name you pass to record_choice. Weights, thresholds, which \
 column to use, how to treat missing values: all of these go through choice(). This matters more \

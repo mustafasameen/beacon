@@ -484,7 +484,7 @@ def make_resolve_region_tool(
 _INVISIBLE = "\ufeff\u200b\u200c\u200d\u2060"
 
 
-def _unfence(code: str) -> str:
+def unfence(code: str) -> str:
     """Strip a markdown code fence the model wrapped around its own argument.
 
     Models routinely emit ```python ... ``` inside a string argument, because that is how code
@@ -589,8 +589,8 @@ def make_run_code_tool(
         code = tool_input.get("code")
         if not isinstance(code, str) or not code.strip():
             raise ToolError("run_code requires a non-empty 'code' string of Python source.")
-        code = _unfence(code)
-        # Check the invariant rather than trusting the cleanup. _unfence has now been fixed
+        code = unfence(code)
+        # Check the invariant rather than trusting the cleanup. unfence has now been fixed
         # three times, each time for the one shape that had just been seen -- a fence at the
         # start, a fence behind a byte-order mark, a fence with a closing remark after it --
         # and each time the next shape got through. Parsing is the actual requirement, so test

@@ -743,13 +743,35 @@ def _report(run: FullRun) -> str:
     lines += ["", "## The choices it made, and what each cost", ""]
     effects = {e.choice: e for e in v.sensitivity.effects}
     floor = v.sensitivity.noise_floor
+    # Three different things used to print as "0.000 / no": a choice measured and found inert, a
+    # choice never varied because screening pinned it, and a choice varied whose alternative
+    # crashed on every attempt. A reader cannot tell them apart, and the second and third are not
+    # findings about the world at all -- they are findings about this run. Only the first is
+    # evidence that a choice does not matter.
+    tested = _levels_actually_run(run.sweep)
     lines.append("| choice | taken | total effect | above the noise floor? |")
     lines.append("|---|---|---|---|")
     for choice in run.manifest.choices:
         effect = effects.get(choice.name)
-        value = f"{effect.total_effect:.3f}" if effect else "not measured"
-        above = "yes" if effect and effect.total_effect > floor else "no"
+        ran = tested.get(choice.name)
+        if ran is not None and len(ran) < 2:
+            value, above = "not varied", "--"
+        elif effect is None:
+            value, above = "not measured", "--"
+        else:
+            value = f"{effect.total_effect:.3f}"
+            above = "yes" if effect.total_effect > floor else "no"
         lines.append(f"| {choice.name} | {str(choice.taken)[:48]} | {value} | {above} |")
+
+    unvaried = [c.name for c in run.manifest.choices
+                if (tested.get(c.name) is not None and len(tested[c.name]) < 2)]
+    if unvaried:
+        lines += [
+            "",
+            f"**Not varied: {', '.join(unvaried)}.** Either the screening pass pinned them or "
+            "every configuration using an alternative failed. Nothing here says these choices do "
+            "not matter; it says this run did not find out.",
+        ]
     lines += [
         "",
         f"Noise floor: **{floor:.4f}** "
@@ -955,6 +977,31 @@ def _write_tradeoff_curve(trade: Any, path: Path) -> Path | None:
     figure.savefig(path, dpi=150)
     plt.close(figure)
     return path
+
+
+def _levels_actually_run(sweep) -> dict[str, set]:
+    """Per choice, which of its levels appear in a configuration that actually executed.
+
+    A level present in the design but absent from every successful configuration was not tested,
+    whatever the decomposition reports for it: the decomposition sees a factor that never varied
+    among the rows it was given and correctly reports no effect, which reads in a table as "this
+    does not matter" rather than "this was not tried".
+    """
+    ran: dict[str, set] = {}
+    names = list(getattr(sweep, "factor_names", []) or [])
+    if not names:
+        return ran
+    for name in names:
+        ran[name] = set()
+    for combination, result in zip(getattr(sweep, "design", []), getattr(sweep, "results", [])):
+        if not getattr(result, "ok", False):
+            continue
+        for name, level in zip(names, combination):
+            try:
+                ran[name].add(str(level))
+            except (TypeError, ValueError):  # a level that will not stringify is still a level
+                ran[name].add(repr(level))
+    return ran
 
 
 def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -> dict[str, Path]:

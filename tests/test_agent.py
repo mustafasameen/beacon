@@ -1003,3 +1003,21 @@ def test_the_recorded_trail_keeps_the_error_the_tool_actually_produced():
     assert all(r.output == "service unavailable" for r in result.tool_calls), (
         "every recorded error must be exactly what the tool produced"
     )
+
+
+def test_a_repair_that_comes_back_fenced_is_unwrapped_before_it_is_run():
+    """`unfence` was applied to the run_code argument and not to the repair reply -- the one
+    request that asks for bare source, and so the one most likely to come back wrapped. A fence
+    reaching the compiler fails on line 1 and burns the remaining attempts on the wrapper."""
+    fenced = "```python\nimport beacon_ws\nprint(1)\n```"
+    runtime = AgentRuntime(
+        client=FakeClient([message(stop_reason="end_turn", content=[text_block(fenced)])])
+    )
+
+    class Failed:
+        stdout, stderr, timed_out = "", "NameError", False
+
+    repaired = runtime.make_repair()("print(", Failed())
+
+    assert repaired == "import beacon_ws\nprint(1)"
+    compile(repaired, "<repaired>", "exec")     # the point: it is runnable

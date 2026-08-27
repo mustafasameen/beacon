@@ -49,9 +49,11 @@ class Preflight:
                 "Before running any analysis, call declare_open_questions. Say whether this "
                 "request leaves a value judgement open -- something a reasonable analyst could "
                 "settle differently and no measurement decides. If it does not, say so and "
-                "carry on. This is asked before you compute anything because a question raised "
+                "carry on. This gates every run_code call, including a read-only look at the "
+                "data: it is asked before you compute anything at all because a question raised "
                 "afterwards is one a person answers about work already built on the other "
-                "answer."
+                "answer, and a declaration shaped by what you already saw is shaped by the very "
+                "thing it is supposed to precede. It costs one call, once."
             )
         if self.outstanding:
             listed = "; ".join(self.outstanding)
