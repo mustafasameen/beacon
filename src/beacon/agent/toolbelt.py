@@ -557,11 +557,13 @@ def make_ask_person_tool(
                 if _looks_like(declared, question):
                     preflight.asked.add(declared)
                     break
-            else:
-                for declared in list(getattr(preflight, "open_questions", [])):
-                    if declared not in preflight.asked:
-                        preflight.asked.add(declared)
-                        break
+            # No blind fallback. This used to mark the first unasked declared question whenever
+            # nothing matched, which quietly assigned one topic's answer to another's slot -- and
+            # once a slot was consumed by the wrong question, the right one could never tick it,
+            # because the loop above skips anything already asked. A run spent ten turns asking
+            # two declared questions that stayed outstanding however they were worded, including
+            # verbatim. Leaving them outstanding is recoverable: the gate names exactly which,
+            # and `also_settles` exists for an answer that covers more than one.
 
             # One answer can settle more than one declared question. Without this the gate makes
             # the agent ask the rest anyway: a live run answered "weight the loss by hospital bed

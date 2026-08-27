@@ -922,3 +922,55 @@ def test_empty_and_ordinary_output_pass_through_unchanged():
 
     assert agent_visible_stderr("") == ("", 0)
     assert agent_visible_stderr("just some text\n") == ("just some text\n", 0)
+
+
+def _mark_asked(preflight, question):
+    """What ask_person does to the preflight when a person answers, isolated."""
+    from beacon.agent.toolbelt import _looks_like
+
+    for declared in list(preflight.open_questions):
+        if declared in preflight.asked:
+            continue
+        if _looks_like(declared, question):
+            preflight.asked.add(declared)
+            return
+
+
+def test_an_unmatched_question_does_not_consume_another_declared_slot(tmp_path):
+    """The 27 Aug run-2 defect, which cost ten turns.
+
+    When no declared question loosely matched, the old code marked the first unasked one anyway.
+    That assigned one topic's answer to another's slot, and because the matching loop skips
+    anything already asked, the question that genuinely belonged to that slot could never tick
+    it -- it stayed outstanding however it was worded, including verbatim.
+    """
+    from beacon.agent.preflight import Preflight
+
+    preflight = Preflight(declared=True, open_questions=[
+        "which flood-loss column should the ranking use",
+        "should vulnerability be ranked against the county or the state",
+    ])
+
+    # An answer about something else entirely must not tick either slot.
+    _mark_asked(preflight, "what colour should the map be")
+    assert len(preflight.outstanding) == 2
+
+    # The real question then ticks its own slot, as it could not before.
+    _mark_asked(preflight, "should vulnerability be ranked against the county or the state")
+    assert preflight.outstanding == ["which flood-loss column should the ranking use"]
+
+
+def test_the_gate_names_also_settles_when_it_refuses(tmp_path):
+    """Removing the fallback is only safe because the agent is told how to recover."""
+    import pytest
+
+    from beacon.agent.preflight import Preflight
+    from beacon.agent.tools import ToolError
+
+    preflight = Preflight(declared=True, open_questions=["a question nobody asked"])
+
+    with pytest.raises(ToolError) as raised:
+        preflight.require_ready()
+
+    assert "also_settles" in str(raised.value)
+    assert "a question nobody asked" in str(raised.value)

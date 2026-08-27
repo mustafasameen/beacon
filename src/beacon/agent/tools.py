@@ -623,7 +623,7 @@ def make_run_code_tool(
                 + f"\n[{hidden} warning(s) from installed libraries hidden; "
                 "they are not about your code]"
             ).lstrip("\n")
-        return {
+        payload = {
             "ok": result.ok,
             "stdout": result.stdout,
             "stderr": shown,
@@ -631,6 +631,20 @@ def make_run_code_tool(
             "returncode": result.returncode,
             "seconds": round(result.seconds, 3),
         }
+        # When the repair loop rewrote the source, the version that ran is not the version the
+        # agent sent, and until now nothing downstream could tell. The replay reads the agent's
+        # own argument, so it re-executed the *broken* source: every configuration failed, and
+        # the run died with "the analysis does not run at the agent's own values" -- after the
+        # answer, the figures and the report had all been produced and looked fine. The agent was
+        # not told either, so it had no way to resubmit the version that worked.
+        if result.ok and result.code and result.code.strip() != code.strip():
+            payload["source"] = result.code
+            payload["repaired"] = (
+                "Your code failed and was repaired automatically; the source above is what "
+                "actually ran and is what will be replayed. If you intend to keep it, it is "
+                "already recorded -- if not, send a corrected version yourself."
+            )
+        return payload
 
     return ToolSpec(
         name="run_code",

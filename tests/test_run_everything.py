@@ -304,3 +304,51 @@ def test_the_table_says_not_varied_when_only_one_level_ever_ran(tmp_path):
     assert "| weighting | 0.5 | not varied | -- |" in report
     assert "Not varied: weighting" in report
     assert "this run did not find out" in report
+
+
+def test_the_replay_gets_the_source_that_ran_not_the_one_that_failed(tmp_path):
+    """The 27 Aug run-2 failure, in one test.
+
+    A cell failed, the repair loop rewrote it, the rewritten version ran and saved the answer,
+    and the run reported success. The replay then read the agent's own argument -- the broken
+    original -- re-executed it for every configuration, and killed the run with "the analysis
+    does not run at the agent's own values", after the answer, the figures and the report had
+    all been produced. Every visible signal until that point said the run had worked.
+    """
+    from beacon.agent.orchestrate import _last_successful_code
+
+    broken = "import beacon_ws\nbeacon_ws.save_result(  # deliberately unfinished\n"
+    working = RANKING
+
+    class Record:
+        name = "run_code"
+        is_error = False
+        input = {"code": broken}
+        output = {"ok": True, "stdout": "", "source": working}
+
+    class Analyst:
+        class result:
+            tool_calls = [Record()]
+
+    recovered = _last_successful_code(Analyst())
+
+    assert recovered == working
+    compile(recovered, "<replayed>", "exec")   # the point: the replay gets something runnable
+
+
+def test_a_cell_that_needed_no_repair_replays_the_agents_own_argument(tmp_path):
+    """The ordinary path must not change: with no repair there is no `source`, and the argument
+    the agent sent is the source that ran."""
+    from beacon.agent.orchestrate import _last_successful_code
+
+    class Record:
+        name = "run_code"
+        is_error = False
+        input = {"code": RANKING}
+        output = {"ok": True, "stdout": ""}
+
+    class Analyst:
+        class result:
+            tool_calls = [Record()]
+
+    assert _last_successful_code(Analyst()) == RANKING

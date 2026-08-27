@@ -341,7 +341,10 @@ def _last_successful_code(analyst: AnalystRun) -> str:
     for record in analyst.result.tool_calls:
         if record.name != "run_code" or not _code_ran(record):
             continue
-        candidate = record.input.get("code")
+        # The source that ACTUALLY ran, when the repair loop rewrote it, and the agent's own
+        # argument otherwise. Reading the argument alone replays code that is known not to work.
+        output = record.output if isinstance(record.output, dict) else {}
+        candidate = output.get("source") or record.input.get("code")
         if (
             isinstance(candidate, str)
             and candidate.strip()
@@ -709,11 +712,18 @@ def _report(run: FullRun) -> str:
         times = "once" if count == 1 else f"{count} times"
         note = ""
         if refused.get(name):
+            # Counted, not explained. This said "refused by a gate ... which is the gate working
+            # rather than a failure", and the count is every errored call: a guard refusing a
+            # malformed argument, and an upstream service returning HTTP 500, are the same number
+            # here. One run spent eight fetches on FEMA 500s and the report called them the gate
+            # working. The exception type is not kept on the record, and our own fetch wraps an
+            # upstream error in the same class, so there is nothing to classify them by -- which
+            # makes stating the cause a guess, and a self-flattering one.
             note = (
-                f" ({refused[name]} of these was refused by a gate and retried"
+                f" ({refused[name]} of these returned an error and was retried)"
                 if refused[name] == 1
-                else f" ({refused[name]} of these were refused by a gate and retried"
-            ) + ", which is the gate working rather than a failure)"
+                else f" ({refused[name]} of these returned an error and were retried)"
+            )
         lines.append(f"- {phrase}, {times}{note}")
     # Which sources to use is a decision with alternatives, made before any of the choices the
     # sweep varies, and it is not one of them: varying it would mean re-fetching a different
@@ -762,6 +772,20 @@ def _report(run: FullRun) -> str:
             value = f"{effect.total_effect:.3f}"
             above = "yes" if effect.total_effect > floor else "no"
         lines.append(f"| {choice.name} | {str(choice.taken)[:48]} | {value} | {above} |")
+
+    # What the sweep left out of the design in the first place. `Sweep` records both so a report
+    # can say the multiverse was narrower than the one recorded; until now nothing read them, so
+    # a run that dropped alternatives to fit the budget presented its remainder as the whole.
+    screened = list(getattr(run.sweep, "screened_out", []) or [])
+    narrowed = list(getattr(run.sweep, "narrowed", []) or [])
+    if screened:
+        lines += ["", f"**Pinned by screening: {', '.join(screened)}.** Varying each alone moved "
+                  "nothing, so they were held at the agent's own value and the product was built "
+                  "over the rest. A one-at-a-time screen cannot see two choices that do nothing "
+                  "alone and something together."]
+    if narrowed:
+        lines += ["", f"**Alternatives dropped to fit the configuration budget:** "
+                  f"{'; '.join(narrowed)}. The value the analysis took was never dropped."]
 
     unvaried = [c.name for c in run.manifest.choices
                 if (tested.get(c.name) is not None and len(tested[c.name]) < 2)]

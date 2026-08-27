@@ -60,7 +60,10 @@ class Preflight:
             raise ToolError(
                 f"You said this request leaves {len(self.outstanding)} judgement(s) open and "
                 f"have not asked about them: {listed}. Put each one to a person with ask_person "
-                "before you build an analysis that assumes an answer. If nobody is reachable, "
+                "before you build an analysis that assumes an answer. If one of these was in "
+                "fact settled by a question you already asked, name it in that call's "
+                "also_settles rather than asking a person the same thing twice. If nobody is "
+                "reachable, "
                 "ask_person records that and your own recommendation stands -- but the question "
                 "has to be asked."
             )
