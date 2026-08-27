@@ -61,12 +61,19 @@ def path(name):
 
 
 def load(name):
-    """Open one staged layer. Vector returns a GeoDataFrame, tabular a DataFrame."""
+    """Open one staged layer, or the saved result.
+
+    ``load("result")`` is the call the follow-up instructions name, and the result is not a
+    staged layer -- it is written beside them as result.csv -- so it is answered here rather
+    than raising a KeyError that lists every layer except the one asked for.
+    """
     import geopandas
     import pandas
 
     entry = layers()[name] if name in layers() else None
     if entry is None:
+        if name == "result":
+            return load_result()
         return load_or_raise(name)
     if entry["format"] == "parquet":
         return pandas.read_parquet(entry["path"])
@@ -81,13 +88,27 @@ def load_or_raise(name):
 def load_result():
     """The result already saved by this workspace: one row per unit, with its score.
 
-    A convenience over ``load("result")``, and the name an agent reaches for unprompted. It
-    existed as a guess before it existed as a function: a follow-up asked why one hospital
-    ranked where it did, called this, got a bare AttributeError, tried twice more and then
-    told the planner it was "encountering a technical issue with code execution". Answering
-    the obvious guess costs three lines and saves the whole exchange.
+    The name an agent reaches for unprompted. It existed as a guess before it existed as a
+    function: a follow-up asked why one hospital ranked where it did, called this, got a bare
+    AttributeError, tried twice more and then told the planner it was "encountering a technical
+    issue with code execution".
+
+    **It reads the file, rather than delegating to load().** Delegating is what it did first,
+    and load() resolves names through the staged-layer index, which the result is not in -- so
+    the function written to answer the obvious guess raised a KeyError listing every layer
+    except the one asked for. The same exchange, one error type further on.
     """
-    return load("result")
+    import os
+
+    import pandas
+
+    saved = os.path.join(_HERE, "result.csv")
+    if not os.path.exists(saved):
+        raise FileNotFoundError(
+            "no result has been saved yet. save_result(...) writes it; until then there is "
+            "nothing to load. Staged layers are: %s" % ", ".join(sorted(layers()))
+        )
+    return pandas.read_csv(saved)
 
 
 def __getattr__(name):

@@ -210,3 +210,59 @@ def test_a_file_the_sweep_created_does_not_survive_the_restore(tmp_path):
 
     assert (tmp_path / "result.csv").read_text() == "unit,score\na,1\n"
     assert not (tmp_path / "objectives.csv").exists()
+
+
+# ---------------------------------------------------------------------------
+# The follow-up path, driven by a scripted model rather than a live one. This is the surface a
+# demo actually exercises and the one the run itself never touches: the agent comes back to a
+# workspace the sweep has been writing to, and its instructions promise that
+# `beacon_ws.load("result")` is "the result you already produced".
+# ---------------------------------------------------------------------------
+
+FOLLOWUP_ASKS_WHY = (
+    "import beacon_ws\n"
+    "r = beacon_ws.load('result')\n"
+    "print('priority set', '|'.join(r['unit'].astype(str).head(4)))\n"
+)
+
+
+def _followup(tmp_path, run, code):
+    """What ui/chat.py does for a follow-up, without needing a browser session."""
+    from beacon.agent.analyst import build_tools
+    from beacon.agent.preflight import Preflight
+
+    responses = [
+        message(stop_reason="tool_use",
+                content=[tool_use_block("f1", "run_code", {"code": code})]),
+        message(stop_reason="end_turn", content=[text_block("because of its exposure")]),
+    ]
+    runtime = AgentRuntime(client=FakeClient(responses), max_steps=6, manifest=run.manifest)
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        tools = build_tools(
+            workspace=Workspace(tmp_path), manifest=run.manifest, sandbox=sandbox,
+            runtime=runtime,
+            # The gate exists so a *new* analysis declares what the request leaves open. A
+            # follow-up has nothing to declare, and leaving it unsatisfied sent one real run into
+            # a refusal loop that burned 38 executions.
+            preflight=Preflight(declared=True),
+        )
+        return runtime.run(system="you are continuing", prompt="why is that one top?", tools=tools)
+
+
+def test_a_follow_up_is_answered_about_the_answer_that_was_delivered(tmp_path):
+    """The demo's most likely question, and the one that used to be answered wrongly.
+
+    Every sweep configuration rewrites the workspace's result files, so without the restore the
+    agent loads whichever configuration ran last and answers about a unit that was never on the
+    page -- with real computed numbers, confidently.
+    """
+    run = _run(tmp_path, RANKING)
+    delivered = "|".join(str(u) for u in run.analyst.ranking["unit"].head(4))
+    last_config = "|".join(str(u) for u in [r for r in run.sweep.results if r.ok][-1].top_k(4))
+    assert delivered != last_config, "the fixture must be able to tell the two apart"
+
+    result = _followup(tmp_path, run, FOLLOWUP_ASKS_WHY)
+    printed = "\n".join(str(c.output) for c in result.tool_calls if c.name == "run_code")
+
+    assert f"priority set {delivered}" in printed
+    assert last_config not in printed

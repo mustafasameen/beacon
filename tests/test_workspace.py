@@ -1099,3 +1099,50 @@ def test_a_section_body_written_as_text_is_still_a_body(tmp_path):
 
     assert result.ok, result.stderr
     assert space.result_meta()["sections"][0]["body"] == "Two tracts."
+
+
+# ---------------------------------------------------------------------------
+# Reading the saved result back. The follow-up instructions name both spellings, and both went
+# through the staged-layer index, which the result is not in.
+# ---------------------------------------------------------------------------
+
+SAVE_THEN_READ_BACK = (
+    "import beacon_ws\n"
+    "t = beacon_ws.load('tracts')\n"
+    "t['score'] = t['svi']\n"
+    "beacon_ws.save_result(t, 'GEOID', 'score', 'a test score', 'units',\n"
+    "    geometry_from=None, headline='top units cluster in the highest-loss tracts')\n"
+    "print('load_result', '|'.join(beacon_ws.load_result()['unit'].astype(str)))\n"
+    "print('load result', '|'.join(beacon_ws.load('result')['unit'].astype(str)))\n"
+)
+
+
+def test_the_saved_result_reads_back_under_both_names_an_agent_reaches_for(tmp_path):
+    """`load_result()` exists because an agent guessed it, got an AttributeError, and told the
+    planner it had "a technical issue with code execution". It then delegated to `load("result")`,
+    which resolves names through the staged-layer index -- so it raised a KeyError listing every
+    layer except the one asked for. The same exchange, one error type further on."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts(), role="boundary", source="tigerweb")
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(SAVE_THEN_READ_BACK)
+
+    assert result.ok, result.stderr
+    expected = "|".join(workspace.read_result()["unit"].astype(str))
+    assert f"load_result {expected}" in result.stdout
+    assert f"load result {expected}" in result.stdout
+
+
+def test_asking_for_a_result_before_one_is_saved_says_that_and_not_a_missing_layer(tmp_path):
+    """The null case. Naming the layers is right when a layer was asked for; it is misleading
+    when the result was."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts(), role="boundary", source="tigerweb")
+
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run("import beacon_ws\nbeacon_ws.load_result()\n")
+
+    assert not result.ok
+    assert "no result has been saved yet" in result.stderr
+    assert "save_result" in result.stderr
