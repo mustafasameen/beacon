@@ -26,6 +26,8 @@ literature/
 
 # never commit credentials
 .env
+.env.*
+!.env.example
 *.key
 .beacon_env
 
