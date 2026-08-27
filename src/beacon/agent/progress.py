@@ -49,6 +49,11 @@ class Step:
 #: person watching would say it.
 _HEADLINES: dict[str, str] = {
     "resolve_region": "Looking up the county",
+    # Added with the definitions mechanism and left without a label until a live run showed the
+    # fallback -- `tool.replace("_", " ")` -- putting "readings" and "take reading" on screen
+    # beside nine human phrases. A tool added without an entry here leaks its own name.
+    "readings": "Checking what a contested word can mean",
+    "take_reading": "Settling what a contested word will mean here",
     "list_sources": "Seeing what data exists",
     "describe_source": "Reading what a source contains",
     "fetch": "Downloading data",

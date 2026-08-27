@@ -428,3 +428,48 @@ def test_a_failure_in_delivery_does_not_cost_the_run_its_answer():
     source = inspect.getsource(orchestrate.run_everything)
     block = source[source.index("on_analysis_ready(analyst)") - 200:]
     assert "except Exception" in block[:400], "the hook must be wrapped"
+
+
+def test_no_tool_shows_its_own_name_to_the_person_watching():
+    """The progress line is the person's view of the run, and a tool with no entry in the
+    headline map falls back to its own name with the underscores removed.
+
+    A live run on 27 Aug put "readings" and "take reading" on screen beside nine human phrases,
+    because both arrived with the definitions mechanism and neither was given a label. Nothing
+    failed; it just looked like the inside of the program had leaked into the conversation, which
+    it had.
+    """
+    from beacon.agent.analyst import build_tools
+    from beacon.agent.progress import _HEADLINES
+
+    class _Stub:
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+
+    on_belt = {spec.name for spec in build_tools(
+        workspace=_Stub(), manifest=_Stub(), sandbox=_Stub(), runtime=_Stub())}
+    unlabelled = sorted(on_belt - set(_HEADLINES))
+
+    assert not unlabelled, (
+        f"these tools would show their own name to a person: {unlabelled}. "
+        f"Add a phrase for each to beacon.agent.progress._HEADLINES."
+    )
+
+
+def test_every_step_label_reads_the_same_way():
+    """They appear as a list, one under another, so one written differently is the one a reader
+    notices. The house style is a capitalised gerund -- "Downloading data", "Looking up the
+    county" -- with no trailing period."""
+    import re
+
+    from beacon.agent.progress import _HEADLINES
+
+    off_pattern = {
+        tool: label for tool, label in _HEADLINES.items()
+        if not re.match(r"^[A-Z][a-z]+ing\b", label) or label.endswith(".") or label != label.strip()
+    }
+
+    assert not off_pattern, (
+        f"these read differently from the rest: {off_pattern}. "
+        f"The pattern is a capitalised gerund phrase with no trailing period."
+    )
