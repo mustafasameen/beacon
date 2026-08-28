@@ -473,3 +473,74 @@ def test_every_step_label_reads_the_same_way():
         f"these read differently from the rest: {off_pattern}. "
         f"The pattern is a capitalised gerund phrase with no trailing period."
     )
+
+
+def test_a_message_survives_a_staging_directory_that_has_gone(monkeypatch, tmp_path):
+    """The figures are attachments; the analysis is the text. Losing one must not lose the other.
+
+    The framework stages every attached file under a directory it creates once at import. A live
+    run lost its report and both its maps to a FileNotFoundError raised from that staging call --
+    the analysis behind them had finished, and none of it reached the screen.
+    """
+    from beacon.ui import chat
+
+    sent: list[tuple[str, int]] = []
+    staging = tmp_path / "gone"
+
+    class _Msg:
+        def __init__(self, content, author=None, elements=None):
+            self.content = content
+            self.elements = elements or []
+
+        def send(self):
+            if self.elements and not staging.is_dir():
+                raise FileNotFoundError(str(staging / "session"))
+            sent.append((self.content, len(self.elements)))
+            return self
+
+    monkeypatch.setattr(chat.cl, "Message", _Msg)
+    monkeypatch.setattr(chat.cl, "run_sync", lambda x: x)
+    monkeypatch.setattr(chat, "_attachment_dir", lambda: staging)
+
+    class _Element:
+        path = "/tmp/priority_map.png"
+
+    chat._send("the ranking, and why", elements=[_Element()])
+
+    assert len(sent) == 1, "the message went out exactly once"
+    content, attached = sent[0]
+    assert "the ranking, and why" in content, "the analysis reached the screen"
+    assert attached == 1, "the directory was recreated and the figure attached after all"
+
+
+def test_the_words_go_out_even_when_the_figures_cannot(monkeypatch, tmp_path):
+    """Recreating the directory is a best effort. When it fails the text still has to land."""
+    from beacon.ui import chat
+
+    sent: list[tuple[str, int]] = []
+
+    class _Msg:
+        def __init__(self, content, author=None, elements=None):
+            self.content = content
+            self.elements = elements or []
+
+        def send(self):
+            if self.elements:
+                raise FileNotFoundError("staging is unavailable")
+            sent.append((self.content, len(self.elements)))
+            return self
+
+    monkeypatch.setattr(chat.cl, "Message", _Msg)
+    monkeypatch.setattr(chat.cl, "run_sync", lambda x: x)
+    monkeypatch.setattr(chat, "_attachment_dir", lambda: tmp_path / "unwritable")
+
+    class _Element:
+        path = "/tmp/selection_frequency_map.png"
+
+    chat._send("the ranking, and why", elements=[_Element()])
+
+    assert len(sent) == 1
+    content, attached = sent[0]
+    assert attached == 0, "sent without the attachments rather than not at all"
+    assert "the ranking, and why" in content, "the analysis still reached the screen"
+    assert "selection_frequency_map.png" in content, "and says where the figure is on disk"

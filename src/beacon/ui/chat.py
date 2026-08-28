@@ -309,8 +309,54 @@ def _narrative(full_run: Any) -> str:
 # ---------------------------------------------------------------------------------------------
 
 
+def _attachment_dir() -> Path:
+    """Where the UI framework stages every attached file.
+
+    It is created once, at import, under the directory the app was started from. Anything that
+    removes it while the app is running -- a clean, a checkout, a sync -- takes it away silently,
+    and nothing recreates it.
+    """
+    from chainlit.config import FILES_DIRECTORY
+
+    return Path(FILES_DIRECTORY)
+
+
 def _send(content: str, elements: list | None = None) -> None:
-    cl.run_sync(cl.Message(content=content, author="BEACON", elements=elements or []).send())
+    """Put a message on screen. A figure that cannot be staged must not lose the analysis.
+
+    Attachments are written to a staging directory before they are served. A send carrying one
+    raises if that directory has gone, and the message dies with it -- which cost a live run its
+    report and both its maps while the analysis behind them had completed fine. The text carries
+    the answer, so it goes out either way: recreate the directory and retry once, and failing
+    that send the words alone and say on screen where the figures are on disk.
+    """
+    try:
+        cl.run_sync(cl.Message(content=content, author="BEACON", elements=elements or []).send())
+        return
+    except Exception:
+        if not elements:
+            raise
+
+    try:
+        _attachment_dir().mkdir(parents=True, exist_ok=True)
+        cl.run_sync(cl.Message(content=content, author="BEACON", elements=elements).send())
+        return
+    except Exception:
+        pass
+
+    paths = [str(getattr(e, "path", "")) for e in elements if getattr(e, "path", None)]
+    listed = "\n".join(f"- `{p}`" for p in paths)
+    cl.run_sync(
+        cl.Message(
+            content=(
+                content
+                + "\n\n---\n\n*The figures for this answer could not be attached to the "
+                + "message. They were written, and they are on disk here:*\n\n"
+                + listed
+            ),
+            author="BEACON",
+        ).send()
+    )
 
 
 _SECRETISH = re.compile(r"(sk-[A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]+|\b[0-9a-f]{32,}\b")
