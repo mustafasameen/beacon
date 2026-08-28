@@ -24,6 +24,7 @@ from typing import Any
 import geopandas as gpd
 import pandas as pd
 
+from beacon import config
 from beacon.agent.tools import ToolError, ToolSpec
 from beacon.agent.workspace import Workspace
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
@@ -226,7 +227,7 @@ def make_fetch_tool(workspace: Workspace, manifest: Manifest) -> ToolSpec:
         _reject_unknown_params(name, cls, params)
 
         stage_as = tool_input.get("stage_as") or name
-        source = cls()
+        source = cls(cache_dir=config.cache_dir(), cache_max_age=config.cache_max_age())
         allowed = bool(tool_input.get("allow_unscoped"))
         _refuse_if_count_is_unscoped(source, manifest, params, allowed=allowed)
 

@@ -77,6 +77,11 @@ class Fetch:
     body_type: str | None = None
     n_records: int | None = None
     from_cache: bool = False
+    #: Age of the cached payload when it was reused, in seconds. Set only on a cache hit.
+    #: Recorded because "served from cache" is not one claim but two: a payload minutes old
+    #: from an annual-release dataset and one from last season are different results, and a
+    #: reader cannot tell them apart from the flag alone.
+    cache_age_seconds: float | None = None
     attempts: int = 1
     error: str | None = None
     #: Set when the source is not essential and the run may proceed without it.

@@ -33,6 +33,19 @@ from tenacity import Retrying, stop_after_attempt, wait_exponential
 from beacon.errors import AcquisitionError
 from beacon.manifest import Fetch, Manifest
 
+def _describe_age(seconds: float | None) -> str:
+    """How old a cached payload is, in the largest unit that still reads exactly."""
+    if seconds is None:
+        return "an unknown time"
+    if seconds < 90:
+        return f"{int(seconds)} seconds"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f} minutes"
+    if seconds < 172800:
+        return f"{seconds / 3600:.0f} hours"
+    return f"{seconds / 86400:.1f} days"
+
+
 USER_AGENT = "beacon-geoagent/0.1 (research; https://github.com/mustafasameen/beacon)"
 
 BodyType = Literal["json", "geojson", "raster", "text"]
@@ -49,6 +62,8 @@ class Payload:
     #: EPSG code the payload is in, where the source declares or specifies one.
     epsg: int | None = None
     from_cache: bool = False
+    #: Age of the cached entry this payload was read from, in seconds. ``None`` on a live fetch.
+    age_seconds: float | None = None
     n_records: int | None = None
     #: True when the service says more records match than it returned. Only meaningful on a
     #: deliberately paged request; an unpaged request that overflows raises instead.
@@ -74,6 +89,13 @@ class Source(ABC):
     requires_key: bool = False
     #: The run may proceed without this source.
     optional: bool = False
+    #: Whether a payload from this source may be reused between runs. False for live feeds --
+    #: an active storm, a current fire perimeter, a recent-earthquake window -- where the whole
+    #: content of the answer is that it is current, and a day-old copy is not a cheaper version
+    #: of it but a wrong one. It also covers a source whose request carries a timestamp: the
+    #: cache key is the request, so such a source would miss every read and write a new entry
+    #: every call, filling the directory with copies nothing can ever hit.
+    cacheable: bool = True
     #: Seconds before a single attempt is abandoned.
     timeout: float = 45.0
     #: Number of attempts before falling back to cache. Five rather than three, because the
@@ -91,8 +113,14 @@ class Source(ABC):
     #: small rather than nothing, since an unprobed source is indistinguishable from a dead one.
     probe_params: ClassVar[dict[str, Any]] = {}
 
-    def __init__(self, cache_dir: str | Path | None = None) -> None:
+    def __init__(
+        self, cache_dir: str | Path | None = None, *, cache_max_age: float = 0.0
+    ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir else None
+        #: Seconds a cached payload may be reused ahead of the network. Zero keeps the cache
+        #: as a fallback only, which is what it was before this existed and what a measurement
+        #: run wants: a run served from disk did not measure whether the service was up.
+        self.cache_max_age = max(0.0, float(cache_max_age))
 
     # -- to implement ------------------------------------------------------------
 
@@ -115,6 +143,32 @@ class Source(ABC):
         url, query = self.build_request(**params)
         expected = self.expected_body_type(**params)
         started = time.monotonic()
+
+        # Before the network. A repeated fetch of an annual-release dataset costs minutes and
+        # returns the identical bytes; the four minutes tract boundaries take is paid once a
+        # day rather than once a run. Recorded as a fetch like any other, with the age of what
+        # was served, because a reader has to be able to see that the network was not asked.
+        fresh = self._fresh_cache(url, query)
+        if fresh is not None:
+            manifest.record_fetch(
+                Fetch(
+                    source=self.name,
+                    url=url,
+                    ok=True,
+                    seconds=round(time.monotonic() - started, 2),
+                    body_type=fresh.body_type,
+                    n_records=fresh.n_records,
+                    from_cache=True,
+                    cache_age_seconds=round(fresh.age_seconds or 0.0, 1),
+                    attempts=0,
+                    optional=self.optional,
+                )
+            )
+            manifest.note(
+                f"{self.name} was served from a cached fetch "
+                f"{_describe_age(fresh.age_seconds)} old; the network was not asked"
+            )
+            return fresh
         last_error: str | None = None
         status: int | None = None
         attempts_made = 0
@@ -182,6 +236,9 @@ class Source(ABC):
                     body_type=cached.body_type,
                     n_records=cached.n_records,
                     from_cache=True,
+                    cache_age_seconds=(
+                        None if cached.age_seconds is None else round(cached.age_seconds, 1)
+                    ),
                     attempts=self.max_attempts,
                     error=f"live fetch failed, served from cache ({last_error})",
                     optional=self.optional,
@@ -267,7 +324,7 @@ class Source(ABC):
     # -- cache -------------------------------------------------------------------
 
     def _cache_path(self, url: str, query: dict[str, Any]) -> Path | None:
-        if self.cache_dir is None:
+        if self.cache_dir is None or not self.cacheable:
             return None
         import hashlib
 
@@ -286,6 +343,7 @@ class Source(ABC):
                     "epsg": payload.epsg,
                     "body_type": payload.body_type,
                     "n_records": payload.n_records,
+                    "fetched_at": time.time(),
                 },
                 default=str,
             )
@@ -296,6 +354,7 @@ class Source(ABC):
         if path is None or not path.exists():
             return None
         raw = json.loads(path.read_text())
+        fetched_at = raw.get("fetched_at")
         return Payload(
             data=raw["data"],
             source=self.name,
@@ -304,7 +363,24 @@ class Source(ABC):
             epsg=raw.get("epsg"),
             n_records=raw.get("n_records"),
             from_cache=True,
+            age_seconds=None if fetched_at is None else max(0.0, time.time() - fetched_at),
         )
+
+    def _fresh_cache(self, url: str, query: dict[str, Any]) -> Payload | None:
+        """A cached payload young enough to serve without asking the network.
+
+        Separate from :meth:`_read_cache`, which answers a different question: that one is
+        reached only once the live fetch has already failed and takes an entry of any age,
+        because stale data beats no data when the alternative is a dead run. This one runs
+        before the network is touched at all, so it has to be strict -- an entry with no
+        recorded fetch time is not fresh, whatever else it is.
+        """
+        if self.cache_max_age <= 0:
+            return None
+        cached = self._read_cache(url, query)
+        if cached is None or cached.age_seconds is None:
+            return None
+        return cached if cached.age_seconds <= self.cache_max_age else None
 
 
 class ArcGISFeatureSource(Source):

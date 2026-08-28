@@ -98,6 +98,53 @@ def base_url() -> str | None:
     return _first("BEACON_BASE_URL", "ANTHROPIC_BASE_URL")
 
 
+#: Kept beside the code rather than in a temporary directory, because the point of the cache is
+#: to survive between runs, and a fetch that cost four minutes is worth keeping across a reboot.
+DEFAULT_CACHE_DIR = "cache"
+
+#: How old a cached payload may be and still be served instead of re-fetching. A day, because
+#: every source here publishes on an annual or slower cycle -- tract boundaries, the NRI, the
+#: SVI -- so a payload from this morning and one fetched now are the same payload. The active
+#: hazard feeds (storms, fire perimeters) are the exception and a run that needs them live
+#: should set this to 0, which restores the cache to what it was before: a fallback used only
+#: when the live service has already failed.
+DEFAULT_CACHE_MAX_AGE = 86400.0
+
+
+def cache_dir() -> Path | None:
+    """Where fetched payloads are kept between runs, or ``None`` to keep none.
+
+    ``BEACON_CACHE_DIR`` names a directory; ``off`` disables the cache entirely. The default
+    sits at the repository root so it is the same directory whichever subdirectory a command
+    was started from -- a cache keyed on the working directory is a cache that misses every
+    time someone runs from somewhere else.
+    """
+    load_env()
+    raw = os.environ.get("BEACON_CACHE_DIR", "").strip()
+    if raw.lower() in {"off", "none", "no", "0"}:
+        return None
+    if raw:
+        return Path(raw).expanduser()
+    return Path(__file__).resolve().parents[2] / DEFAULT_CACHE_DIR
+
+
+def cache_max_age() -> float:
+    """Seconds a cached payload stays fresh enough to serve. ``BEACON_CACHE_TTL``, else a day.
+
+    Zero means never serve from cache ahead of the network, which is the right setting for a
+    measurement run: the paper reports how often these services fail, and a run that answered
+    from disk did not measure that.
+    """
+    load_env()
+    raw = os.environ.get("BEACON_CACHE_TTL", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return DEFAULT_CACHE_MAX_AGE
+    return DEFAULT_CACHE_MAX_AGE
+
+
 def missing_key_hint() -> str:
     """What to tell someone whose run cannot start, naming both spellings."""
     return (

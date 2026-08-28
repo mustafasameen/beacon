@@ -32,6 +32,10 @@ class FirePerimeters(ArcGISFeatureSource):
     """
 
     name = "nifc_wfigs_fire_perimeters"
+    #: Current fire perimeters, which the source agencies update as incidents progress
+    #: and drop as incidents close. A perimeter reused from yesterday can describe a fire
+    #: that is already out, which is a wrong answer rather than a cheap one.
+    cacheable: bool = False
     description = "Current wildfire perimeter polygons from NIFC's WFIGS interagency service."
     service_url = (
         "https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/"

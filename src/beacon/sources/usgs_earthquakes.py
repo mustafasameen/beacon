@@ -39,6 +39,9 @@ class EarthquakeCatalog(Source):
     name = "usgs_earthquake_catalog"
     description = "USGS earthquake events, queried live from the FDSN event catalog."
     expects = "geojson"
+    #: A recent-earthquake window. The request carries the current time, so its cache key
+    #: differs on every call, and a day-old catalogue is the wrong answer regardless.
+    cacheable: bool = False
     #: A bounding box around Harris County, TX, leaving the default trailing-24-hour window
     #: and magnitude-2.5 threshold in place: both defaults are already small, so the only
     #: thing this probe needs to add is a bbox tight enough that a live, active catalog

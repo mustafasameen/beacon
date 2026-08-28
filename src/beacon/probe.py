@@ -55,6 +55,8 @@ def probe_all(manifest: Manifest, *, timeout: float = 20.0) -> list[Fetch]:
     """
     for cls in sorted(registered().values(), key=lambda c: c.name):
         try:
+            # Deliberately uncached. This command answers "is the service up", and a probe
+            # served from disk answers a different question with the same green tick.
             source = cls()
         except Exception as exc:  # noqa: BLE001 - construction failure is a probe result
             manifest.record_fetch(

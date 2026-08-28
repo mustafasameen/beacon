@@ -41,6 +41,8 @@ class ActiveStorms(Source):
     name = "nhc_active_storms"
     description = "Currently active tropical cyclones tracked by NOAA's National Hurricane Center."
     expects = "json"
+    #: Active storms. Yesterday's copy of "what is happening now" is not a cheaper answer.
+    cacheable: bool = False
     #: build_request takes no parameters -- CurrentStorms.json is always the whole, and
     #: already small, current set. Empty is the correct, deliberate probe here, not an
     #: oversight.
