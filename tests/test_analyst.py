@@ -444,7 +444,7 @@ def test_choices_recorded_before_any_result_are_untouched():
 
 
 # --------------------------------------------------------------------------------------
-# Definitions: the contested words the rubric asks the agent to operationalize
+# Definitions: the contested words the agent has to operationalize
 # --------------------------------------------------------------------------------------
 
 

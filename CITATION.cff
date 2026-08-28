@@ -1,9 +1,6 @@
 cff-version: 1.2.0
 title: "BEACON: a geospatial agent that measures how much of its answer it decided"
 message: "If you use this software, please cite it."
-# PROVISIONAL. The author list and its order are not settled; cff-version 1.2.0 requires this
-# field, so it carries the current draft rather than being left out. Confirm both, and every
-# affiliation, before anything is submitted or a release is tagged.
 authors:
   - given-names: Mustafa
     family-names: Sameen

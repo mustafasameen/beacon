@@ -212,9 +212,6 @@
       stroke-dasharray="4 3" marker-end="url(#ag)"/>
 
 <!-- ============ OUTPUTS ============ -->
-<!-- Titled in the challenge text's own words: "risk maps, ranked intervention lists,
-     structured reports". Matching its vocabulary rather than inventing ours means a reader
-     checking the requirement against the figure finds the requirement. -->
 <circle cx="1170" cy="92" r="5" fill="#2b3440"/>
 <text x="1184" y="97" font-size="13" font-weight="700" letter-spacing=".04em" fill="#2b3440">OUTPUTS</text>
 

@@ -550,7 +550,7 @@ def build_tools(
     """Assemble the analyst's tool belt.
 
     Rich rather than minimal, deliberately. A smaller surface would put less in the model's
-    context, but context economy is not what this system is judged on, and every capability
+    context, but context economy is not what this system optimises for, and every capability
     left out of the belt is one the agent has to reconstruct in generated code from a worse
     starting point. ``run_code`` sits beside the belt rather than replacing it: the belt raises
     the floor, generated code removes the ceiling.

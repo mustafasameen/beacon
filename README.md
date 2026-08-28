@@ -62,8 +62,8 @@ Most answers are an ordered set of places or assets — tracts, hospitals, road 
 question that asks for a quantity gets one instead, recomputed under the same alternatives as any
 ranking. When the question weighs two goods against each other, the result also carries the raw
 quantities behind the score, and the system computes the units no weighting can dismiss and the
-curve showing where the answer changes as the balance moves. A route, a boundary or a per-phase
-table are not yet answer shapes it can return.
+curve showing where the answer changes as the balance moves. A route, a boundary and a per-phase
+table are not among the answer shapes it returns.
 
 ## Install
 
