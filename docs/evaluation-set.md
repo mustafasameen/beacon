@@ -17,14 +17,14 @@ output is compared against the published one.
 | R3 | Which road segments are most exposed? | Network segment | Flood | Ranked set |
 | C1 | How many hospitals sit inside the 100-year floodplain? | Point facility | Flood | A quantity |
 | W1 | Show the trade-off between expected annual loss and social vulnerability | Census tract | Flood | Frontier and weight curve |
-| W2 | Site five shelters to cut travel | Candidate sites | Flood | Chosen sites and objective value |
+| W2 | Prioritise immediate life safety against long-term recovery | Census tract | Flood | Frontier and weight curve |
 | L1 | Is the exposure clustered or scattered? | Census tract | Flood, wildfire | Statistic and its test |
 | L2 | Which shelters serve the worst-hit areas? | Tract to facility | Flood | Pairs and distances |
 | D1 | Who does this answer serve, and who does it miss? | Demographic group | Flood | Shares inside and outside the selected set |
-| T1 | How has exposure moved between two five-year windows? | Census tract | Flood | Change between windows |
+| C2 | What share of expected annual loss falls on the most vulnerable? | Census tract | Flood | A share, recomputed under alternatives |
 
-Requests are run across five counties in three states. The remaining two of the twelve vary the
-county and hazard against the shapes above rather than introducing a new shape.
+Requests are run across five counties in three states; the remaining two of the twelve repeat a
+shape above with the county and hazard varied.
 
 ## Reference comparisons
 
@@ -36,11 +36,11 @@ county and hazard against the shapes above rather than introducing a new shape.
 | R3 | Released per-segment inundated length and mean depth, 70,916 segments | Rank correlation and top-*k* overlap |
 | C1 | Published counts of facilities at flood risk, which differ by flood model and depth threshold | Reported as a comparison across methods |
 | W1 | Published correlation between the two candidate vulnerability indices, 0.46 county and 0.64 tract | Motivating magnitude |
-| W2 | Forty benchmark location instances with published proven optima | Exact match on objective value |
+| W2 | The published quantities behind each weighting, carried with the frontier | Internal consistency of the frontier and curve |
 | L1 | Published reproduction of the founding tables, four weights specifications by two variance assumptions | Exact match on standard deviates |
 | L2 | Two national per-tract distance datasets, one straight-line and one road-network | Agreement against the declared convention |
 | D1 | Two federal screening tools with published recipes and per-tract designations | Exact match on designation |
-| T1 | Census guidance on comparing non-overlapping five-year windows; published boundary crosswalks | Method conformance |
+| C2 | The loss and population totals it is a share of, recomputed from the same staged inputs | Arithmetic reproduction |
 
 Three of these carry conditions that shape what the comparison can show.
 
