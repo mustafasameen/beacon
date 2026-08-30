@@ -129,11 +129,20 @@ def run(manifest: Manifest, sensitivity: Sensitivity) -> list[Decision]:
             if choice.kind is ChoiceKind.TECHNICAL:
                 choice.first_order = None
                 choice.total_effect = None
+                choice.movement = None
     return [route_choice(choice, sensitivity) for choice in manifest.choices]
 
 
 def _effect_for(choice: Choice, sensitivity: Sensitivity) -> float | None:
+    """This choice's movement, in the floor's own units, or ``None`` if it was never measured.
+
+    Deliberately not ``total_effect``. That is a Sobol index: a share of this sweep's variance,
+    normalised by how much everything else moved. The floor is a distance. A choice that
+    dominates a quiet sweep has a large share and may have moved the answer barely at all, and
+    the reverse holds in a loud one, so routing on the share settles and spans the wrong choices
+    while printing a basis line that only a distance could support.
+    """
     for effect in sensitivity.effects:
         if effect.choice == choice.name:
-            return effect.total_effect
-    return choice.total_effect
+            return effect.movement
+    return choice.movement

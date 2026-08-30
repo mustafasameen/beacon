@@ -141,7 +141,7 @@ def describe_cost(choice: Choice, sensitivity: Sensitivity | None) -> str:
     effect = choice.total_effect
     if effect is None and sensitivity is not None:
         effect = next(
-            (e.total_effect for e in sensitivity.effects if e.choice == choice.name), None
+            (e.movement for e in sensitivity.effects if e.choice == choice.name), None
         )
     if effect is None:
         return "Cost: not measured. The run has not shown that varying this choice is harmless."

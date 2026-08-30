@@ -451,7 +451,7 @@ def test_nonempty_robust_core_is_not_flagged() -> None:
 
 def test_effect_at_floor_is_note() -> None:
     """Would fail to flag an effect reported as a finding that never cleared the noise floor."""
-    effect = Effect(choice="analysis.definition", first_order=0.05, total_effect=0.10)
+    effect = Effect(choice="analysis.definition", first_order=0.05, total_effect=0.10, movement=0.10)
     sensitivity = Sensitivity(noise_floor=0.10, effects=[effect], converged=True)
     result = run(make_manifest(), sensitivity=sensitivity)
     assert has_finding(result, "note", "analysis.definition")
@@ -459,7 +459,7 @@ def test_effect_at_floor_is_note() -> None:
 
 def test_effect_above_floor_is_not_flagged() -> None:
     """Would fail by discounting an effect that clearly exceeds the run's own noise floor."""
-    effect = Effect(choice="analysis.definition", first_order=0.05, total_effect=0.90)
+    effect = Effect(choice="analysis.definition", first_order=0.05, total_effect=0.90, movement=0.90)
     sensitivity = Sensitivity(noise_floor=0.10, effects=[effect], converged=True)
     result = run(make_manifest(), sensitivity=sensitivity)
     assert not has_finding(result, "note", "analysis.definition")

@@ -206,6 +206,12 @@ class Effect:
     #: Share including every interaction it participates in. The gap between this and
     #: ``first_order`` is the part a one-at-a-time analysis cannot see.
     total_effect: float
+    #: Mean movement of the priority set when this choice alone changes, in the same units as
+    #: the noise floor. This, not ``total_effect``, is what the floor is a threshold for: the
+    #: indices above are shares of this sweep's own variance and a share cannot be compared with
+    #: a distance. ``None`` when the answer is not a set, or when the choice was pinned to one
+    #: level and so was never varied.
+    movement: float | None = None
 
 
 @dataclass
@@ -232,7 +238,12 @@ class Sensitivity:
     design_gap: str = ""
 
     def above_floor(self) -> list[Effect]:
-        return [e for e in self.effects if e.total_effect > self.noise_floor]
+        """Effects whose measured movement exceeds the floor.
+
+        An effect with no movement measured is not counted: nothing has shown it clears the
+        floor, and a comparison against its variance share would be a share against a distance.
+        """
+        return [e for e in self.effects if e.movement is not None and e.movement > self.noise_floor]
 
 
 # --------------------------------------------------------------------------------------

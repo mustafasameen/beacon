@@ -93,6 +93,48 @@ def noise_floor(
     }
 
 
+def per_choice_movement(
+    design: Sequence[Sequence[Any]],
+    selections: Sequence[Iterable[str]],
+    factor_names: Sequence[str],
+) -> dict[str, float]:
+    """How far the priority set moves when one choice changes and nothing else does.
+
+    This is the quantity the noise floor is a threshold for, and it is not the same quantity as
+    a Sobol index. A variance share answers "what fraction of the movement in this sweep is
+    attributable to this factor" and is normalised by the sweep's own total variance, so it is
+    large whenever a factor dominates a quiet sweep and small whenever it competes with a louder
+    one. The floor answers "how far does the set move when only the data is redrawn", which is
+    an absolute distance. Comparing the two puts a share against a distance: both land in [0, 1],
+    so the comparison runs and reads plausibly, and it is not a comparison of like with like.
+
+    Measured the same way as the floor, so the two are commensurable: the mean Jaccard shift over
+    every pair of configurations that differ in this factor alone. Holding the other factors fixed
+    within a pair is what makes it attributable, exactly as holding every analytic choice fixed is
+    what makes the floor attributable to the data.
+
+    Returns a mapping from factor name to mean shift. A factor with one level cannot be varied
+    and is absent from the mapping rather than reported as zero, because "pinned" and "varied and
+    did not move" are different findings and a caller must be able to tell them apart.
+    """
+    sets = [set(s) for s in selections]
+    movements: dict[str, float] = {}
+    for f, name in enumerate(factor_names):
+        buckets: dict[str, list[int]] = {}
+        for i, row in enumerate(design):
+            key = "\x1f".join(_level_id(row[j]) for j in range(len(factor_names)) if j != f)
+            buckets.setdefault(key, []).append(i)
+        shifts = [
+            jaccard_shift(sets[a], sets[b])
+            for rows in buckets.values()
+            for x, a in enumerate(rows)
+            for b in rows[x + 1 :]
+        ]
+        if shifts:
+            movements[name] = float(np.mean(shifts))
+    return movements
+
+
 def membership_matrix(selections: Sequence[Iterable[str]]) -> tuple[np.ndarray, list[str]]:
     """Turn a list of priority sets into a universes-by-units 0/1 matrix.
 
@@ -265,6 +307,9 @@ def run(
     matrix, _ = membership_matrix(selections)
     design = [[config[c.name] for c in choices] for config in configurations]
     effects = exact_sobol_indices(design, matrix, [c.name for c in choices])
+    movements = per_choice_movement(design, selections, [c.name for c in choices])
+    for effect in effects:
+        effect.movement = movements.get(effect.choice)
 
     floor = 0.0
     floor_detail: dict[str, float] = {}
@@ -285,6 +330,7 @@ def run(
                 if effect.choice == choice.name:
                     choice.first_order = effect.first_order
                     choice.total_effect = effect.total_effect
+                    choice.movement = effect.movement
         manifest.note(
             f"measure: {len(configurations)} configurations enumerated exactly over "
             f"{len(choices)} recorded choices; noise floor {floor:.3f}"

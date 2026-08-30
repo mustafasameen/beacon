@@ -127,10 +127,12 @@ def render(run: Any, *, top_n: int = 10) -> str:
         settled = getattr(getattr(choice, "settled_by", None), "value", "?")
         if effect is None:
             moved = "not measured"
-        elif effect.total_effect > floor:
-            moved = f"**yes** ({effect.total_effect:.3f})"
+        elif effect.movement is None:
+            moved = "not measured"
+        elif effect.movement > floor:
+            moved = f"**yes** ({effect.movement:.3f})"
         else:
-            moved = f"less than the data's own noise ({effect.total_effect:.3f})"
+            moved = f"less than the data's own noise ({effect.movement:.3f})"
         asked = getattr(choice, "question", "") or choice.name.replace("_", " ")
         add(f"| {_fmt(asked, 62)} | {_fmt(choice.taken, 34)} | {settled} | {moved} |")
     add("")

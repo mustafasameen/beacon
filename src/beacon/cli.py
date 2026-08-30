@@ -458,10 +458,14 @@ def cmd_reverify(args: argparse.Namespace) -> int:
         print(f"  {effect.total_effect:6.3f} total  {effect.first_order:6.3f} first  "
               f"{effect.choice}")
     if verified.floor_measured:
-        above = [e for e in verified.sensitivity.effects if e.total_effect > (floor or 0)]
+        above = [
+            e
+            for e in verified.sensitivity.effects
+            if e.movement is not None and e.movement > (floor or 0)
+        ]
         print(f"\nabove the floor: {len(above)} of {len(verified.sensitivity.effects)} choice(s)")
         for effect in above:
-            print(f"  {effect.total_effect:.3f}  {effect.choice}")
+            print(f"  {effect.movement:.3f}  {effect.choice}")
     else:
         print("\nfloor      not measured, so every choice is routed against zero")
     print(f"routing    {len(verified.decisions)} decision(s)")

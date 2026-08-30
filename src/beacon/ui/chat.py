@@ -670,14 +670,16 @@ def _present_gate_tradeoffs(full_run: Any) -> None:
         effect = effects.get(choice.name)
         if effect is None:
             cost = "its effect was not measured"
-        elif effect.total_effect > floor:
+        elif effect.movement is None:
+            cost = "how far it moved the answer was not measured"
+        elif effect.movement > floor:
             cost = (
-                f"moved the answer by {effect.total_effect:.3f}, "
-                f"{effect.total_effect / floor:.1f}x this run's noise floor ({floor:.3f})"
+                f"moved the answer by {effect.movement:.3f}, "
+                f"{effect.movement / floor:.1f}x this run's noise floor ({floor:.3f})"
             )
         else:
             cost = (
-                f"moved the answer by {effect.total_effect:.3f}, at or below the noise floor "
+                f"moved the answer by {effect.movement:.3f}, at or below the noise floor "
                 f"({floor:.3f}) -- less than resampling the data changes it"
             )
         lines.append(f"- **{asked}**")

@@ -209,16 +209,21 @@ def _ask(run, run_dir: Path) -> bool:
 
             if effect is not None:
                 floor = v.sensitivity.noise_floor
-                if effect.total_effect > floor:
+                if effect.movement is None:
+                    st.markdown(
+                        "How far changing this moves the answer was not measured for this run, "
+                        "so it cannot be compared against the data's own uncertainty."
+                    )
+                elif effect.movement > floor:
                     st.markdown(
                         f"Changing this moves the answer **more** than the data's own "
-                        f"uncertainty does ({effect.total_effect:.3f} against {floor:.3f}). "
+                        f"uncertainty does ({effect.movement:.3f} against {floor:.3f}). "
                         "It is worth deciding deliberately."
                     )
                 else:
                     st.markdown(
                         f"Changing this moves the answer **less** than the data's own "
-                        f"uncertainty does ({effect.total_effect:.3f} against {floor:.3f})."
+                        f"uncertainty does ({effect.movement:.3f} against {floor:.3f})."
                     )
 
             if consequence:

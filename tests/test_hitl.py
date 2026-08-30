@@ -517,9 +517,16 @@ def test_a_value_choice_shows_its_cost_from_the_sensitivity(tmp_path):
         rationale="value-laden",
     )
     assert choice.total_effect is None
+    # The numbers are a real run's, with one correction: the cost line quotes ``movement``,
+    # the distance the floor is also measured in, not the Sobol share. The share was what this
+    # test asserted on before, and a share compared against a distance is not a comparison.
     sensitivity = Sensitivity(
         noise_floor=0.5977,
-        effects=[Effect(choice="loss_weight", first_order=0.1949, total_effect=0.4365)],
+        effects=[
+            Effect(
+                choice="loss_weight", first_order=0.1949, total_effect=0.4365, movement=0.4365
+            )
+        ],
         converged=True,
     )
 

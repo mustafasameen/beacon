@@ -21,6 +21,7 @@ def _choice(
     *,
     name: str = "choice",
     total_effect: float | None = None,
+    movement: float | None = None,
     settled_by: Settlement | None = None,
 ) -> Choice:
     """Build a minimal, valid Choice of the given kind for routing tests."""
@@ -43,6 +44,7 @@ def _choice(
         settled_by=settled_by,
         rationale="test rationale",
         total_effect=total_effect,
+        movement=movement,
     )
 
 
@@ -72,9 +74,14 @@ def test_value_choice_routes_to_ask_even_with_a_tiny_effect():
 
 
 def test_technical_choice_below_noise_floor_settles():
-    """A technical choice whose total effect does not exceed the measured noise floor
-    must settle, or the run would report resampling noise as if it were a real effect."""
-    choice = _choice(ChoiceKind.TECHNICAL, total_effect=0.02)
+    """A technical choice that moves the answer less than the measured floor must settle,
+    or the run would report resampling noise as if it were a real effect.
+
+    Routed on movement, not on the Sobol share: the share is normalised by this sweep's own
+    variance, so a choice that dominates a quiet sweep carries a large share while barely
+    moving the set at all.
+    """
+    choice = _choice(ChoiceKind.TECHNICAL, movement=0.02, total_effect=0.99)
     sensitivity = Sensitivity(noise_floor=0.05, effects=[], converged=True)
 
     decision = route_choice(choice, sensitivity)
@@ -84,9 +91,13 @@ def test_technical_choice_below_noise_floor_settles():
 
 
 def test_technical_choice_above_noise_floor_spans():
-    """A technical choice whose total effect exceeds the noise floor must be spanned:
-    the alternatives disagree by more than the data's own uncertainty explains."""
-    choice = _choice(ChoiceKind.TECHNICAL, total_effect=0.5)
+    """A technical choice that moves the answer past the floor must be spanned: the
+    alternatives disagree by more than the data's own uncertainty explains.
+
+    The Sobol share is set low here on purpose. The two quantities disagree in both directions,
+    and the route must follow the distance the floor is measured in.
+    """
+    choice = _choice(ChoiceKind.TECHNICAL, movement=0.5, total_effect=0.01)
     sensitivity = Sensitivity(noise_floor=0.05, effects=[], converged=True)
 
     decision = route_choice(choice, sensitivity)

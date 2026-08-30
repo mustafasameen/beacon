@@ -497,7 +497,11 @@ def _check_effects_below_floor(sensitivity: Sensitivity) -> list[Finding]:
     floor has not been distinguished from noise, so reporting it as a finding about which
     choices matter overstates what the measurement actually showed.
     """
-    below = [e for e in sensitivity.effects if e.total_effect <= sensitivity.noise_floor]
+    below = [
+        e
+        for e in sensitivity.effects
+        if e.movement is not None and e.movement <= sensitivity.noise_floor
+    ]
     if not below:
         return []
     names = ", ".join(effect.choice for effect in below)

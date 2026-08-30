@@ -124,6 +124,9 @@ class Choice:
     #: choice alone is varied, and how far it moves including its interactions.
     first_order: float | None = None
     total_effect: float | None = None
+    #: Movement of the priority set when this choice alone varies, in the noise floor's units.
+    #: This is what the routing gate compares against the floor.
+    movement: float | None = None
 
     def __post_init__(self) -> None:
         if not self.alternatives:

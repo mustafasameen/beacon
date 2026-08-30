@@ -14,6 +14,7 @@ import pytest
 
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
 from beacon.measure.sensitivity import (
+    per_choice_movement,
     exact_sobol_indices,
     jaccard_shift,
     membership_matrix,
@@ -192,3 +193,59 @@ def test_an_incomplete_design_is_a_warning_and_not_a_block():
     assert "144/192" in findings[0].message
     assert "sample size" not in findings[0].remedy   # the remedy the convergence check gives
     assert critic._check_design_completeness(Sensitivity(noise_floor=0.1)) == []
+
+
+def test_movement_is_measured_in_the_floors_units_not_as_a_variance_share():
+    """A Sobol index is a share of this sweep's variance; the floor is a distance.
+
+    Both land in [0, 1], so comparing them runs and prints a plausible number. They answer
+    different questions, and in a quiet sweep they disagree about the routing: a choice that
+    swaps one unit out of twenty takes the whole variance share, because it is the only thing
+    moving, while the set itself barely moved at all. Routing on the share prints "the
+    alternatives disagree by more than the data's own uncertainty" about a disagreement well
+    below the floor.
+    """
+    base = {f"t{i}" for i in range(20)}
+    alt = (base - {"t19"}) | {"t99"}
+    design, selections = [], []
+    for a in ("a1", "a2"):
+        for b in ("b1", "b2"):
+            design.append([a, b])
+            selections.append(base if a == "a1" else alt)
+
+    movements = per_choice_movement(design, selections, ["A", "B"])
+    matrix, _ = membership_matrix(selections)
+    effects = {e.choice: e for e in exact_sobol_indices(design, matrix, ["A", "B"])}
+
+    assert effects["A"].total_effect == pytest.approx(1.0), "A explains all of the variance"
+    assert movements["A"] == pytest.approx(2 / 21, abs=1e-6), "and moves the set by one of 21"
+
+    floor = 0.15
+    assert movements["A"] < floor, "the set moved less than resampling the data would"
+    assert effects["A"].total_effect > floor, "but the share is above it"
+
+
+def test_a_factor_that_never_varies_has_no_movement_rather_than_a_zero():
+    """Pinned and varied-but-inert are different findings and must stay distinguishable."""
+    design = [["a1", "b1"], ["a2", "b1"]]
+    selections = [{"t1"}, {"t2"}]
+
+    movements = per_choice_movement(design, selections, ["A", "B"])
+
+    assert "A" in movements and movements["A"] == pytest.approx(1.0)
+    assert "B" not in movements, "one level means it was never varied, which is not the same as inert"
+
+
+def test_movement_holds_the_other_choices_fixed_within_each_pair():
+    """Attribution requires the pair to differ in one factor only, as the floor holds all fixed."""
+    design, selections = [], []
+    for a in ("a1", "a2"):
+        for b in ("b1", "b2"):
+            design.append([a, b])
+            # B decides the answer entirely; A is inert. A naive all-pairs mean would blame both.
+            selections.append({"t1", "t2"} if b == "b1" else {"t3", "t4"})
+
+    movements = per_choice_movement(design, selections, ["A", "B"])
+
+    assert movements["A"] == pytest.approx(0.0), "A never moved the set"
+    assert movements["B"] == pytest.approx(1.0), "B moved it entirely"

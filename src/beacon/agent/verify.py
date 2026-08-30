@@ -42,6 +42,7 @@ from beacon.measure.sensitivity import (
     design_is_complete,
     exact_sobol_indices,
     membership_matrix,
+    per_choice_movement,
 )
 from beacon.contracts import Decision, Sensitivity
 
@@ -553,6 +554,14 @@ def verify(
     else:
         matrix, units = membership_matrix(selections)
     effects = exact_sobol_indices(design, matrix, sweep.factor_names)
+    # Movement is the quantity the floor is a threshold for, and it is only defined when the
+    # answer is a set of units. A scalar answer has no Jaccard distance to the floor's own
+    # measurement, so it is left unset and the gate escalates rather than comparing a share
+    # against a distance and calling the result settled.
+    if units != ["(the answer)"]:
+        movements = per_choice_movement(design, selections, sweep.factor_names)
+        for effect in effects:
+            effect.movement = movements.get(effect.choice)
 
     # The decomposition is exact over a complete product and an unbalanced estimate over
     # anything less, and the exclusion above is exactly what makes it less. Without this a run
@@ -699,7 +708,11 @@ def summarise(run: VerifiedRun) -> str:
     lines.append("")
     lines.append(f"{'choice':32} {'first-order':>12} {'total-effect':>13}  clears floor?")
     for effect in sorted(run.sensitivity.effects, key=lambda e: -e.total_effect):
-        clears = "YES" if effect.total_effect > run.sensitivity.noise_floor else "no"
+        clears = (
+            "not measured"
+            if effect.movement is None
+            else ("YES" if effect.movement > run.sensitivity.noise_floor else "no")
+        )
         lines.append(
             f"  {effect.choice:30} {effect.first_order:12.4f} {effect.total_effect:13.4f}  {clears}"
         )
