@@ -434,7 +434,9 @@ def cmd_reverify(args: argparse.Namespace) -> int:
     if not args.no_floor:
         from beacon.agent.orchestrate import measure_floor_for
 
-        floor, spread = measure_floor_for(rebuilt.manifest, k=args.top_k, draws=args.floor_draws)
+        floor, spread, _frame, _resample = measure_floor_for(
+            rebuilt.manifest, k=args.top_k, draws=args.floor_draws
+        )
         if floor is None:
             print("floor      could not be measured; see the manifest notes")
         else:
@@ -473,6 +475,60 @@ def cmd_reverify(args: argparse.Namespace) -> int:
         print(f"findings   {len(verified.findings)}")
         for finding in verified.findings[:8]:
             print(f"             [{getattr(finding, 'severity', '?')}] {getattr(finding, 'message', finding)}"[:150])
+    return 0
+
+
+def cmd_coverage(args: argparse.Namespace) -> int:
+    """Compare repeated runs of one request: how much of the spread do the records explain?
+
+    Reads each run directory's ``sweep.csv`` (the priority set every configuration produced)
+    and its manifest (which alternatives the run actually took). The delivered set is the sweep
+    row matching the taken configuration, so the comparison is between what the runs delivered
+    and what their own records span -- both from the same files a run already writes, with
+    nothing recomputed.
+    """
+    import csv as _csv
+
+    from beacon.measure import coverage as cov
+
+    answers = []
+    for raw in args.runs:
+        directory = Path(raw)
+        sweep_path = directory / "sweep.csv"
+        manifests = sorted(directory.glob("manifest*.json"))
+        if not sweep_path.exists() or not manifests:
+            print(f"skipping {directory}: needs sweep.csv and a manifest*.json")
+            continue
+
+        with open(sweep_path, newline="") as handle:
+            rows = list(_csv.DictReader(handle))
+        ok_rows = [r for r in rows if str(r.get("ok")).strip().lower() == "true" and r.get("top_k")]
+        if not ok_rows:
+            print(f"skipping {directory}: no successful configurations in sweep.csv")
+            continue
+        factor_names = [c for c in rows[0] if c not in ("ok", "top_k")]
+
+        taken = {
+            c["name"]: str(c["taken"])
+            for c in json.loads(manifests[0].read_text()).get("choices", [])
+        }
+        delivered = None
+        for row in ok_rows:
+            if all(row[f] == taken[f] for f in factor_names if f in taken):
+                delivered = row["top_k"].split("|")
+                break
+        if delivered is None:
+            print(
+                f"skipping {directory}: no sweep row matches the manifest's taken "
+                "configuration, so the delivered set cannot be identified"
+            )
+            continue
+
+        answers.append(
+            (directory.name, delivered, [r["top_k"].split("|") for r in ok_rows])
+        )
+
+    print(cov.report(cov.measure(answers)))
     return 0
 
 
@@ -658,6 +714,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="resampling draws for the floor (default: 400)",
     )
     p_reverify.set_defaults(func=cmd_reverify)
+
+    p_coverage = subparsers.add_parser(
+        "coverage",
+        help="compare repeated runs of one request against what their records declare",
+    )
+    p_coverage.add_argument("runs", nargs="+", help="run directories, each from the same request")
+    p_coverage.set_defaults(func=cmd_coverage)
 
     p_manifest = subparsers.add_parser("manifest", help="summarise a written manifest")
     p_manifest.add_argument("path", type=Path, metavar="PATH", help="path to a manifest JSON file")

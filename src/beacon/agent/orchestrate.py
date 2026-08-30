@@ -32,7 +32,7 @@ from beacon.agent.verify import VerifiedRun, verify
 from beacon.agent.workspace import Workspace
 from beacon.errors import BeaconError
 from beacon.manifest import Manifest, Settlement
-from beacon.measure.noise_floor import measure_floor
+from beacon.measure.noise_floor import measurement_for
 from beacon.sandbox import ExecutionSandbox
 
 STAGE = "orchestrate"
@@ -71,6 +71,9 @@ class FullRun:
     #: The frontier and weight curve, when the analysis declared competing objectives. ``None``
     #: is the ordinary case -- most requests measure one thing -- and is not a failure.
     tradeoff: Any = None
+    #: Per-group exclusion spread across the sweep and under resampling, both in shares of the
+    #: group's population. ``None`` when the floor was not measured or the units are not tracts.
+    equity: dict[str, Any] | None = None
 
 
 def region_fips_from(manifest: Manifest) -> str:
@@ -134,7 +137,7 @@ def restore_results(workspace: Workspace, snapshot: dict[str, bytes | None]) -> 
 
 def measure_floor_for(
     manifest: Manifest, *, k: int, draws: int
-) -> tuple[float | None, dict[str, Any] | None]:
+) -> tuple[float | None, dict[str, Any] | None, Any, Any]:
     """Measure this run's own noise floor, or report why it could not be.
 
     Returns ``(None, None)`` rather than raising when the measurement is unavailable -- an
@@ -146,9 +149,9 @@ def measure_floor_for(
         fips = region_fips_from(manifest)
     except NoRegionResolved as exc:
         manifest.note(f"noise floor not measured: {exc}"[:400])
-        return None, None
+        return None, None, None, None
     try:
-        detail = measure_floor(fips, k=k, draws=draws, manifest=manifest)
+        detail, frame, resample = measurement_for(fips, k=k, draws=draws, manifest=manifest)
     except Exception as exc:  # noqa: BLE001 -- absence is reportable, not fatal
         # Say why. An earlier version swallowed this, and a run then reported a floor of zero
         # with no indication whether the service was down, the validity gate had failed, or the
@@ -156,8 +159,98 @@ def measure_floor_for(
         manifest.note(
             f"noise floor not measured for {fips}: {type(exc).__name__}: {exc}"[:400]
         )
-        return None, None
-    return float(detail["floor"]), detail
+        return None, None, None, None
+    return float(detail["floor"]), detail, frame, resample
+
+
+#: Group population columns the CDC SVI frame publishes, with the names a report can print.
+#: Counts, not shares, per the exclusion measure's own contract: a share would weight a tract
+#: of ten people the same as a tract of ten thousand.
+_EQUITY_GROUPS: list[tuple[str, str]] = [
+    ("E_TOTPOP", "all residents"),
+    ("E_MINRTY", "minority residents"),
+    ("E_AGE65", "residents 65 and over"),
+    ("E_AGE17", "residents under 18"),
+    ("E_DISABL", "residents with a disability"),
+    ("E_LIMENG", "limited-English households"),
+    ("E_NOVEH", "households with no vehicle"),
+]
+
+
+def measure_equity_for(
+    manifest: Manifest,
+    *,
+    sweep: Sweep,
+    k: int,
+    frame: Any,
+    resample: Any,
+    noise_draws: int = 200,
+) -> dict[str, Any] | None:
+    """Who the priority set serves, across the sweep's own configurations and under data noise.
+
+    Two spreads per group, in the same units -- the share of that group's population excluded
+    from the priority set -- so they are comparable the way the gate's movement and floor now
+    are. The first is across the analytic alternatives the run recorded; the second is across
+    resampling draws with no choice changed. A group whose exclusion moves further under the
+    choices than under the noise is a group the run's discretion, not its data, decides about.
+
+    Returns ``None``, with the reason on the manifest, whenever the measurement would be
+    fiction: no SVI frame (the floor was not measured), or units that are not census tracts and
+    so cannot be joined to published group counts.
+    """
+    if frame is None or resample is None:
+        return None
+
+    selections = [r.top_k(k) for r in sweep.results if r.ok and r.top_k(k)]
+    if not selections:
+        manifest.note("equity spread not measured: the sweep produced no priority sets")
+        return None
+    if not all(str(u).isdigit() and len(str(u)) == 11 for u in selections[0]):
+        manifest.note(
+            "equity spread not measured: the published group counts join on an 11-digit "
+            "Census unit identifier, and this run's units do not carry one"
+        )
+        return None
+
+    from beacon.measure import equity_spread as eq
+
+    groups = [(col, label) for col, label in _EQUITY_GROUPS if col in frame.columns]
+    if not groups:
+        manifest.note("equity spread not measured: the SVI frame carries no group counts")
+        return None
+    units = frame[["FIPS", *[c for c, _ in groups]]].copy()
+    units["FIPS"] = units["FIPS"].astype(str)
+
+    taken = {c.name: c.taken for c in manifest.choices}
+    delivered = None
+    for row, result in zip(sweep.design, sweep.results):
+        if result.ok and all(
+            f not in taken or row[i] == taken[f] for i, f in enumerate(sweep.factor_names)
+        ):
+            delivered = result.top_k(k)
+            break
+
+    across_choices = eq.measure(
+        units,
+        selections,
+        unit_column="FIPS",
+        group_columns=[c for c, _ in groups],
+        delivered=delivered,
+    )
+    noise_sets = [resample(i) for i in range(noise_draws)]
+    under_noise = eq.measure(
+        units, noise_sets, unit_column="FIPS", group_columns=[c for c, _ in groups]
+    )
+
+    manifest.note(
+        f"equity: exclusion spread measured for {len(across_choices.groups)} group(s) over "
+        f"{across_choices.configurations} configurations and {noise_draws} resampling draws"
+    )
+    return {
+        "labels": dict(groups),
+        "across_choices": across_choices,
+        "under_noise": under_noise,
+    }
 
 
 DEFAULT_MAX_CONFIGURATIONS = 400
@@ -259,8 +352,12 @@ def run_everything(
 
     floor: float | None = None
     detail: dict[str, Any] | None = None
+    svi_frame: Any = None
+    svi_resample: Any = None
     if measure_noise_floor:
-        floor, detail = measure_floor_for(manifest, k=k, draws=floor_draws)
+        floor, detail, svi_frame, svi_resample = measure_floor_for(
+            manifest, k=k, draws=floor_draws
+        )
 
     plural = str(dict(analyst.result_meta).get("units") or "units").strip()
     verified = verify(
@@ -290,6 +387,14 @@ def run_everything(
             f"tradeoff: the frontier could not be computed ({type(exc).__name__}: {exc})"
         )
 
+    equity = None
+    try:
+        equity = measure_equity_for(
+            manifest, sweep=sweep, k=verified.k, frame=svi_frame, resample=svi_resample
+        )
+    except Exception as exc:  # noqa: BLE001 -- the ranking must not be lost to this measurement
+        manifest.note(f"equity spread not measured ({type(exc).__name__}: {exc})"[:300])
+
     return FullRun(
         analyst=analyst,
         sweep=sweep,
@@ -299,6 +404,7 @@ def run_everything(
         analysis_code=code,
         floor_detail=detail,
         tradeoff=trade,
+        equity=equity,
     )
 
 
@@ -653,6 +759,63 @@ def _result_line(run: FullRun) -> str:
     )
 
 
+def _equity_lines(equity: dict[str, Any]) -> list[str]:
+    """The per-group exclusion table, choices beside noise, in one unit.
+
+    Both columns are shares of the group's population excluded from the priority set. The
+    comparison that matters is between them: a group whose exclusion moves further across the
+    recorded alternatives than across resampling draws is a group the run's discretion, not its
+    data, decides about. No Jaccard number appears here on purpose; the floor is a set distance
+    and these are population shares, and the gate's own history shows what comparing across
+    units earns.
+    """
+    labels: dict[str, str] = equity.get("labels", {})
+    across = equity["across_choices"]
+    noise = equity.get("under_noise")
+    noise_by_group = {g.group: g for g in noise.groups} if noise is not None else {}
+
+    lines = [
+        f"How much of each group the priority set leaves out, across the "
+        f"{across.configurations} configurations the sweep executed, next to how much that "
+        f"same share moves when only the input data is resampled:",
+        "",
+        "| group | exclusion across choices | across noise alone | delivered |",
+        "|---|---|---|---|",
+    ]
+    decided: list[str] = []
+    for g in across.groups:
+        n = noise_by_group.get(g.group)
+        noise_cell = f"{n.lowest:.2f}\u2013{n.highest:.2f}" if n is not None else "not measured"
+        delivered = "\u2014" if g.delivered is None else f"{g.delivered:.2f}"
+        lines.append(
+            f"| {labels.get(g.group, g.group)} | {g.lowest:.2f}\u2013{g.highest:.2f} "
+            f"| {noise_cell} | {delivered} |"
+        )
+        if n is not None and g.spread > n.spread:
+            decided.append(labels.get(g.group, g.group))
+    lines.append("")
+    if decided:
+        lines.append(
+            "For "
+            + ", ".join(decided)
+            + ", the recorded choices move the exclusion further than resampling the data "
+            "does: how much of this group the answer reaches was decided by the analysis, "
+            "not the data."
+        )
+    elif noise_by_group:
+        lines.append(
+            "No group's exclusion moves further across the recorded choices than it moves "
+            "under resampling alone."
+        )
+    if across.undefined:
+        lines.append(
+            "No population in the region, so exclusion is undefined: "
+            + ", ".join(labels.get(u, u) for u in across.undefined)
+            + "."
+        )
+    return lines
+
+
 def _report(run: FullRun) -> str:
     """A plain-language account of what the agent did and what the grading found."""
     v = run.verified
@@ -823,6 +986,10 @@ def _report(run: FullRun) -> str:
 
         lines += ["", "## What the weighting decides", ""]
         lines += tradeoffs.summarise(trade, unit_word=_unit_word(run))
+
+    if run.equity:
+        lines += ["", "## Who the answer serves", ""]
+        lines += _equity_lines(run.equity)
 
     lines += [
         "",
@@ -1069,6 +1236,24 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
         floor_path = directory / "noise_floor.json"
         floor_path.write_text(json.dumps(run.floor_detail, indent=2, default=str))
         written["noise_floor"] = floor_path
+
+    # Same reasoning as the floor: the report quotes a handful of numbers out of a per-group
+    # distribution, and anyone auditing which groups the discretion moved needs the rest.
+    if run.equity:
+        from dataclasses import asdict, is_dataclass
+
+        equity_path = directory / "equity_spread.json"
+        equity_path.write_text(
+            json.dumps(
+                {
+                    key: (asdict(value) if is_dataclass(value) else value)
+                    for key, value in run.equity.items()
+                },
+                indent=2,
+                default=str,
+            )
+        )
+        written["equity_spread"] = equity_path
 
     # The priority set now exists on disk, so the run has delivered. Set here because this is
     # where it becomes true: a run that reports itself as having produced nothing, while shipping

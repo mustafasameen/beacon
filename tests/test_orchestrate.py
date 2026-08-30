@@ -45,9 +45,9 @@ def test_an_unmeasurable_floor_is_reported_absent_rather_than_defaulted():
     """The failure mode this guards: a substituted floor looks identical to a measured one."""
     manifest = _manifest_with("https://example.invalid/query?where=STCOFIPS%3D%2748201%27")
     with patch(
-        "beacon.agent.orchestrate.measure_floor", side_effect=RuntimeError("service down")
+        "beacon.agent.orchestrate.measurement_for", side_effect=RuntimeError("service down")
     ):
-        floor, detail = measure_floor_for(manifest, k=20, draws=10)
+        floor, detail, _frame, _resample = measure_floor_for(manifest, k=20, draws=10)
 
     assert floor is None
     assert detail is None
@@ -56,10 +56,10 @@ def test_an_unmeasurable_floor_is_reported_absent_rather_than_defaulted():
 def test_a_measured_floor_comes_back_with_its_own_diagnostics():
     manifest = _manifest_with("https://example.invalid/query?where=STCOFIPS%3D%2748201%27")
     with patch(
-        "beacon.agent.orchestrate.measure_floor",
-        return_value={"floor": 0.5977, "k": 20, "draws": 10},
+        "beacon.agent.orchestrate.measurement_for",
+        return_value=({"floor": 0.5977, "k": 20, "draws": 10}, None, None),
     ):
-        floor, detail = measure_floor_for(manifest, k=20, draws=10)
+        floor, detail, _frame, _resample = measure_floor_for(manifest, k=20, draws=10)
 
     assert floor == pytest.approx(0.5977)
     assert detail["draws"] == 10
@@ -68,7 +68,7 @@ def test_a_measured_floor_comes_back_with_its_own_diagnostics():
 def test_a_run_with_no_fetches_at_all_reports_absence_not_an_exception():
     """measure_floor_for is the caller-facing path and must not raise on a region it cannot find."""
     manifest = Manifest(run_id="t", prompt="t")
-    floor, detail = measure_floor_for(manifest, k=20, draws=10)
+    floor, detail, _frame, _resample = measure_floor_for(manifest, k=20, draws=10)
     assert floor is None and detail is None
 
 
@@ -91,9 +91,9 @@ def test_why_a_floor_could_not_be_measured_is_recorded_on_the_manifest():
     manifest = Manifest(run_id="t", prompt="t")
     manifest.note("region resolved: X (state_fips=48, county_fips=201, fips=48201)")
     with patch(
-        "beacon.agent.orchestrate.measure_floor", side_effect=RuntimeError("service down")
+        "beacon.agent.orchestrate.measurement_for", side_effect=RuntimeError("service down")
     ):
-        floor, _ = measure_floor_for(manifest, k=20, draws=5)
+        floor, _, _frame, _resample = measure_floor_for(manifest, k=20, draws=5)
 
     assert floor is None
     assert any("service down" in n for n in manifest.notes)
@@ -101,7 +101,7 @@ def test_why_a_floor_could_not_be_measured_is_recorded_on_the_manifest():
 
 def test_a_missing_region_also_records_why():
     manifest = Manifest(run_id="t", prompt="t")
-    floor, _ = measure_floor_for(manifest, k=20, draws=5)
+    floor, _, _frame, _resample = measure_floor_for(manifest, k=20, draws=5)
     assert floor is None
     assert any("noise floor not measured" in n for n in manifest.notes)
 

@@ -116,3 +116,56 @@ def test_the_report_carries_both_dispersions_and_the_per_run_configuration_count
     assert "spread between runs" in text and "spread declared within" in text
     assert "undeclared" in text
     assert "run-b" in text and "1 configuration" in text
+
+
+# ------------------------------------------------------------------------------------------
+# The CLI consumer. The module measured; nothing consumed it, so the paper's coverage slot
+# named a metric no command could produce. These drive `beacon coverage` over run directories
+# shaped exactly like write_outputs writes them.
+# ------------------------------------------------------------------------------------------
+
+
+def _write_run(directory, name, delivered, others, taken="a"):
+    import json
+
+    run = directory / name
+    run.mkdir()
+    rows = ["reading,ok,top_k"]
+    rows.append(f"{taken},True,{'|'.join(delivered)}")
+    for i, top in enumerate(others):
+        rows.append(f"alt{i},True,{'|'.join(top)}")
+    (run / "sweep.csv").write_text("\n".join(rows) + "\n")
+    (run / f"manifest-{name}.json").write_text(
+        json.dumps({"choices": [{"name": "reading", "taken": taken}]})
+    )
+    return run
+
+
+def test_cli_coverage_reads_runs_and_reports_the_share(tmp_path, capsys):
+    from beacon.cli import main
+
+    a = _write_run(tmp_path, "r1", ["t1", "t2"], [["t3", "t4"]])
+    b = _write_run(tmp_path, "r2", ["t3", "t4"], [["t1", "t2"]])
+
+    assert main(["coverage", str(a), str(b)]) == 0
+    out = capsys.readouterr().out
+    assert "2 run(s)" in out
+    assert "spread between runs" in out
+    assert "coverage" in out
+
+
+def test_cli_coverage_skips_a_run_whose_taken_row_is_missing(tmp_path, capsys):
+    from beacon.cli import main
+
+    good = _write_run(tmp_path, "ok1", ["t1"], [["t2"]])
+    bad = _write_run(tmp_path, "bad", ["t1"], [["t2"]], taken="never-ran")
+    # The bad run's manifest names a configuration its sweep does not contain.
+    import json
+
+    (bad / "manifest-bad.json").write_text(
+        json.dumps({"choices": [{"name": "reading", "taken": "missing"}]})
+    )
+
+    assert main(["coverage", str(good), str(bad)]) == 0
+    out = capsys.readouterr().out
+    assert "skipping" in out and "delivered set cannot be identified" in out

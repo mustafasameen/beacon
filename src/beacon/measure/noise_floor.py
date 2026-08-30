@@ -355,8 +355,14 @@ def _fetch_svi_frame(
 
 def _build_resampler_and_meta(
     region_fips: str, *, k: int, seed: int, manifest: Manifest | None
-) -> tuple[Callable[[int], list[str]], dict[str, Any]]:
-    """Fetch, validate, and build the resampler once; shared by both public entry points below."""
+) -> tuple[Callable[[int], list[str]], dict[str, Any], "pd.DataFrame"]:
+    """Fetch, validate, and build the resampler once; shared by the public entry points below.
+
+    Also returns the fetched frame itself. The frame carries the published group population
+    estimates (``E_TOTPOP``, ``E_MINRTY``, ...) beside the index columns, and a caller measuring
+    who the priority set serves needs exactly those counts for exactly these tracts -- refetching
+    them would be a second network dependency for data already in hand.
+    """
     df, epl_cols, var_names = _fetch_svi_frame(region_fips, manifest=manifest)
     resample, meta = _resampler_from_frame(df, epl_cols, var_names, k=k, seed=seed)
     if manifest is not None:
@@ -367,7 +373,7 @@ def _build_resampler_and_meta(
             f"ordering spearman {gate['ordering_spearman']:.6f}); "
             f"{meta['variables_perturbed']}/{meta['variables_total']} variables perturbed"
         )
-    return resample, meta
+    return resample, meta, df
 
 
 def build_resampler(
@@ -387,7 +393,7 @@ def build_resampler(
     for why any floor built from this resampler is a lower bound: only the SVI vulnerability
     component has published margins among the run's inputs.
     """
-    resample, _meta = _build_resampler_and_meta(region_fips, k=k, seed=seed, manifest=manifest)
+    resample, _meta, _df = _build_resampler_and_meta(region_fips, k=k, seed=seed, manifest=manifest)
     return resample
 
 
@@ -458,7 +464,27 @@ def measure_floor(
     no floor is returned in that case, since an unverified reconstruction is not a trustworthy
     source for one.
     """
-    resample, meta = _build_resampler_and_meta(region_fips, k=k, seed=seed, manifest=manifest)
+    result, _frame, _resample = measurement_for(
+        region_fips, k=k, draws=draws, seed=seed, manifest=manifest
+    )
+    return result
+
+
+def measurement_for(
+    region_fips: str,
+    *,
+    k: int = 20,
+    draws: int = 1000,
+    seed: int = 0,
+    manifest: Manifest | None = None,
+) -> tuple[dict[str, Any], "pd.DataFrame", Callable[[int], list[str]]]:
+    """:func:`measure_floor`, plus the frame and resampler the floor was measured with.
+
+    For callers that go on to measure other quantities against the same draws -- who the
+    resampled priority sets serve, for one -- so those measurements share this fetch and this
+    validated reconstruction instead of building a second one that could silently differ.
+    """
+    resample, meta, frame = _build_resampler_and_meta(region_fips, k=k, seed=seed, manifest=manifest)
     distribution = _measure_from_resampler(meta["baseline_top"], resample, draws=draws)
 
     result: dict[str, Any] = {
@@ -480,4 +506,4 @@ def measure_floor(
             f"k={k} ({meta['variables_perturbed']}/{meta['variables_total']} variables "
             "perturbed); lower bound only, see lower_bound_reason"
         )
-    return result
+    return result, frame, resample

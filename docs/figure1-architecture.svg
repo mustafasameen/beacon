@@ -173,7 +173,7 @@
     <path d="M2 18V8M8 18V3M14 18v-7M20 18v-12"/>
     <path d="M0 11h22" stroke-width="1.2" stroke-dasharray="1.5 2.5"/></g>
   <text x="52" y="24" class="hero-t" fill="#3d2a17">Variance decomposition</text>
-  <text x="52" y="41" class="hero-s" fill="#6b543c">an effect per choice, against a measured floor</text>
+  <text x="52" y="41" class="hero-s" fill="#6b543c">movement per choice, against the resampled floor</text>
 </g>
 
 <g transform="translate(764,268)">
@@ -203,8 +203,9 @@
 <g class="ico" stroke="#ffffff" transform="translate(764,436)">
   <circle cx="8" cy="6" r="4"/><path d="M1 20c0-4 3-7 7-7s7 3 7 7"/></g>
 <text x="800" y="443" font-size="13" font-weight="700" fill="#ffffff">A person</text>
-<text x="800" y="461" class="s" font-size="10" fill="#aebbc7"><tspan class="mono">ask_person</tspan> — mid-run, when the request is unclear</text>
-<text x="800" y="475" class="s" font-size="10" fill="#aebbc7">the gate — at the end, for what only values settle</text>
+<text x="800" y="457" class="s" font-size="10" fill="#aebbc7"><tspan class="mono">declare_open_questions</tspan> — before any analysis code runs</text>
+<text x="800" y="470" class="s" font-size="10" fill="#aebbc7"><tspan class="mono">ask_person</tspan> — mid-run, when the request is unclear</text>
+<text x="800" y="483" class="s" font-size="10" fill="#aebbc7">the gate — at the end, for what only values settle</text>
 
 <!-- ============ ARROWS: check -> outputs ============ -->
 <path d="M1108,296 L1160,296" stroke="#2b3440" stroke-width="1.6" marker-end="url(#a)" fill="none"/>

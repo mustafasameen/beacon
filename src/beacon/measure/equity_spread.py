@@ -75,9 +75,12 @@ class EquitySpread:
     def exceeding(self, margin: float) -> list[GroupSpread]:
         """Groups whose exclusion moves further than ``margin`` across the configurations.
 
-        The margin a caller passes should come from the same run's measured noise floor rather
-        than from a convention: a swing smaller than the data's own uncertainty is not evidence
-        that the analysis decided anything.
+        The margin must be in this measure's own units -- a share of the group's population --
+        and the defensible source for one is the same group's exclusion spread under input
+        resampling with no choice changed. The run's Jaccard noise floor is NOT that number:
+        it is a set distance, and a share compared against a distance reads plausibly and
+        means nothing. A swing smaller than the group's own noise spread is not evidence that
+        the analysis decided anything.
         """
         return sorted(
             (g for g in self.groups if g.spread > margin),
