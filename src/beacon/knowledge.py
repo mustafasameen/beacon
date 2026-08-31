@@ -23,10 +23,11 @@ layer already refuses. Two readings are the minimum for a term to be worth recor
 
 from __future__ import annotations
 
-import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+
+import tomllib
 
 from beacon.errors import BeaconError
 
@@ -36,6 +37,21 @@ DEFINITIONS_DIR = Path(__file__).resolve().parent / "definitions"
 
 #: Below this a term is not offering a choice. See the module docstring.
 MINIMUM_READINGS = 2
+
+#: Requests use surface words ("vulnerable", "fair", "recover") while the files use stable
+#: construct names.  Normalising them here keeps a model from missing written readings merely
+#: because it passed the adjective or verb that appeared in the request.
+TERM_ALIASES: dict[str, str] = {
+    "best": "optimality",
+    "capacity_to_recover": "recovery",
+    "equitable": "equity",
+    "fair": "equity",
+    "fairness": "equity",
+    "optimal": "optimality",
+    "recover": "recovery",
+    "recovery_capacity": "recovery",
+    "vulnerable": "vulnerability",
+}
 
 
 class DefinitionError(BeaconError):
@@ -65,6 +81,7 @@ class Reading:
     operation: str = ""
     source: str = ""
     note: str = ""
+    citations: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {"id": self.id, "statement": self.statement}
@@ -76,7 +93,21 @@ class Reading:
             payload["source"] = self.source
         if self.note:
             payload["note"] = self.note
+        if self.citations:
+            payload["citations"] = list(self.citations)
         return payload
+
+
+def canonical_term(term: str) -> str:
+    """The stable file name for a contested word, accepting its common surface forms."""
+    normalised = "_".join(str(term).strip().lower().replace("-", " ").split())
+    return TERM_ALIASES.get(normalised, normalised)
+
+
+def surface_terms(term: str) -> set[str]:
+    """Names a request may use for one canonical term, normalised like choice identifiers."""
+    canonical = canonical_term(term)
+    return {canonical, *(alias for alias, target in TERM_ALIASES.items() if target == canonical)}
 
 
 def _readings_from(term: str, raw: dict) -> list[Reading]:
@@ -101,6 +132,7 @@ def _readings_from(term: str, raw: dict) -> list[Reading]:
         statement = str(entry.get("statement", "")).strip()
         columns = entry.get("columns", [])
         operation = str(entry.get("operation", "")).strip()
+        citations = entry.get("citations", [])
 
         if not identifier:
             raise DefinitionError(f"{term}: reading {position} has no id.")
@@ -132,6 +164,13 @@ def _readings_from(term: str, raw: dict) -> list[Reading]:
                 f"reading says either what data it is computed from or how it combines goals "
                 f"already chosen, or nothing can run it."
             )
+        if not isinstance(citations, list) or not all(
+            isinstance(citation, str) and citation.strip() for citation in citations
+        ):
+            raise DefinitionError(
+                f"{term}: reading {identifier!r} has a malformed citations list; it must be a "
+                f"list of non-empty citation strings."
+            )
 
         seen.add(identifier)
         readings.append(
@@ -143,6 +182,7 @@ def _readings_from(term: str, raw: dict) -> list[Reading]:
                 operation=operation,
                 source=str(entry.get("source", "")).strip(),
                 note=str(entry.get("note", "")).strip(),
+                citations=tuple(str(citation).strip() for citation in citations),
             )
         )
 
@@ -184,7 +224,7 @@ def terms(directory: Path | str | None = None) -> list[str]:
 
 def readings_for(term: str, directory: Path | str | None = None) -> list[Reading]:
     """Every written reading of one term, or an empty list when none is written down."""
-    return load(directory).get(str(term).strip().lower(), [])
+    return load(directory).get(canonical_term(term), [])
 
 
 def alternatives(readings: Iterable[Reading], taken: str) -> list[str]:
