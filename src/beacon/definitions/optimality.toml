@@ -1,22 +1,22 @@
-# Readings of "best" when a request weighs more than one goal. Starting points.
+# Literature-backed readings of "best" or "optimal" when a request has more than one goal.
+# The objectives and their directions must be recorded before either operation is applied.
 
 [[reading]]
 id = "non_dominated"
-statement = "A place is among the best when no other place does better on every goal at once."
+statement = "A feasible place or portfolio is optimal when no other feasible alternative is at least as good on every declared objective and strictly better on at least one."
 operation = "non_domination"
-source = "Non-domination over the objectives the analysis declares."
-note = "Returns a set rather than an ordering, and commits to no weighting between the goals."
+source = "Pareto efficiency in multi-objective optimization."
+note = "Return the full non-dominated frontier rather than forcing an unsupported total order. When a budget selects several places, compare feasible portfolios rather than ranking isolated places. Record each objective, whether it is minimized or maximized, and every feasibility constraint."
+citations = [
+  "https://doi.org/10.1007/3-540-27659-9",
+]
 
 [[reading]]
 id = "weighted_sum"
-statement = "A place is among the best when it scores highest on a single blend of the goals at a stated weighting."
-operation = "weighted_sum"
-source = "The weighted composite most ranking exercises use."
-note = "Needs the weighting stated, which is itself a choice a person should see."
-
-[[reading]]
-id = "worst_case"
-statement = "A place is among the best when its weakest standing across the goals is stronger than any other place's weakest standing."
-operation = "maximin"
-source = "Maximin, which protects against the goal a place does worst on."
-note = "Favours places that are uniformly poor over places that are extreme on one goal."
+statement = "A feasible place or portfolio is optimal when it has the highest additive value across normalized objectives at explicit stakeholder weights."
+operation = "weighted_additive_value"
+source = "Multi-attribute value theory."
+note = "State the weights, fixed normalization anchors, objective directions, and hard constraints before scoring. Do not normalize against only the current candidate set, and do not add raw dollars to percentiles: changing units or the comparison set must not silently change the chosen alternative. The weights are a separate value choice for a person to see."
+citations = [
+  "https://doi.org/10.1017/CBO9781139174084",
+]
