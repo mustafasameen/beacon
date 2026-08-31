@@ -1,4 +1,4 @@
-"""Run the evaluation battery, one measurement run per prompt.
+"""Run the evaluation set, one measurement run per prompt.
 
 The one thing this script exists to enforce is freshness. Fetches are cached between ordinary
 runs because an annual-release dataset does not change between Tuesday and Wednesday; a
@@ -7,10 +7,10 @@ and a run answered from disk did not measure that. So the cache is disabled here
 and the setting is printed so a transcript shows it.
 
 Each prompt becomes its own `beacon run` process with its own output directory. A prompt that
-fails does not stop the battery; it is reported at the end with the others.
+fails does not stop the evaluation set; it is reported at the end with the others.
 
-    python scripts/run_battery.py --out ../runs/final            # everything, once
-    python scripts/run_battery.py --out ../runs/final --repeat 5 --only rank-flood-tract
+    python scripts/run_evaluation_set.py --out ../runs/final            # everything, once
+    python scripts/run_evaluation_set.py --out ../runs/final --repeat 5 --only rank-flood-tract
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-PROMPTS = REPO / "examples" / "battery" / "prompts.jsonl"
+PROMPTS = REPO / "examples" / "evaluation-set" / "prompts.jsonl"
 
 
 def main(argv: list[str] | None = None) -> int:

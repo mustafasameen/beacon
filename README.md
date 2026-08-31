@@ -152,7 +152,7 @@ PYTHONPATH=src streamlit run src/beacon/ui/app.py
 
 ## A worked example
 
-[`examples/battery/`](examples/battery/) holds the twelve requests the system is evaluated
+[`examples/evaluation-set/`](examples/evaluation-set/) holds the twelve requests the system is evaluated
 against: six question shapes over three hazards and three unit types, across five counties in
 three states, each annotated with the capability it reaches. Nothing scores them against an
 expected answer, because a priority set has none; the runs are read back with the two commands
@@ -168,7 +168,7 @@ least half.
 
 ![BEACON architecture](docs/figure1-architecture.svg)
 
-The agent holds ten tools; the five that define how it works are drawn above. Alongside them its
+The agent holds eleven tools; the five that define how it works are drawn above. Alongside them its
 sandbox carries a set of spatial operators it calls from its own code. It reads a source's
 handbook before spending a call on it, looks up the readings this project has written down for a
 contested word before it computes with one, records each judgement call with the alternatives it

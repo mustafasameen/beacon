@@ -1,15 +1,15 @@
-# The evaluation battery
+# The evaluation set
 
 Twelve requests spanning what the system claims to answer, written as a person would ask them.
-`prompts.jsonl` is the whole battery: one JSON object per line, so a single entry can be run on
+`prompts.jsonl` is the whole set: one JSON object per line, so a single entry can be run on
 its own and the file can be extended without rewriting it.
 
 ## Why these twelve
 
 There is no accuracy leaderboard for this task and no ground truth to score against — a priority
-set is not right or wrong, it is defensible or not. So the battery is not built to be scored. It
+set is not right or wrong, it is defensible or not. So the set is not built to be scored. It
 is built to **cover**: every question shape the system answers, against every hazard and every
-unit type it handles, across four counties in three states.
+unit type it handles, across five counties in three states.
 
 | Axis | Covered |
 |---|---|
@@ -30,7 +30,7 @@ while read -r line; do
   id=$(python3 -c "import sys,json;print(json.loads(sys.argv[1])['id'])" "$line")
   prompt=$(python3 -c "import sys,json;print(json.loads(sys.argv[1])['prompt'])" "$line")
   beacon run "$prompt" --out "runs/$id"
-done < examples/battery/prompts.jsonl
+done < examples/evaluation-set/prompts.jsonl
 ```
 
 Each run writes its own directory. Nothing here scores a run against an expected answer, because
@@ -43,7 +43,7 @@ beacon trace runs/        # whether every number in each write-up came from some
 
 ## Reading the results
 
-Coverage is the point, so report per request rather than as a rate. A battery that succeeds on
+Coverage is the point, so report per request rather than as a rate. A evaluation set that succeeds on
 eleven of twelve has one uncovered capability, and which one it is matters more than the
 fraction. The same applies to the failure and traceability reports: a wall hit by one request is
 an incident, and a wall hit by six is a defect.

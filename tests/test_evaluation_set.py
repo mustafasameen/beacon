@@ -1,4 +1,4 @@
-"""The battery is a coverage claim, so its coverage is checked rather than asserted in prose.
+"""The evaluation set is a coverage claim, so its coverage is checked rather than asserted in prose.
 
 A request file drifts the same way a document does: entries get added for a capability that
 already had one, a region gets renamed, an axis quietly loses its only entry. These tests fail
@@ -12,13 +12,13 @@ from pathlib import Path
 
 import pytest
 
-BATTERY = Path(__file__).resolve().parent.parent / "examples" / "battery" / "prompts.jsonl"
+EVALUATION_SET = Path(__file__).resolve().parent.parent / "examples" / "evaluation-set" / "prompts.jsonl"
 
 REQUIRED = {"id", "prompt", "shape", "hazard", "unit", "region", "exercises"}
 
 
 def _entries() -> list[dict]:
-    return [json.loads(line) for line in BATTERY.read_text().splitlines() if line.strip()]
+    return [json.loads(line) for line in EVALUATION_SET.read_text().splitlines() if line.strip()]
 
 
 def test_every_line_is_a_complete_entry_on_its_own():
@@ -51,7 +51,7 @@ def test_every_hazard_and_every_unit_type_is_reached():
 
 
 def test_the_regions_span_several_states_so_transfer_is_exercised():
-    """A battery inside one state would report portability it never tested."""
+    """A evaluation set inside one state would report portability it never tested."""
     regions = {e["region"] for e in _entries()}
     states = {r.rsplit(",", 1)[-1].strip() for r in regions}
 
@@ -68,7 +68,7 @@ def test_each_region_is_written_the_way_region_resolution_expects():
 
 
 def test_the_prompt_names_the_place_it_asks_about():
-    """The request has to carry its own region; a battery entry is not run with side context."""
+    """The request has to carry its own region; a evaluation set entry is not run with side context."""
     for entry in _entries():
         county = entry["region"].split(",")[0].strip()
         assert county.lower() in entry["prompt"].lower(), entry["id"]
