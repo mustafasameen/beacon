@@ -38,6 +38,9 @@ beacon = "beacon.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+beacon = ["definitions/*.toml", "definitions/README.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["network: test requires live network access"]
