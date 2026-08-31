@@ -21,12 +21,13 @@ from __future__ import annotations
 
 import inspect
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
+from beacon import knowledge
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
 from beacon.sandbox import ExecutionResult, ExecutionSandbox, run_with_repair
-from beacon import knowledge
 from beacon.sources import registry as source_registry
 from beacon.spatial import region as region_lookup
 
@@ -240,14 +241,15 @@ def make_readings_tool() -> ToolSpec:
         term = tool_input.get("term")
         if not isinstance(term, str) or not term.strip():
             raise ToolError("readings requires a non-empty 'term' string.")
+        canonical = knowledge.canonical_term(term)
         try:
             available = knowledge.load()
         except knowledge.DefinitionError as exc:
             raise ToolError(str(exc)) from exc
 
-        found = available.get(term.strip().lower(), [])
+        found = available.get(canonical, [])
         return {
-            "term": term.strip().lower(),
+            "term": canonical,
             "readings": [r.as_dict() for r in found],
             "terms_with_readings": sorted(available),
         }
@@ -257,12 +259,14 @@ def make_readings_tool() -> ToolSpec:
         description=(
             "Look up the defensible readings of a contested word, as written down for this "
             "project. Call this for any word in the request that names an argument rather than "
-            "a quantity, such as vulnerable, fair, equitable, best or optimal, BEFORE you fetch "
+            "a quantity, such as vulnerable, fair, equitable, best, optimal or recover, BEFORE "
+            "you fetch "
             "the data a reading commits you to. Returns a list of readings, each with an id, a "
             "one-sentence statement of what the word is taken to mean, and either the columns it "
-            "is computed from or the operation it applies. Take one of them, record it with "
-            "record_choice as a VALUE choice whose alternatives are the other ids returned here, "
-            "and read it back through beacon_ws.choice so the analysis actually branches on it. "
+            "is computed from or the operation it applies. Take one of them with take_reading, "
+            "which records a VALUE choice with the other ids as alternatives, and read it back "
+            "through beacon_ws.choice so the analysis actually branches on it. Before analysis, "
+            "fetch and stage the columns needed by every returned reading that replay can select. "
             "An empty 'readings' list means nobody has written that word down, so state your own "
             "reading and record it the same way. 'terms_with_readings' lists every word that has "
             "readings, so you can tell an unwritten term from a misspelt one."
@@ -300,7 +304,7 @@ def make_take_reading_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
     """
 
     def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
-        term = str(tool_input.get("term", "")).strip().lower()
+        term = knowledge.canonical_term(str(tool_input.get("term", "")))
         chosen = str(tool_input.get("reading_id", "")).strip()
         if not term or not chosen:
             raise ToolError("take_reading requires a 'term' and a 'reading_id'.")
@@ -326,13 +330,17 @@ def make_take_reading_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
             )
 
         name = f"{term}_reading"
+        rationale = match.statement
+        if match.citations:
+            rationale += f" Sources: {'; '.join(match.citations)}"
+
         manifest.record_choice(
             Choice(
                 name=name,
                 taken=match.id,
                 alternatives=knowledge.alternatives(available, match.id),
                 kind=ChoiceKind.VALUE,
-                rationale=match.statement,
+                rationale=rationale,
                 stage=stage,
                 settled_by=Settlement.DEFAULT,
             )
@@ -344,6 +352,9 @@ def make_take_reading_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
             "statement": match.statement,
             "columns": list(match.columns),
             "operation": match.operation,
+            "source": match.source,
+            "note": match.note,
+            "citations": list(match.citations),
             "next": (
                 f"Read it back in your code with beacon_ws.choice({name!r}, {match.id!r}) and "
                 f"branch on the value, so the analysis actually computes the reading it recorded."
@@ -680,7 +691,7 @@ def make_run_code_tool(
     )
 
 
-def _no_repair_configured(code: str, result: ExecutionResult) -> str:  # noqa: ARG001
+def _no_repair_configured(code: str, result: ExecutionResult) -> str:
     """The repair callback used when ``run_code`` was built without one.
 
     Never actually invoked in that configuration -- ``max_attempts`` is forced to 1, so
@@ -738,8 +749,12 @@ def _refuse_prose_reading(name: str, taken: Any) -> None:
     except knowledge.DefinitionError:
         return
 
+    normalised_name = "_".join(lowered.replace("-", " ").split())
+    delimited_name = f"_{normalised_name}_"
     for term, readings in available.items():
-        if term not in lowered:
+        if not any(
+            f"_{surface}_" in delimited_name for surface in knowledge.surface_terms(term)
+        ):
             continue
         ids = [r.id for r in readings]
         if str(taken) in ids:
