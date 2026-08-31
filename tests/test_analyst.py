@@ -459,7 +459,9 @@ def test_the_prompt_makes_the_agent_state_its_definition_before_fetching():
 
     assert "before you \\\nfetch" in SYSTEM or "before you fetch" in SYSTEM.replace("\\\n", "")
     flat = SYSTEM.replace("\\\n", "")
-    assert "record it with record_choice as a VALUE choice" in flat
+    assert "record it with take_reading before you fetch" in flat
+    assert "Only use record_choice for a contested term whose readings list is empty" in flat
+    assert "fetch and stage every column required by the written alternatives" in flat
     # The three axes a reader could disagree along, each named.
     for axis in ("Which construct", "Which instrument", "Whose reference population"):
         assert axis in flat, f"the prompt must name the {axis!r} axis"
