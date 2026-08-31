@@ -1,25 +1,36 @@
-# Readings of "fair" or "equitable" as a property of a priority set. Starting points.
+# Literature-backed readings of "fair" or "equitable" as a property of a priority set.
+# Every reading uses counts, so a tract with 20 people does not count like one with 5,000.
 
 [[reading]]
-id = "exclusion"
-statement = "A priority set is fair when no group is disproportionately left outside it, measured as the share of each group living outside the selected places."
-columns = ["E_MINRTY", "E_POV150", "E_AGE65", "E_DISABL"]
-operation = "share_outside"
-source = "The exclusion-error framing used to evaluate targeting of assistance."
-note = "Weighted by population, so a place holding most of a group counts for more than one holding almost none."
+id = "representation_parity"
+statement = "A priority set is fair when every audited group's population-weighted share receiving attention is close to the corresponding share for the overall population."
+columns = ["E_TOTPOP", "E_MINRTY", "E_POV150", "E_AGE65", "E_DISABL", "E_LIMENG"]
+operation = "representation_parity"
+source = "Proportional fairness in emergency distribution and exposure fairness for ranked outputs."
+note = "For top K, compute C_g=sum(E_g inside top K)/sum(E_g) and C_pop the same way with E_TOTPOP; report C_g-C_pop and the most underrepresented group. For a full ranking, use an explicit position-discounted attention weight. Groups may overlap because each rate is computed separately."
+citations = [
+  "https://doi.org/10.1016/j.cie.2018.11.025",
+  "https://doi.org/10.1145/3219819.3220088",
+]
 
 [[reading]]
-id = "representation"
-statement = "A priority set is fair when each group's share of the selected places matches its share of the region."
-columns = ["E_MINRTY", "E_POV150", "E_AGE65", "E_DISABL"]
-operation = "share_ratio"
-source = "The representation ratio used in environmental-justice comparisons of hotspots against elsewhere."
-note = "Moves with how many places are selected, so two sets of different sizes are not directly comparable."
+id = "max_min_coverage"
+statement = "A priority set is fair when it maximizes the population-weighted coverage of the currently least-covered audited group."
+columns = ["E_MINRTY", "E_POV150", "E_AGE65", "E_DISABL", "E_LIMENG"]
+operation = "max_min_group_coverage"
+source = "Max-min fairness in emergency resource allocation."
+note = "Compute each group coverage rate separately, maximize min(C_g), name the worst-off group, and break ties with the primary hazard utility. E_NOVEH may be run as a separate household-level audit but must not be added to person counts."
+citations = [
+  "https://doi.org/10.1016/j.cie.2018.11.025",
+]
 
 [[reading]]
-id = "burden_matched"
-statement = "A priority set is fair when the groups it reaches are those carrying the greatest hazard burden, rather than those matching the population."
-columns = ["E_MINRTY", "E_POV150", "EAL_VALT"]
-operation = "burden_ratio"
-source = "Hazard-burden framings, which treat proportionality to exposure rather than to population as the target."
-note = "Requires a burden column alongside the group counts."
+id = "equal_residual_burden"
+statement = "A priority set is fair when the residual uncovered burden is as even as possible across the audited groups."
+columns = ["E_MINRTY", "E_POV150", "E_AGE65", "E_DISABL", "E_LIMENG"]
+operation = "gini_residual_burden"
+source = "Gini-based inequity measurement in humanitarian logistics."
+note = "Let U_g=1-C_g and minimize the Gini index across U_g. Pair this with a minimum total-coverage or hazard-utility constraint, because equally serving nobody is equal but not adequate."
+citations = [
+  "https://doi.org/10.1016/j.ejor.2018.03.019",
+]
