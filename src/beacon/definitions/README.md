@@ -5,7 +5,10 @@ holds the competing readings of one such word, so the analysis picks from readin
 expert wrote down rather than one it invented, records which it took, and re-runs under the
 others.
 
-One file per term, named for the term. Adding a term is adding a file.
+One file per canonical term, named for the term. Adding a construct is adding a file. When a
+request commonly uses another grammatical form or phrase (for example `fair` for `equity` or
+`capacity to recover` for `recovery`), also map that surface form in `knowledge.TERM_ALIASES`;
+do not duplicate the TOML under every synonym.
 
 ```toml
 [[reading]]
@@ -15,6 +18,9 @@ columns = ["RPL_THEMES"]                 # the data it is computed from, or:
 operation = "non_domination"             # how it combines goals already chosen
 source = "Where the reading comes from." # optional
 note = "Anything a reader needs."        # optional
+citations = [                             # literature or official documentation
+  "https://doi.org/10.xxxx/example",
+]
 ```
 
 **Two readings minimum.** A term with one reading is a definition handed down, not a choice, and
@@ -28,3 +34,7 @@ belongs somewhere else.
 **A reading has to be actionable.** Most name the `columns` they are computed from. Some name an
 `operation` instead, because they say how to combine goals the analysis already chose rather than
 what to measure. One or the other is required; a reading with neither is an opinion.
+
+**Cite the reading, not only the dataset.** A shipped reading carries at least one stable URL or
+DOI supporting that interpretation. `source` says in plain language what the provenance is;
+`citations` lets the run and report point to the exact literature or official documentation.
