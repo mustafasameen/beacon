@@ -1,0 +1,37 @@
+# Literature-backed readings of "recover" as pre-disaster capacity to withstand and recover
+# from disruption. These are capacity proxies, not observations of post-disaster recovery.
+
+[[reading]]
+id = "nri_community_resilience"
+statement = "Capacity to recover is FEMA National Risk Index Community Resilience, where a higher RESL_SCORE indicates stronger county-level resilience."
+columns = ["RESL_SCORE"]
+source = "FEMA National Risk Index Community Resilience, a FEMA-modified Baseline Resilience Indicators for Communities measure."
+note = "Use this reading only for comparisons across counties. FEMA calculates Community Resilience at county level and assigns the parent-county value to every tract, so it cannot distinguish tracts inside one county. Record the NRI version; do not treat this baseline capacity proxy as an observed recovery outcome."
+citations = [
+  "https://www.fema.gov/sites/default/files/documents/fema_national-risk-index_technical-documentation.pdf",
+  "https://doi.org/10.1016/j.gloenvcha.2014.08.005",
+]
+
+[[reading]]
+id = "inverse_svi_overall"
+statement = "Capacity to recover is lower overall CDC/ATSDR social vulnerability, operationalized as one minus the overall SVI percentile rank."
+columns = ["RPL_THEMES"]
+operation = "one_minus_svi_overall"
+source = "CDC/ATSDR Social Vulnerability Index overall percentile rank."
+note = "This tract-level reading treats fewer social barriers to preparing for, responding to, and recovering from hazards as greater capacity. Record the SVI release and percentile universe. It is a broad social-capacity proxy, not observed recovery speed or return to a measured baseline."
+citations = [
+  "https://atsdr.cdc.gov/place-health/media/pdfs/2025/01/SVI2022Documentation.pdf",
+  "https://doi.org/10.2202/1547-7355.1792",
+]
+
+[[reading]]
+id = "inverse_svi_resources_access"
+statement = "Capacity to recover is lower socioeconomic and housing-transport vulnerability, operationalized from the task-relevant CDC/ATSDR SVI Theme 1 and Theme 4 percentile ranks."
+columns = ["RPL_THEME1", "RPL_THEME4"]
+operation = "one_minus_task_relevant_svi_themes"
+source = "CDC/ATSDR SVI socioeconomic-status and housing-type-and-transportation theme percentile ranks."
+note = "RPL_THEME1 is socioeconomic status and RPL_THEME4 is housing type and transportation. Record whether the task calls for Theme 1, Theme 4, or both; when both are used, keep them separate or record their weights and fixed normalization. This tract-level resource-and-access proxy is not an observed recovery outcome."
+citations = [
+  "https://atsdr.cdc.gov/place-health/media/pdfs/2025/01/SVI2022Documentation.pdf",
+  "https://doi.org/10.1111/1540-6237.8402002",
+]
