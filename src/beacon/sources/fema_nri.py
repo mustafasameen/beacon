@@ -13,6 +13,8 @@ them by surprise.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from beacon.sources.base import ArcGISFeatureSource
 from beacon.sources.registry import register
 
@@ -47,6 +49,19 @@ class ExpectedAnnualLoss(ArcGISFeatureSource):
     ``EAL_RATNG`` (a categorical label, for example "Relatively High" or "Relatively Moderate")
     and ``EAL_SPCTL`` (state percentile) are derived from the dollar total but are not themselves
     dollar figures; do not average or sum them as if they were.
+
+    **Community Resilience is a separate recovery-capacity reading.** ``RESL_SCORE`` is FEMA's
+    0--100 normalized Community Resilience score; higher values indicate stronger baseline
+    capacity to withstand and recover from disruption. FEMA derives it from a modified Baseline
+    Resilience Indicators for Communities measure at **county level**, then assigns the same
+    parent-county value to every tract. It is therefore useful for cross-county comparisons but
+    cannot rank tracts within one county. ``RESL_VALUE`` is the underlying value,
+    ``RESL_RATNG`` the categorical rating, and ``RESL_SPCTL`` the state percentile. Fetch
+    ``RESL_SCORE`` only when the recorded recovery reading calls for it, keep it separate from
+    the loss axis, record the NRI version, and label it as baseline capacity rather than an
+    observed post-disaster recovery outcome. FEMA documents the construction in section 4.2.2
+    of the NRI technical documentation:
+    https://www.fema.gov/sites/default/files/documents/fema_national-risk-index_technical-documentation.pdf
 
     **What EAL is not.** ``RISK_VALUE`` and ``RISK_SCORE`` look adjacent but are a different,
     already-blended quantity. The item's own live description states that the Risk Index is
@@ -109,7 +124,10 @@ class ExpectedAnnualLoss(ArcGISFeatureSource):
         "https://services.arcgis.com/XG15cJAlne2vxtgt/arcgis/rest/services/"
         "National_Risk_Index_Census_Tracts/FeatureServer/0"
     )
-    probe_params = {"where": "STCOFIPS='48201'", "count_only": True}
+    probe_params: ClassVar[dict[str, object]] = {
+        "where": "STCOFIPS='48201'",
+        "count_only": True,
+    }
     #: Harris County, TX. Same field and value as ``probe_params`` above, since ``STCOFIPS``
     #: is both this layer's liveness-probe filter and its documented county join key.
     COUNTY_FILTER_EXAMPLE = "STCOFIPS='48201'"
