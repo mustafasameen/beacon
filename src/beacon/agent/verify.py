@@ -706,15 +706,21 @@ def summarise(run: VerifiedRun) -> str:
             "range than was recorded and are, if anything, understated."
         )
     lines.append("")
-    lines.append(f"{'choice':32} {'first-order':>12} {'total-effect':>13}  clears floor?")
-    for effect in sorted(run.sensitivity.effects, key=lambda e: -e.total_effect):
+    lines.append(
+        f"{'choice':32} {'moved':>8} {'first-order':>12} {'total-effect':>13}  clears floor?"
+    )
+    for effect in sorted(
+        run.sensitivity.effects, key=lambda e: -(e.movement if e.movement is not None else -1)
+    ):
+        moved = "     --" if effect.movement is None else f"{effect.movement:8.4f}"
         clears = (
             "not measured"
             if effect.movement is None
             else ("YES" if effect.movement > run.sensitivity.noise_floor else "no")
         )
         lines.append(
-            f"  {effect.choice:30} {effect.first_order:12.4f} {effect.total_effect:13.4f}  {clears}"
+            f"  {effect.choice:30} {moved} {effect.first_order:12.4f} "
+            f"{effect.total_effect:13.4f}  {clears}"
         )
     routed: dict[str, int] = {}
     for decision in run.decisions:

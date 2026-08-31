@@ -51,6 +51,13 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("BEACON_MAX_CONFIGURATIONS"):
         print(f"note: BEACON_MAX_CONFIGURATIONS={os.environ['BEACON_MAX_CONFIGURATIONS']} is set and will apply")
 
+    git_rev = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True
+    ).stdout.strip() or "unknown"
+    import sys as _sys
+    _sys.path.insert(0, str(REPO / "src"))
+    from beacon import config as _config
+
     args.out.mkdir(parents=True, exist_ok=True)
     failures: list[str] = []
     for row in rows:
@@ -72,7 +79,8 @@ def main(argv: list[str] | None = None) -> int:
             (args.out / f"{name}.runinfo.json").write_text(json.dumps({
                 "id": row["id"], "repeat": repeat, "prompt": row["prompt"],
                 "exit_code": result.returncode, "seconds": round(time.time() - started, 1),
-                "cache_ttl": env["BEACON_CACHE_TTL"],
+                "cache_ttl": env["BEACON_CACHE_TTL"], "git_rev": git_rev,
+                "model": _config.model(),
             }, indent=2))
             if result.returncode != 0:
                 failures.append(name)

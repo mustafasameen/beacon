@@ -348,7 +348,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     print()
     print(summarise(run.verified))
 
-    written = write_outputs(run, out)
+    written = write_outputs(run, out, model=config.model())
     print()
     print(f"{len(written)} output file(s) written to {out}")
     for name, path in sorted(written.items()):
@@ -508,19 +508,42 @@ def cmd_coverage(args: argparse.Namespace) -> int:
             continue
         factor_names = [c for c in rows[0] if c not in ("ok", "top_k")]
 
-        taken = {
-            c["name"]: str(c["taken"])
-            for c in json.loads(manifests[0].read_text()).get("choices", [])
-        }
+        k = len(ok_rows[0]["top_k"].split("|"))
+
+        # The delivered set is the ranking the run shipped; sweep-row matching is the fallback.
+        # Matching rows by string equality breaks on numeric levels -- pandas writes a mixed
+        # int/float column as "1.0" while the manifest's str(1) is "1" -- and a float-taken run
+        # would silently vanish from the comparison.
         delivered = None
-        for row in ok_rows:
-            if all(row[f] == taken[f] for f in factor_names if f in taken):
-                delivered = row["top_k"].split("|")
-                break
+        ranking_path = directory / "ranking.csv"
+        if ranking_path.exists():
+            with open(ranking_path, newline="") as handle:
+                ranking_rows = list(_csv.DictReader(handle))
+            if ranking_rows:
+                unit_col = "unit" if "unit" in ranking_rows[0] else list(ranking_rows[0])[0]
+                delivered = [r[unit_col] for r in ranking_rows[:k]]
+
+        if delivered is None:
+            def _same(cell: str, taken_value: str) -> bool:
+                if cell == taken_value:
+                    return True
+                try:
+                    return float(cell) == float(taken_value)
+                except (TypeError, ValueError):
+                    return False
+
+            taken = {
+                c["name"]: str(c["taken"])
+                for c in json.loads(manifests[0].read_text()).get("choices", [])
+            }
+            for row in ok_rows:
+                if all(_same(row[f], taken[f]) for f in factor_names if f in taken):
+                    delivered = row["top_k"].split("|")
+                    break
         if delivered is None:
             print(
-                f"skipping {directory}: no sweep row matches the manifest's taken "
-                "configuration, so the delivered set cannot be identified"
+                f"skipping {directory}: no ranking.csv and no sweep row matches the "
+                "manifest's taken configuration, so the delivered set cannot be identified"
             )
             continue
 

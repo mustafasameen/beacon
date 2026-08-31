@@ -922,17 +922,22 @@ def _report(run: FullRun) -> str:
     # findings about the world at all -- they are findings about this run. Only the first is
     # evidence that a choice does not matter.
     tested = _levels_actually_run(run.sweep)
-    lines.append("| choice | taken | total effect | above the noise floor? |")
-    lines.append("|---|---|---|---|")
+    # The routed quantity leads. "Moved the answer" is the movement, in the floor's own units;
+    # the variance share attributes but does not route, and printing it beside a floor verdict
+    # derived from movement -- which this table once did -- invites reading a share as if the
+    # floor applied to it.
+    lines.append("| choice | taken | moved the answer | share of variance | above the noise floor? |")
+    lines.append("|---|---|---|---|---|")
     for choice in run.manifest.choices:
         effect = effects.get(choice.name)
         ran = tested.get(choice.name)
         if ran is not None and len(ran) < 2:
-            value, above = "not varied", "--"
+            moved, share, above = "not varied", "--", "--"
         elif effect is None:
-            value, above = "not measured", "--"
+            moved, share, above = "not measured", "--", "--"
         else:
-            value = f"{effect.total_effect:.3f}"
+            moved = "not measured" if effect.movement is None else f"{effect.movement:.3f}"
+            share = f"{effect.total_effect:.3f}"
             # Compared at the precision shown. An effect of 0.0004 against an unmeasured floor of
             # zero printed as "0.000" and "yes", which reads as nonsense and is: a run reported a
             # choice as mattering and as having no effect, in one row. If it rounds to nothing at
@@ -942,7 +947,9 @@ def _report(run: FullRun) -> str:
                 if effect.movement is None
                 else ("yes" if round(effect.movement, 3) > round(floor, 3) else "no")
             )
-        lines.append(f"| {choice.name} | {str(choice.taken)[:48]} | {value} | {above} |")
+        lines.append(
+            f"| {choice.name} | {str(choice.taken)[:48]} | {moved} | {share} | {above} |"
+        )
 
     # What the sweep left out of the design in the first place. `Sweep` records both so a report
     # can say the multiverse was narrower than the one recorded; until now nothing read them, so

@@ -169,3 +169,37 @@ def test_cli_coverage_skips_a_run_whose_taken_row_is_missing(tmp_path, capsys):
     assert main(["coverage", str(good), str(bad)]) == 0
     out = capsys.readouterr().out
     assert "skipping" in out and "delivered set cannot be identified" in out
+
+
+def test_cli_coverage_prefers_the_shipped_ranking_and_survives_float_levels(tmp_path, capsys):
+    """A float level round-trips through the sweep csv as "1.0" while str(1) is "1".
+
+    The string match silently dropped such a run from the comparison. The delivered set now
+    comes from ranking.csv -- the ranking the run actually shipped -- so the numeric round-trip
+    cannot lose it, and the sweep match survives as a fallback with numeric-aware equality.
+    """
+    import json
+
+    run = tmp_path / "float-run"
+    run.mkdir()
+    (run / "sweep.csv").write_text(
+        "weight,ok,top_k\n1.0,True,t1|t2\n0.5,True,t3|t4\n"
+    )
+    (run / "manifest-float-run.json").write_text(
+        json.dumps({"choices": [{"name": "weight", "taken": 1}]})
+    )
+    (run / "ranking.csv").write_text("unit,score\nt1,0.9\nt2,0.8\nt9,0.1\n")
+
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "sweep.csv").write_text("weight,ok,top_k\n1.0,True,t3|t4\n")
+    (other / "manifest-other.json").write_text(
+        json.dumps({"choices": [{"name": "weight", "taken": 1}]})
+    )
+
+    from beacon.cli import main
+
+    assert main(["coverage", str(run), str(other)]) == 0
+    out = capsys.readouterr().out
+    assert "skipping" not in out, "neither run may be dropped"
+    assert "2 run(s)" in out
