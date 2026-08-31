@@ -330,15 +330,19 @@ def test_recovery_readings_preserve_direction_and_geographic_resolution():
     by_id = {reading.id: reading for reading in readings_for("capacity to recover")}
 
     assert set(by_id) >= {
-        "nri_community_resilience",
         "inverse_svi_overall",
         "inverse_svi_resources_access",
     }
-    nri = by_id["nri_community_resilience"]
-    assert nri.columns == ("RESL_SCORE",)
-    assert "higher" in nri.statement.lower()
-    assert "across counties" in nri.note.lower()
-    assert "cannot distinguish tracts" in nri.note.lower()
+    # FEMA Community Resilience is deliberately NOT offered: it is constant within a county,
+    # every evaluation-set request is single-county, and an untaken reading is still replayed
+    # as an alternative -- a constant-ranked alternative injects arbitrary tie-broken movement.
+    # The README documents it and the reason; this pins both the absence and the documentation.
+    assert "nri_community_resilience" not in by_id
+    readme = (
+        Path(__file__).resolve().parent.parent
+        / "src" / "beacon" / "definitions" / "README.md"
+    ).read_text()
+    assert "RESL_SCORE" in readme and "constant" in readme
 
     inverse = by_id["inverse_svi_overall"]
     assert inverse.columns == ("RPL_THEMES",)

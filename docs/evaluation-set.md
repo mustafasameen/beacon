@@ -12,19 +12,20 @@ output is compared against the published one.
 
 | # | Request | Unit | Hazard | Returns |
 |---|---|---|---|---|
-| R1 | Which neighbourhoods are most exposed, and which can least recover? | Census tract | Flood, wildfire, earthquake | Ranked set |
+| R1 | Which neighbourhoods are most exposed, and which can least recover? | Census tract | Flood, wildfire | Ranked set |
 | R2 | Which facilities are most exposed? | Point facility | Flood, earthquake | Ranked set |
 | R3 | Which road segments are most exposed? | Network segment | Flood | Ranked set |
 | C1 | How many hospitals sit inside the 100-year floodplain? | Point facility | Flood | A quantity |
 | W1 | Show the trade-off between expected annual loss and social vulnerability | Census tract | Flood | Frontier and weight curve |
-| W2 | Prioritise immediate life safety against long-term recovery | Census tract | Flood | Frontier and weight curve |
-| L1 | Is the exposure clustered or scattered? | Census tract | Flood, wildfire | Statistic and its test |
-| L2 | Which shelters serve the worst-hit areas? | Tract to facility | Flood | Pairs and distances |
+| W2 | Prioritise immediate life safety against long-term recovery | Census tract | Wildfire | Frontier and weight curve |
+| L1 | Is the exposure clustered or scattered? | Census tract | Flood | Statistic and its test |
+| L2 | Which hospitals serve the worst-hit areas, and how far is each? | Tract to facility | Earthquake | Pairs and distances |
 | D1 | Who does this answer serve, and who does it miss? | Demographic group | Flood | Shares inside and outside the selected set |
 | C2 | What share of expected annual loss falls on the most vulnerable? | Census tract | Flood | A share, recomputed under alternatives |
 
-Requests are run across five counties in three states; the remaining two of the twelve repeat a
-shape above with the county and hazard varied.
+Requests are run across five counties in three states. Two shapes appear twice -- the tract
+ranking across flood and wildfire, and the facility ranking across flood and earthquake -- which
+is how twelve requests cover ten shapes.
 
 ## Reference comparisons
 
@@ -43,12 +44,14 @@ shape above with the county and hazard varied.
 | D1 | Two federal screening tools with published recipes and per-tract designations | Exact match on designation |
 | C2 | The loss and population totals it is a share of, recomputed from the same staged inputs | Arithmetic reproduction |
 
-**The three ranking rows are not checked the same way, because the references that exist do not
-support the same check.** R1 compares against a published recipe applied to published inputs, so
-it establishes that the agent executes a specified method faithfully. R3 compares against a
-released per-segment measure, so it establishes ordering. R2's reference is a set of binary
-scenario flags, so it establishes membership of the exposed set and not the order within it.
-Reading any of the three as validating the others would overstate all of them.
+**The rows are not all checked the same way, because the references that exist do not support
+the same check.** Where a body publishes a recipe and its output -- R1, L1, D1 -- the comparison
+establishes that the agent executes a specified method faithfully, on the reference's own inputs.
+R3's released per-segment measure establishes ordering. R2's binary scenario flags establish
+membership of the exposed set and not the order within it. L2's published distances check the
+computed quantity directly. C1 is a comparison across published methods that disagree, and W1's
+published correlation is a motivating magnitude, not a target. Reading any of these as one of the
+others would overstate what was checked.
 
 Four of these carry conditions that shape what the comparison can show.
 
