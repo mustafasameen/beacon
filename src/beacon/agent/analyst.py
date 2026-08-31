@@ -24,27 +24,26 @@ Design lineage: Realises designed stages 2 (Mission/Policy), 3 (Data Acquisition
 from __future__ import annotations
 
 import ast
-
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
 import pandas as pd
 
+from beacon.agent.preflight import Preflight, make_declare_tool
 from beacon.agent.runtime import AgentResult, AgentRuntime
+from beacon.agent.toolbelt import make_ask_person_tool, make_fetch_tool, make_inspect_tool
 from beacon.agent.tools import (
     ToolError,
     ToolSpec,
     make_describe_source_tool,
     make_list_sources_tool,
     make_readings_tool,
-    make_take_reading_tool,
     make_record_choice_tool,
     make_resolve_region_tool,
     make_run_code_tool,
+    make_take_reading_tool,
 )
-from beacon.agent.preflight import Preflight, make_declare_tool
-from beacon.agent.toolbelt import make_ask_person_tool, make_fetch_tool, make_inspect_tool
 from beacon.agent.workspace import Workspace
 from beacon.errors import BeaconError
 from beacon.manifest import Choice, Manifest
@@ -93,12 +92,14 @@ taking one of those beats inventing your own, because a reading a field recognis
 plausible invention look the same from where you sit. Take one by calling \
 take_reading(term, reading_id) with the id exactly as it was given, never the sentence \
 describing it, and read it back through beacon_ws.choice so the analysis branches on it. Reading a choice is not using it: if the value does not change what the code computes, every alternative produces the same answer and the run reports an effect of zero, which reads as robustness and is not. If readings(term) comes back empty nobody has \
-written that word down, so state your own reading and record it the same way. \
+written that word down, so state your own reading and record it with record_choice. Before analysis, \
+fetch and stage every column required by the written alternatives that replay can select, not only \
+the columns required by the reading you took; then branch explicitly on every returned id. \
 A request about which places \
 are most "vulnerable", most "at risk", "equitably" served or "optimally" covered does not name a \
 quantity -- it names an argument. Pick a reading, state it in one sentence, and record it with \
-record_choice as a VALUE choice whose alternatives are the other defensible readings, before you \
-fetch the data that reading commits you to.
+take_reading before you fetch the data those written alternatives commit you to. Only use \
+record_choice for a contested term whose readings list is empty.
 
 The reason it is a VALUE choice and not a technical one: published indices of the same construct \
 disagree with each other about which places rank highest, and agencies have switched between them \
