@@ -37,7 +37,7 @@ from beacon.agent.replay import Sweep
 from beacon.hitl.model import Consequence
 from beacon.manifest import Choice, Manifest
 from beacon.contracts import Finding
-from beacon.check import critic, gate
+from beacon.check import gate, review
 from beacon.measure.sensitivity import (
     design_is_complete,
     exact_sobol_indices,
@@ -611,7 +611,10 @@ def verify(
                 per_alternative=per_alternative, uncomputable=uncomputable
             )
 
-    findings = critic.run(manifest, sensitivity=sensitivity)
+    # The reliability review supersedes a bare critic call here. It runs the existing
+    # critic internally, so every finding reported before is still reported, and adds
+    # the task-alignment, spatial-rule and computational checks on top.
+    findings = review.findings_for(manifest, sensitivity=sensitivity)
     findings = findings + inert_choices(sweep, manifest, analysis_code, k)
     findings = findings + identical_branches(analysis_code)
     findings = findings + unread_after_binding(analysis_code)
