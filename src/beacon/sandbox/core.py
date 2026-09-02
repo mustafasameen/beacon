@@ -248,6 +248,17 @@ class ExecutionSandbox:
             "TMPDIR": str(scratch_dir),
             "MPLBACKEND": "Agg",
             "MPLCONFIGDIR": str(mpl_cache),
+            # OpenBLAS sizes a per-thread buffer pool from the machine's core count, and
+            # reserves it at import time, before any array exists. On a 64-core node that
+            # reservation alone exceeds the RLIMIT_AS ceiling set above, so `import numpy`
+            # in the child dies with "Memory allocation still failed after 10 retries" and
+            # every sandboxed run fails for a reason unrelated to the code it was given.
+            # Pinning to one thread keeps the child inside the ceiling; the sandbox runs
+            # one analysis at a time, so there is no parallelism here to lose.
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
             "LANG": os.environ.get("LANG", "en_US.UTF-8"),
             "LC_ALL": os.environ.get("LC_ALL", "en_US.UTF-8"),
         }
