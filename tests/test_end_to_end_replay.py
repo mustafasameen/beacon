@@ -50,17 +50,20 @@ def test_a_recorded_run_still_runs_end_to_end(tmp_path):
     if not TOOLS.is_dir():
         pytest.skip("the replay driver lives outside the repository and is not present here")
 
-    sys.path.insert(0, str(TOOLS))
-    try:
-        from replay_transcript import TranscriptClient, responses_from
-    finally:
-        sys.path.remove(str(TOOLS))
-
+    # The package under test is imported before the driver. The driver adds a source path of its
+    # own, and importing it first let that path win: run from a worktree, this test exercised
+    # the main checkout and reported the branch as passing.
     from beacon.agent.orchestrate import run_everything, write_outputs
     from beacon.agent.runtime import AgentRuntime
     from beacon.agent.workspace import Workspace
     from beacon.manifest import Manifest
     from beacon.sandbox import ExecutionSandbox
+
+    sys.path.insert(0, str(TOOLS))
+    try:
+        from replay_transcript import TranscriptClient, responses_from
+    finally:
+        sys.path.remove(str(TOOLS))
 
     events = [json.loads(line) for line in
               (recording / "transcript.jsonl").read_text().splitlines() if line.strip()]
