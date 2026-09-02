@@ -145,6 +145,20 @@ def events_for(run: Any, model: str | None = None) -> list[dict[str, Any]]:
             }
         )
 
+    # What the run cost, per call and in total. Per call so a reader can see where the
+    # context grew; in total on the run event so a sweep over many runs has one number to
+    # group by. Absent entirely when the runtime recorded nothing, rather than zeros that
+    # would read as a free run.
+    usage = list(getattr(result, "usage", []) or [])
+    if usage:
+        totals: dict[str, int] = {}
+        for index, counts in enumerate(usage):
+            events.append({"event": "usage", "call": index, **counts})
+            for name, value in counts.items():
+                totals[name] = totals.get(name, 0) + int(value)
+        events[0]["usage_total"] = totals
+        events[0]["model_calls"] = len(usage)
+
     return events
 
 

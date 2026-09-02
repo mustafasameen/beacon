@@ -71,6 +71,51 @@ DEFAULT_MAX_TOKENS = 64_000
 #: exactly as it was sent, because that is the only name the endpoint agreed to.
 _REJECTS_THINKING: set[str] = set()
 
+#: Endpoints that refused ``cache_control`` on a system block or tool. Same treatment as
+#: thinking: remember, strip, retry once. An endpoint that does not cache simply pays full
+#: price for every turn, which is what happened before caching was requested at all.
+_REJECTS_CACHE: set[str] = set()
+
+
+def _usage_of(response: Any) -> dict[str, int]:
+    """The token counts one response reports, as plain ints, or an empty dict if it has none.
+
+    Read defensively: the SDK returns a model with attributes, a recorded transcript replays a
+    dict, and a gateway may omit the cache fields. Missing counts are absent, not zero, so a
+    reader can tell "not reported" from "reported nothing".
+    """
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return {}
+    out: dict[str, int] = {}
+    for name in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+        value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            out[name] = int(value)
+    return out
+
+
+def _cacheable(system: Any, api_tools: list[dict[str, Any]]) -> tuple[Any, list[dict[str, Any]]]:
+    """Mark the system prompt and the tool list as a cache prefix.
+
+    Every turn resends both in full, and in a run of thirty-odd turns they are most of what
+    is sent. Marking the system block and the last tool -- the prefix up to a marked block is
+    what the API caches -- lets each turn after the first read them at the cached rate. The
+    request is otherwise identical, so nothing about the answer changes.
+    """
+    marker = {"type": "ephemeral"}
+    if isinstance(system, str):
+        system_out: Any = [{"type": "text", "text": system, "cache_control": marker}]
+    elif isinstance(system, list) and system and isinstance(system[-1], dict):
+        system_out = [*system[:-1], {**system[-1], "cache_control": marker}]
+    else:
+        system_out = system
+    tools_out = list(api_tools)
+    if tools_out and isinstance(tools_out[-1], dict):
+        tools_out[-1] = {**tools_out[-1], "cache_control": marker}
+    return system_out, tools_out
+
+
 #: Fragments that identify a 400 as being about these parameters rather than about anything
 #: else in the request. Matched case-insensitively against the endpoint's own message.
 _THINKING_COMPLAINTS = ("thinking", "output_config", "effort")
@@ -159,6 +204,9 @@ class AgentResult:
     #: A person asked for the run to stop and the loop honoured it between steps. Distinct
     #: from ``hit_step_cap``: the budget was not spent, the answer was abandoned.
     stopped: bool = False
+    #: Token counts per model call, in order, including repair calls. What a run cost is
+    #: otherwise invisible: the endpoint reports it on every response and nothing kept it.
+    usage: list[dict[str, int]] = field(default_factory=list)
 
 
 class AgentRuntime:
@@ -279,6 +327,7 @@ class AgentRuntime:
         messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
         tool_calls: list[ToolCallRecord] = []
         steps_used = 0
+        self._usage: list[dict[str, int]] = []
         # Steps that bought nothing: every tool call in them failed. A run that meets a flaky
         # service spends its budget on retries and arrives at the analysis with nothing left --
         # one live run lost 8 of 40 steps to a service that was down, recovered correctly by
@@ -304,7 +353,7 @@ class AgentRuntime:
         while steps_used < self.max_steps + min(spent_on_failure, self.recovery_steps):
             if self.should_stop is not None and self.should_stop():
                 self._done()
-                return AgentResult(
+                return self._result(
                     text="", messages=messages, steps=steps_used, hit_step_cap=False,
                     refused=False, refusal_category=None, tool_calls=tool_calls, stopped=True,
                 )
@@ -326,7 +375,7 @@ class AgentRuntime:
                 if self.manifest is not None:
                     self.manifest.note(f"agent runtime: refused (category={category!r})")
                 self._done()
-                return AgentResult(
+                return self._result(
                     text="",
                     messages=messages,
                     steps=steps_used,
@@ -411,7 +460,7 @@ class AgentRuntime:
             if response.stop_reason == "max_tokens" and self.manifest is not None:
                 self.manifest.note("agent runtime: response truncated at max_tokens")
             self._done()
-            return AgentResult(
+            return self._result(
                 text=_extract_text(response.content),
                 messages=messages,
                 steps=steps_used,
@@ -433,7 +482,7 @@ class AgentRuntime:
                 + ") before a final turn"
             )
         self._done()
-        return AgentResult(
+        return self._result(
             text=_last_assistant_text(messages),
             messages=messages,
             steps=steps_used,
@@ -480,6 +529,10 @@ class AgentRuntime:
 
         return repair
 
+    def _result(self, **fields: Any) -> AgentResult:
+        """An :class:`AgentResult` carrying every model call's token counts from this run."""
+        return AgentResult(usage=list(getattr(self, "_usage", [])), **fields)
+
     def _send(
         self, *, system: str, messages: list[dict[str, Any]], api_tools: list[dict[str, Any]]
     ) -> Any:
@@ -494,32 +547,46 @@ class AgentRuntime:
         ``__cause__`` for anyone who needs the detail.
         """
         def build() -> dict[str, Any]:
+            sys_block, tool_list = (
+                (system, api_tools) if self.model in _REJECTS_CACHE
+                else _cacheable(system, api_tools)
+            )
             kwargs: dict[str, Any] = {
                 "model": self.model,
                 "max_tokens": self.max_tokens,
-                "system": system,
+                "system": sys_block,
                 **_model_extras(self.model, self.effort),
                 "messages": messages,
             }
-            if api_tools:
-                kwargs["tools"] = api_tools
+            if tool_list:
+                kwargs["tools"] = tool_list
             return kwargs
+
+        def send_once() -> Any:
+            with self.client.messages.stream(**build()) as stream:
+                response = stream.get_final_message()
+            counts = _usage_of(response)
+            if counts:
+                getattr(self, "_usage", []).append(counts)
+            return response
 
         kwargs = build()
         try:
             try:
-                with self.client.messages.stream(**kwargs) as stream:
-                    return stream.get_final_message()
+                return send_once()
             except anthropic.BadRequestError as exc:
-                # The endpoint declining adaptive thinking is not a failed run, it is this
-                # endpoint telling us what it accepts. Record it so the rest of the session
-                # stops asking, and send the same request again without those parameters.
-                # Any other 400 falls through to be reported as itself.
+                # The endpoint declining a parameter is not a failed run, it is this endpoint
+                # telling us what it accepts. Record it so the rest of the session stops
+                # asking, and send the same request again without it. Any other 400 falls
+                # through to be reported as itself.
+                message = str(exc).lower()
+                if "cache" in message and self.model not in _REJECTS_CACHE:
+                    _REJECTS_CACHE.add(self.model)
+                    return send_once()
                 if "thinking" not in kwargs or not _is_thinking_refusal(exc):
                     raise
                 _REJECTS_THINKING.add(self.model)
-                with self.client.messages.stream(**build()) as stream:
-                    return stream.get_final_message()
+                return send_once()
         except anthropic.NotFoundError as exc:
             raise AgentRuntimeError(f"model {self.model!r} or endpoint not found: {exc}") from exc
         except anthropic.RateLimitError as exc:
