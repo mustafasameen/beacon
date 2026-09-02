@@ -1080,8 +1080,15 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
         json.dump(
             {
                 "kind": "ranking",
-                "unit_column": unit_column,
-                "score_column": score_column,
+                # These describe the table as delivered. result.csv is written with exactly
+                # these two column names, so a reader who joins answer.json to ranking.csv
+                # finds what the metadata says is there. The agent's own names are kept
+                # beside them: they are the join keys into the staged layers, which still
+                # carry the original columns, and the map is drawn through that join.
+                "unit_column": "unit",
+                "score_column": "score",
+                "source_unit_column": unit_column,
+                "source_score_column": score_column,
                 "what": what,
                 "units": str(units).strip(),
                 "geometry_from": str(geometry_from).strip() if geometry_from else None,

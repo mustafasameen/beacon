@@ -480,7 +480,9 @@ def _geometry_for(run: FullRun) -> Any:
     """
     import geopandas as gpd
 
-    unit_column = result_meta_of(run).get("unit_column")
+    meta = result_meta_of(run)
+    # The staged layers carry the agent's original column, not the delivered table's "unit".
+    unit_column = meta.get("source_unit_column") or meta.get("unit_column")
     if not unit_column:
         # No default. A missing declaration is a defect in the run, and guessing GEOID here
         # would silently re-impose census tracts on an analysis that scored something else --

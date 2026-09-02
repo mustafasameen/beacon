@@ -208,7 +208,8 @@ def test_the_unit_of_analysis_is_a_parameter_not_a_census_tract(tmp_path):
     result = workspace.read_result()
     assert list(result["unit"]) == ["B", "A"]
     meta = workspace.result_meta()
-    assert meta["unit_column"] == "FACILITY_ID"
+    assert meta["unit_column"] == "unit", "the metadata names the delivered column"
+    assert meta["source_unit_column"] == "FACILITY_ID", "and keeps the agent's own name"
     assert meta["what"] == "annual loss in dollars"
 
 

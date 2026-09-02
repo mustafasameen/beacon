@@ -136,7 +136,8 @@ def test_the_delivered_answer_survives_the_sweep_that_overwrites_the_workspace(t
     write_outputs(run, out, model="a-model")
 
     delivered = json.loads((out / "answer.json").read_text())
-    assert delivered["unit_column"] == "GEOID"
+    assert delivered["unit_column"] == "unit", "answer.json describes ranking.csv as written"
+    assert delivered["source_unit_column"] == "GEOID"
     assert delivered["headline"].startswith("the eastern tracts")
 
     workspace_copy = json.loads((tmp_path / "result_meta.json").read_text())
