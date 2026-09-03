@@ -1301,6 +1301,26 @@ def _report(run: FullRun) -> str:
         "An effect below the floor moved the ranking less than resampling the input data",
         "within its own published margins does.",
     ]
+    # A priority set that holds every unit with a non-zero score, and more, cannot move when
+    # a choice reorders the scored units. Observed on a hospital run: 9 exposed of 35, a set
+    # of 20, every effect exactly zero, and nothing on the page saying why.
+    try:
+        import pandas as _pd
+
+        ranking = run.analyst.ranking
+        score_column = result_meta_of(run).get("score_column") or "score"
+        scored = int((_pd.to_numeric(ranking[score_column], errors="coerce").fillna(0) != 0).sum())
+        if 0 < scored < v.k:
+            lines += [
+                "",
+                f"**{scored} of {len(ranking)} units score above zero, and the priority set holds "
+                f"{v.k}.** Every configuration's set holds all {scored} of them and is filled out "
+                "with units that score zero, so a choice that only reorders the scored units cannot "
+                "move it. The effects above measure membership, not order, and here membership is "
+                "settled by how few units score at all.",
+            ]
+    except Exception:  # noqa: BLE001 -- a report note must never be what breaks a report
+        pass
 
     # The trade-off, when the analysis declared one. Placed after the choices and before the
     # statistical stability section for the reason transcript.py sets out: a weighting between
