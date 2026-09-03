@@ -162,3 +162,36 @@ def test_a_shortened_code_field_is_refused_rather_than_run_in_part(tmp_path):
 def test_a_directory_that_is_not_one_says_so(tmp_path):
     with pytest.raises(CannotRebuild, match="is not a directory"):
         rebuild(tmp_path / "nowhere")
+
+
+def test_writing_the_review_replaces_only_the_report_review_section(tmp_path):
+    """Would fail by leaving a stale review in place, or by rewriting the rest of the report.
+
+    A check that changes after a run finished is checked against the run by re-rendering its
+    review from the run's own files; the sections the agent and the measurement wrote stay.
+    """
+    from beacon.agent.reverify import write_review
+    from beacon.agent.verify import verify
+
+    directory = _run_dir(tmp_path)
+    (directory / "ranking.csv").write_text("unit,score\n1,0.9\n2,0.5\n3,0.1\n")
+    (directory / "report.md").write_text(
+        "# BEACON run report\n\n**Request.** which tracts are worst\n\n"
+        "## Reliability review\n\nSTALE\n"
+    )
+    rebuilt = rebuild(directory)
+    swept = replay(rebuilt, timeout=120)
+    verified = verify(sweep=swept, manifest=rebuilt.manifest, k=2, noise_floor=None,
+                      analysis_code=rebuilt.code)
+
+    written = write_review(rebuilt, swept, verified, k=2)
+
+    assert {"review", "review_md", "report"} <= set(written)
+    review = json.loads((directory / "review.json").read_text())
+    assert review.get("checks")
+    markdown = (directory / "review.md").read_text()
+    assert "## Reliability review" in markdown
+    report = (directory / "report.md").read_text()
+    assert report.startswith("# BEACON run report\n\n**Request.** which tracts are worst\n")
+    assert "STALE" not in report
+    assert report.count("## Reliability review") == 1

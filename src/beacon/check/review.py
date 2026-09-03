@@ -1211,17 +1211,25 @@ def _layer_resolutions(layers: dict[str, Any] | None) -> dict[str, str]:
     return out
 
 
+# How a layer relates to the result's identifiers, when that is all the run established.
+# None of these is an aggregation method.
+_ALIGNMENT_CATEGORIES = frozenset({"units", "lookup", "units-filtered", "units-wider"})
+# Words that name a move between resolutions. "weight" alone is not one: a blend weight
+# between two objectives is a value choice, not an aggregation.
+_TRANSFORMATION_WORDS = ("aggregat", "interpolat", "zonal", "apportion", "areal", "dasymetric", "weighted")
+
+
 def _recorded_alignments(manifest: Manifest, state: State | None) -> list[str]:
     """Every aggregation the run recorded, from the layers and from the choices."""
     found: list[str] = []
     if state is not None:
         for layer in getattr(state, "layers", {}).values():
             alignment = getattr(layer, "alignment", None)
-            if alignment:
+            if alignment and str(alignment) not in _ALIGNMENT_CATEGORIES:
                 found.append(str(alignment))
     for choice in manifest.choices:
         blob = f"{choice.name} {choice.taken}".lower()
-        if any(w in blob for w in ("aggregat", "weight", "interpolat", "zonal", "join", "reduce", "apportion")):
+        if any(w in blob for w in _TRANSFORMATION_WORDS):
             found.append(f"{choice.name}={choice.taken}")
     return found
 

@@ -380,6 +380,27 @@ def _check_row_counts(state: State) -> list[Finding]:
         row_count = len(layer.data)
         if row_count == unit_count:
             continue
+        if alignment == "units" and row_count > unit_count:
+            # The layer is at the result's own resolution -- it shares the result's
+            # identifiers -- and carries rows the result does not. Those are units the
+            # analysis left out, not rows it paired wrongly; what a reader needs is why.
+            findings.append(
+                Finding(
+                    severity="warning",
+                    stage=STAGE,
+                    message=(
+                        f"layer '{layer.name}' has {row_count} row(s) and the analysis "
+                        f"delivered {unit_count} unit(s): {row_count - unit_count} unit(s) "
+                        "the layer carries are not in the result"
+                    ),
+                    remedy=(
+                        "say which units were left out and why (no data, sentinel values, "
+                        "no geometry), or deliver them with an empty score"
+                    ),
+                    code=f"units_dropped:{layer.name}",
+                )
+            )
+            continue
         # A unit layer wider than the result for a reason the record cannot supply is a
         # filter to read, not a lost unit; it is said so. A layer whose alignment nobody
         # established keeps the strict reading.

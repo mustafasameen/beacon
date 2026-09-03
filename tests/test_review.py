@@ -696,3 +696,44 @@ def test_a_quantity_result_has_no_unit_coverage_to_check():
 
     check = next(c for c in assessment.checks if c.id == "data.unit_coverage")
     assert check.verdict == "not_checked" and "single quantity" in check.finding
+
+
+def test_resolution_categories_and_blend_weights_are_not_aggregation_methods():
+    """Would fail by reporting "aggregated by units, lookup, blend_weight=..." to an expert.
+
+    A layer whose alignment only says how it relates to the result's identifiers records no
+    method, and a weighting between two objectives is a value choice, not a move between
+    resolutions. Observed on a live run: nine of twelve reviews listed exactly that.
+    """
+    from beacon.contracts import Layer, State
+
+    manifest = _manifest()
+    manifest.record_choice(
+        Choice(
+            stage="analysis",
+            name="blend_weight",
+            taken="0.3 exposure, 0.7 recovery capacity deficit",
+            alternatives=["0.5 exposure, 0.5 recovery capacity deficit"],
+            kind=ChoiceKind.VALUE,
+            settled_by=Settlement.HUMAN,
+            rationale="the person chose",
+        )
+    )
+    manifest.record_choice(
+        Choice(
+            stage="analysis",
+            name="aggregation_method",
+            taken="population_weighted",
+            alternatives=["sum"],
+            kind=ChoiceKind.TECHNICAL,
+            settled_by=Settlement.RULE,
+            rationale="a rate is averaged with weights",
+        )
+    )
+    layers = {
+        name: Layer(name=name, role="boundary", data=None, kind="vector", epsg=5070,
+                    source="x", alignment=alignment)
+        for name, alignment in (("tracts", "units"), ("svi", "lookup"), ("zones", "areal interpolation"))
+    }
+    recorded = review._recorded_alignments(manifest, State(layers=layers, units=None, epsg=5070))
+    assert recorded == ["areal interpolation", "aggregation_method=population_weighted"]

@@ -513,6 +513,10 @@ def cmd_reverify(args: argparse.Namespace) -> int:
         print(f"findings   {len(verified.findings)}")
         for finding in verified.findings[:8]:
             print(f"             [{getattr(finding, 'severity', '?')}] {getattr(finding, 'message', finding)}"[:150])
+    if args.write:
+        written = rebuild_run.write_review(rebuilt, swept, verified, k=args.top_k)
+        for path in written.values():
+            print(f"wrote      {path}")
     return 0
 
 
@@ -786,6 +790,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_reverify.add_argument(
         "--floor-draws", type=int, default=400, metavar="N",
         help="resampling draws for the floor (default: 400)",
+    )
+    p_reverify.add_argument(
+        "--write", action="store_true",
+        help="rewrite the run's review.json, review.md and the report's review section from "
+             "this pass; the rest of the run's files are left as written",
     )
     p_reverify.set_defaults(func=cmd_reverify)
 

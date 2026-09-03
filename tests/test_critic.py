@@ -630,3 +630,29 @@ def test_a_source_that_failed_several_times_is_one_missing_source():
     assert len(findings) == 1
     assert findings[0].code == "required_source_missing:fema_nfhl_flood_zones"
     assert "3 failed fetch(es)" in findings[0].message and "error 2" in findings[0].message
+
+
+def test_units_dropped_from_a_layer_at_the_result_resolution_is_a_warning() -> None:
+    """Would fail by blocking an analysis that left out units with no usable data.
+
+    A layer that shares the result's identifiers and carries five more rows than the result
+    delivered is a layer the analysis dropped units from, which is a reason to give, not a
+    join that paired the wrong rows.
+    """
+    units = make_units(3)
+    layer = make_layer("svi", n_rows=8)
+    layer.alignment = "units"
+    state = State(layers={"svi": layer}, units=units, epsg=5070)
+    result = run(make_manifest(), state=state)
+    assert has_finding(result, "warning", "5 unit(s)")
+    assert not has_finding(result, "blocking", "svi")
+
+
+def test_a_layer_with_fewer_rows_than_the_result_keeps_the_strict_reading() -> None:
+    """Would fail by excusing a result that delivers units its own unit layer lacks."""
+    units = make_units(5)
+    layer = make_layer("svi", n_rows=3)
+    layer.alignment = "units"
+    state = State(layers={"svi": layer}, units=units, epsg=5070)
+    result = run(make_manifest(), state=state)
+    assert has_finding(result, "blocking", "svi")

@@ -641,7 +641,8 @@ def _write_map(joined: Any, out: Path, title: str, top_k: int) -> Path | None:
         f"(full range {min(finite_scores):,.3g} to {max(finite_scores):,.3g})"
         if clipped else ""
     )
-    ax.set_title(f"{heading}\ntop {len(top)} {marked}{scale_note}", fontsize=10)
+    subtitle = "\n".join(textwrap.wrap(f"top {len(top)} {marked}{scale_note}", width=64))
+    ax.set_title(f"{heading}\n{subtitle}", fontsize=10)
     ax.set_axis_off()
     ax.margins(0.08)
 

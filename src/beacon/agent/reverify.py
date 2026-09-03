@@ -173,3 +173,62 @@ def replay(rebuilt: Rebuilt, *, max_configurations: int | None = None, timeout: 
             max_configurations=max_configurations or MAX_CONFIGURATIONS,
             on_progress=on_progress,
         )
+
+
+def write_review(rebuilt: Rebuilt, sweep: Sweep, verified: Any, *, k: int) -> dict[str, Path]:
+    """Re-render a finished run's review from its own files and the replayed measurement.
+
+    ``review.json``, ``review.md`` and the report's review section are what the checks say
+    about the run's records. When a check changes, this says what the current checks say
+    about a run that already happened, from the same files and without a model call. The
+    rest of the report is left as the run wrote it.
+    """
+    import pandas as pd
+
+    from beacon.agent.orchestrate import _region_fips, state_from_workspace
+    from beacon.agent.verify import inert_choices
+    from beacon.check import review as review_mod
+
+    directory = rebuilt.directory
+    ranking = None
+    ranking_path = directory / "ranking.csv"
+    if ranking_path.exists():
+        ranking = pd.read_csv(ranking_path, dtype={"unit": str})
+    meta: dict[str, Any] = {}
+    for candidate in (directory / "answer.json", directory / "workspace" / "result_meta.json"):
+        if candidate.exists():
+            meta = json.loads(candidate.read_text())
+            break
+    unit_column = meta.get("unit_column") or "unit"
+    top: list[str] = []
+    if ranking is not None and unit_column in ranking.columns:
+        top = [str(u) for u in ranking[unit_column].head(k)]
+    layers = dict(rebuilt.workspace.layers)
+    state = state_from_workspace(
+        rebuilt.workspace, ranking, region_fips=_region_fips(rebuilt.manifest)
+    )
+    assessment = review_mod.run(
+        rebuilt.manifest,
+        state=state,
+        sensitivity=verified.sensitivity,
+        ranking=ranking,
+        result_meta=meta,
+        layers=layers,
+        top_k=top,
+        extra_findings=inert_choices(sweep, rebuilt.manifest, rebuilt.code, k),
+    )
+    written: dict[str, Path] = {}
+    review_json = directory / "review.json"
+    review_json.write_text(json.dumps(assessment.to_dict(), indent=2, default=str))
+    written["review"] = review_json
+    markdown = assessment.to_markdown()
+    review_md = directory / "review.md"
+    review_md.write_text(markdown)
+    written["review_md"] = review_md
+    report_path = directory / "report.md"
+    if report_path.exists():
+        head, marker, _ = report_path.read_text().partition("\n## Reliability review")
+        if marker:
+            report_path.write_text(head.rstrip("\n") + "\n\n" + markdown.lstrip("\n"))
+            written["report"] = report_path
+    return written
