@@ -23,10 +23,20 @@ not comprehension. Those are marked ``basis="heuristic"`` and given lower confid
 reader can tell a measured fact from a guess. A heuristic check that quietly presented itself
 with the same authority as a row-count check would be worse than not running it.
 
+**Only a deterministic check can hold a run.** A heuristic one is capped at a warning, whatever
+its own evidence says, and the cap is applied in :meth:`Check.__post_init__` so it holds for
+every check including ones written later. A word match should never be the reason an expert is
+told not to release a correct result: see :data:`_MAX_VERDICT_BY_BASIS` for the case that
+settled it.
+
 **Findings carry stable identifiers** (``task.region_matches_prompt`` and so on) because the
 calibration plan is for several experts to read finished runs and mark agree/disagree on each
 finding. That only aggregates into a per-failure-type picture if the same check has the same
-name in every run, so the identifier is part of the contract, not a display detail.
+name in every run, so the identifier is part of the contract, not a display detail. A finding
+inherited from another module is named the same way, from that module's own
+:attr:`~beacon.contracts.Finding.code` -- ``critic.required_source_missing:cdc_svi_tract``, not
+a position in a list -- and a problem this module checks itself is reported once, under the id
+of the check here that covers it (:data:`_SUPERSEDED_BY`).
 
 Two components of the wider design are deliberately absent and are reported as such rather than
 omitted. The **feedback loop** is out of scope because the architecture has no repair path. The
@@ -68,12 +78,109 @@ DIMENSIONS: tuple[str, ...] = (
 
 _VERDICT_ORDER = {"fail": 0, "warning": 1, "not_checked": 2, "pass": 3}
 
+#: The worst verdict a check is allowed to reach, by how it reached it. **Only a
+#: deterministic check may fail a run.**
+#:
+#: A heuristic check compares the prompt's words against the words the run recorded, and word
+#: matching produces false positives that are indistinguishable, from inside the check, from
+#: real ones. One of the twelve evaluation prompts asks about "hurricane flooding", so the
+#: hazard check wants evidence for both hurricane and flood; a run that used the FEMA flood
+#: zones has evidence for flood and nothing named hurricane, and the run is correct. Under a
+#: check that could fail, that run is held for an expert on the strength of a missing word.
+#: The cost of the two errors is not symmetric -- a heuristic that holds correct runs teaches
+#: the people reading these reports to discount the hold, which is the one signal that has to
+#: keep meaning something -- so a heuristic reports a warning an expert can read and dismiss,
+#: and a run is only ever held by something that was measured.
+#:
+#: This is enforced in :meth:`Check.__post_init__` rather than left to each check to observe,
+#: because it is a property of the report as a whole: a check added later gets it without
+#: anyone remembering the rule.
+_MAX_VERDICT_BY_BASIS: dict[Basis, Verdict] = {
+    "deterministic": "fail",
+    "heuristic": "warning",
+    "deferred": "warning",
+}
+
 #: Maps a critic severity onto a review verdict. ``blocking`` is a fail because the existing
 #: critic only uses it for things that make the result unsafe to read as-is.
 _SEVERITY_TO_VERDICT: dict[str, Verdict] = {
     "blocking": "fail",
     "warning": "warning",
     "note": "pass",
+}
+
+#: Where an inherited finding belongs, keyed on the check that produced it
+#: (:attr:`~beacon.contracts.Finding.code` up to the colon). Keyed on the code rather than on
+#: the message text, so rewording a finding somewhere else cannot silently move it into a
+#: different dimension of this report.
+#:
+#: The choice-plumbing findings sit under ``uncertainty`` because that is what they are about:
+#: a choice the analysis never reads, or reads and never uses, has an effect of exactly zero
+#: for a reason that has nothing to do with the answer being stable. They land beside this
+#: module's own checks on the same subject.
+_INHERITED_DIMENSIONS: dict[str, str] = {
+    # beacon.check.critic
+    "required_source_missing": "data_validity",
+    "cached_data": "data_validity",
+    "implausibly_fast_fetch": "data_validity",
+    "retry_storm": "data_validity",
+    "sentinel_values": "data_validity",
+    "implausible_range": "data_validity",
+    "geographic_crs": "spatial_consistency",
+    "mercator_crs": "spatial_consistency",
+    "layer_crs_mismatch": "spatial_consistency",
+    "layer_row_count_mismatch": "spatial_consistency",
+    "empty_robust_core": "computational_correctness",
+    "choice_without_alternatives": "uncertainty",
+    "choices_defaulted": "uncertainty",
+    "value_choices_defaulted": "uncertainty",
+    "effects_below_floor": "uncertainty",
+    "zero_noise_floor": "uncertainty",
+    "incomplete_design": "uncertainty",
+    "not_converged": "uncertainty",
+    # beacon.agent.verify
+    "choice_never_bound": "uncertainty",
+    "choice_inert": "uncertainty",
+    "choice_unread_after_binding": "uncertainty",
+    "identical_branches": "uncertainty",
+    "low_score_resolution": "computational_correctness",
+    "tie_across_top_k_cut": "computational_correctness",
+}
+
+#: Inherited findings this module makes itself, mapped to the check that makes them. The
+#: inherited copy is dropped **when that check reported the same problem** -- when it came back
+#: fail or warning -- so the problem appears once, under the id of the check that reasons about
+#: it. A covering check that passed or was not evaluated covers nothing, and the inherited
+#: finding is then the only report of that problem there is.
+#:
+#: Two copies of one problem is not a harmless duplicate here. The calibration pass asks
+#: several people to mark agree/disagree per check, and a run where the same defaulted value
+#: choice appears twice under two ids collects two verdicts for one judgement and weights it
+#: double. It also reads, to someone skimming a report, as two independent checks agreeing.
+#:
+#: An entry is only added where the covering check reads the same evidence and reports at the
+#: same strength or higher, so nothing is downgraded by being folded in. Two near-misses are
+#: deliberately left out, and each would lose something real if it were included:
+#:
+#: * ``not_converged`` blocks, while ``uncertainty.decomposition_quality`` folds convergence
+#:   into a warning alongside design completeness. Dropping it would quietly downgrade a
+#:   decomposition that should not be read at all.
+#: * ``effects_below_floor`` names the choices that did not clear the floor;
+#:   ``uncertainty.effects_above_floor`` names the ones that did. They are complements, not
+#:   copies.
+_SUPERSEDED_BY: dict[str, str] = {
+    "value_choices_defaulted": "uncertainty.value_choices_defaulted",
+    "incomplete_design": "uncertainty.decomposition_quality",
+    # Both read manifest.failures under the same filter; the covering check names every
+    # missing source in its own finding text.
+    "required_source_missing": "data.fetch_failures",
+    # Both fire on a noise floor of exactly zero, and both warn.
+    "zero_noise_floor": "uncertainty.floor_measured",
+    # These two disagree about where the line is -- the critic warns on any cache hit, this
+    # module only once a cached input is a day old -- which is exactly why the drop is
+    # conditional. Past a day both warn and the run shows one row; inside the day this module
+    # passes, and the critic's finding is the only place the cache hit is mentioned at all.
+    "cached_data": "data.cache_freshness",
 }
 
 #: Hazard words a request may use, mapped to the token the rest of the system routes on. Used
@@ -149,6 +256,12 @@ class Check:
     ``confidence`` says how much weight to put on this particular verdict. A deterministic
     check can still be low-confidence when its input was partial, and a heuristic one is never
     high, so collapsing the two would lose the distinction an expert needs.
+
+    ``verdict`` as **written by a check** is what that check concluded from its own evidence.
+    ``verdict`` as **read by everything else** is what the check's ``basis`` entitles it to
+    say: :data:`_MAX_VERDICT_BY_BASIS` caps it on construction, and :attr:`capped_by_basis`
+    records that it happened. So a heuristic check is free to state plainly that what it saw
+    was a failure, and still cannot hold a run on that alone.
     """
 
     id: str
@@ -163,6 +276,25 @@ class Check:
     expert_action: str = ""
     confidence: Confidence = "high"
     basis: Basis = "deterministic"
+    #: True when :data:`_MAX_VERDICT_BY_BASIS` softened this verdict -- the check's own
+    #: evidence was strong enough to fail, and its basis was not strong enough to be allowed
+    #: to. Recorded rather than hidden: the difference between a check that saw a small
+    #: discrepancy and one that saw a clear one is the difference between a warning worth
+    #: skimming and a warning worth acting on, and it is also what says which heuristics are
+    #: worth promoting to measurements later.
+    capped_by_basis: bool = field(default=False, init=False)
+
+    def __post_init__(self) -> None:
+        """Hold the verdict to what this check's basis can support.
+
+        A check states what it saw; this decides how loudly it is allowed to say it. Doing it
+        here means no check can fail a run on a string match, whoever writes it and whenever
+        it is added.
+        """
+        ceiling = _MAX_VERDICT_BY_BASIS[self.basis]
+        if _VERDICT_ORDER[self.verdict] < _VERDICT_ORDER[ceiling]:
+            self.verdict = ceiling
+            self.capped_by_basis = True
 
     @property
     def needs_expert(self) -> bool:
@@ -180,6 +312,7 @@ class Check:
             "expert_action": self.expert_action,
             "confidence": self.confidence,
             "basis": self.basis,
+            "capped_by_basis": self.capped_by_basis,
             # Present so an annotator has somewhere to record a judgement without the schema
             # changing between the run that produced it and the sheet it is reviewed on.
             "expert_agrees": None,
@@ -269,6 +402,10 @@ class Review:
                 stage=f"{STAGE}:{c.dimension}",
                 message=f"[{c.id}] {c.finding}",
                 remedy=c.expert_action or c.remedy,
+                # The check's own id is the finding's identity too, so a finding that leaves
+                # here and is folded back in somewhere else keeps the name it was reported
+                # under rather than picking up a new one.
+                code=c.id,
             )
             for c in self.problems
         ]
@@ -316,7 +453,14 @@ class Review:
             lines += ["### Issues found", ""]
             for c in self.problems:
                 tag = "FAIL" if c.verdict == "fail" else "warning"
-                lines.append(f"**[{tag}] {c.title}** (`{c.id}`, {c.basis}, {c.confidence} confidence)")
+                # A capped warning is one whose own evidence read as a failure. Saying so is
+                # the difference between a warning worth skimming and one worth acting on,
+                # and it keeps the cap visible rather than making the report look as though
+                # the check found something mild.
+                note = ", would have failed but a heuristic cannot" if c.capped_by_basis else ""
+                lines.append(
+                    f"**[{tag}] {c.title}** (`{c.id}`, {c.basis}, {c.confidence} confidence{note})"
+                )
                 lines.append("")
                 lines.append(f"- {c.finding}")
                 if c.evidence:
@@ -526,6 +670,10 @@ def _check_task_alignment(
     else:
         seen = [h for h in wanted if any(m.lower() in evidence_blob for m in _HAZARD_EVIDENCE[h])]
         missing = [h for h in wanted if h not in seen]
+        # Stated as a failure because that is what the words say, and capped to a warning
+        # because words are all this has. A compound request -- "hurricane flooding" -- names
+        # two hazards and is often answered correctly from one of them, so the wording below
+        # reports the gap without asserting the analysis is of the wrong hazard.
         checks.append(Check(
             id="task.hazard_matches_prompt",
             dimension="task_alignment",
@@ -535,16 +683,20 @@ def _check_task_alignment(
                 f"The request asks about {', '.join(wanted)} and the analysis uses columns or "
                 f"sources for {', '.join(seen)}."
                 if not missing else
-                f"The request asks about {', '.join(missing)}, but nothing in the result "
-                f"columns, staged layers or fetched sources evidences that hazard."
+                f"The request names {', '.join(wanted)}; the analysis evidences "
+                f"{', '.join(seen) if seen else 'none of them'} and nothing named "
+                f"{', '.join(missing)}. That is either an analysis of a different hazard or "
+                "only a naming gap -- a compound request such as \"hurricane flooding\" "
+                "answered from a flood layer reads exactly like this."
             ),
             evidence=f"score_column={result_meta.get('score_column')!r}, what={result_meta.get('what')!r}",
             remedy="A column or source specific to the requested hazard reaches the result.",
             expert_action=(
                 "" if not missing else
-                f"Verify the result actually measures {', '.join(missing)} and not a different "
-                "hazard; a plausible-looking ranking for the wrong hazard is not detectable "
-                "from the numbers alone."
+                f"Confirm the result measures what was asked for: it shows no column or source "
+                f"named for {', '.join(missing)}. A plausible-looking ranking for the wrong "
+                "hazard is not detectable from the numbers alone, and a compound request "
+                "answered from one hazard's data is not wrong."
             ),
             confidence="medium",
             basis="heuristic",
@@ -575,6 +727,9 @@ def _check_task_alignment(
         len_ok = observed_len is None or observed_len == expected_len
         verdict: Verdict = "pass" if (word_ok or not declared_units) and len_ok else "warning"
         if observed_len is not None and observed_len != expected_len:
+            # A GEOID length is a fact about the identifiers, but which unit was *asked for*
+            # came from reading the prompt, so the check is only as good as that reading and
+            # is capped to a warning with the rest of the heuristics.
             verdict = "fail"
         checks.append(Check(
             id="task.unit_matches_prompt",
@@ -941,6 +1096,9 @@ def _check_spatial_consistency(
         blob = " ".join(_text(a) for a in alignments)
         violation = [f for f in forbidden if f in blob]
         allowed_hit = [a for a in approved if a in blob]
+        # Both halves are word matches -- the quantity's class from its column name, the
+        # aggregation from the recorded method's name -- so this is capped to a warning even
+        # when it finds a forbidden pairing outright.
         verdict: Verdict = "fail" if violation else ("pass" if allowed_hit else "warning")
         checks.append(Check(
             id="spatial.transformation_rule",
@@ -1419,10 +1577,13 @@ def run(
     # The existing critic keeps running. It is deterministic, already trusted, and covers
     # provenance and CRS ground this module does not duplicate; its findings arrive here as
     # checks so an expert reads one list.
-    for index, finding in enumerate(legacy_critic.run(manifest, state, analysis, sensitivity)):
-        checks.append(_from_finding(finding, f"critic.{index:02d}"))
-    for index, finding in enumerate(extra_findings or []):
-        checks.append(_from_finding(finding, f"verify.{index:02d}"))
+    taken = {c.id for c in checks}
+    # Only a check that reported a problem covers one. A check that passed, or that looked at
+    # nothing, leaves an inherited finding on the same subject as the only report there is.
+    reported = {c.id for c in checks if c.verdict in ("fail", "warning")}
+    inherited = legacy_critic.run(manifest, state, analysis, sensitivity)
+    checks += _inherit(inherited, "critic", taken, reported)
+    checks += _inherit(list(extra_findings or []), "verify", taken, reported)
 
     review = Review(checks=checks, answer=_describe_answer(meta, ranking, top_k))
     review.release = _recommend(review)
@@ -1431,13 +1592,51 @@ def run(
     return review
 
 
+def _inherit(
+    findings: list[Finding], prefix: str, taken: set[str], reported: set[str]
+) -> list[Check]:
+    """Fold findings from another module in, under ids named for what they are.
+
+    The identifier is ``<prefix>.<check name>``, taken from the finding's own
+    :attr:`~beacon.contracts.Finding.code`, so the same problem carries the same id in every
+    run. It used to be ``critic.00``, ``critic.01`` -- numbered by position in the list, which
+    means a run where one earlier finding happens not to fire renames every finding after it.
+    Nobody can aggregate agree/disagree across runs against that.
+
+    ``taken`` is the set of ids already used in this review, updated here so no two rows can
+    collide. ``reported`` is the subset of those that came back fail or warning, and is what a
+    finding is dropped against: see :data:`_SUPERSEDED_BY`.
+    """
+    out: list[Check] = []
+    for index, finding in enumerate(findings):
+        code = str(getattr(finding, "code", "") or "")
+        name = code.split(":", 1)[0]
+        if _SUPERSEDED_BY.get(name) in reported:
+            continue
+        # A finding from a producer that has no codes yet falls back to its position, and the
+        # id says so rather than looking stable. Silently numbering it ``critic.07`` is the
+        # failure this function exists to remove.
+        identifier = f"{prefix}.{code}" if code else f"{prefix}.uncoded.{index:02d}"
+        # One check can fire more than once on a subject its code does not distinguish. The
+        # suffix keeps the rows apart; everything before the "#" is still the failure type.
+        base, bump = identifier, 2
+        while identifier in taken:
+            identifier = f"{base}#{bump}"
+            bump += 1
+        taken.add(identifier)
+        out.append(_from_finding(finding, identifier))
+    return out
+
+
 def _from_finding(finding: Finding, identifier: str) -> Check:
     """Carry a :class:`~beacon.contracts.Finding` in as a check, without re-judging it."""
     verdict = _SEVERITY_TO_VERDICT.get(getattr(finding, "severity", "note"), "warning")
+    stage = str(getattr(finding, "stage", "?"))
+    name = str(getattr(finding, "code", "") or "").split(":", 1)[0]
     return Check(
         id=identifier,
         dimension=_dimension_for(finding),
-        title=f"{getattr(finding, 'stage', '?')} check",
+        title=f"{stage}: {name.replace('_', ' ')}" if name else f"{stage} check",
         verdict=verdict,
         finding=str(getattr(finding, "message", finding)),
         remedy=str(getattr(finding, "remedy", "") or ""),
@@ -1449,11 +1648,16 @@ def _from_finding(finding: Finding, identifier: str) -> Check:
 
 
 def _dimension_for(finding: Finding) -> str:
-    """Where an inherited finding belongs, from the words it uses.
+    """Where an inherited finding belongs: from its code, or failing that from its words.
 
-    Crude on purpose. The alternative is a lookup table keyed on the other module's message
-    text, which breaks silently the first time that text is reworded.
+    The word matching is the fallback for a finding whose producer has no codes yet. It is
+    crude, and the reason it is not the primary path is that it is keyed on another module's
+    message text, which breaks silently the first time that text is reworded.
     """
+    name = str(getattr(finding, "code", "") or "").split(":", 1)[0]
+    if name in _INHERITED_DIMENSIONS:
+        return _INHERITED_DIMENSIONS[name]
+
     blob = f"{getattr(finding, 'stage', '')} {getattr(finding, 'message', '')}".lower()
     if any(w in blob for w in ("crs", "projection", "mercator", "geographic", "overlap")):
         return "spatial_consistency"
@@ -1483,6 +1687,17 @@ def _recommend(review: Review) -> Release:
     Deliberately not weighted or scored. A single wrong geographic unit invalidates a result
     that is otherwise perfect, so an aggregate that could average that away would be the wrong
     instrument. The expert decides; this only decides whether they are asked.
+
+    Only a deterministic check can produce a failure (:data:`_MAX_VERDICT_BY_BASIS`), so a
+    hold always rests on something measured: a source that did not arrive, units lost in a
+    join, a table that does not match its own metadata, a value-laden choice nobody was asked
+    about. A heuristic can add a caveat and never a hold.
+
+    A batch run answered by the agent's own defaults will hold, every time, on
+    ``uncertainty.value_choices_defaulted``. That is the intended reading rather than a
+    threshold to tune: those runs exist to be read and marked by a person, and the value
+    questions in them are the ones no measurement settles. A demo run where somebody answered
+    the same questions releases.
     """
     if review.failures:
         return "hold_for_expert"
@@ -1552,7 +1767,9 @@ def findings_for(
 
     Same positional signature as :func:`beacon.check.critic.run` so the existing call sites
     change by one name. They get the legacy critic's findings plus this module's, which is why
-    the substitution is safe: nothing that was reported before stops being reported.
+    the substitution is safe: no problem that was reported before stops being reported. Two of
+    the critic's findings are dropped as findings (:data:`_SUPERSEDED_BY`) and the problem each
+    described is reported by the check here that covers it, under an id that says what it is.
     """
     return run(
         manifest, state=state, analysis=analysis, sensitivity=sensitivity
