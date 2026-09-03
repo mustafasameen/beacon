@@ -82,7 +82,10 @@ def _answer_code(events: list[dict[str, Any]]) -> str:
             continue
         if result.get("ok") is False:
             continue
-        code = payload.get("code")
+        # The source that actually ran when the repair loop rewrote the cell, and the agent's
+        # own argument otherwise. The argument alone replays code the run itself did not
+        # execute: three finished runs rebuilt from it failed every configuration.
+        code = result.get("source") or payload.get("code")
         if isinstance(code, dict):  # a shortened field keeps head and tail, and loses the middle
             raise CannotRebuild(
                 "the transcript stored a shortened copy of the analysis code, so it cannot be "

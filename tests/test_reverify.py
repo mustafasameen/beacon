@@ -211,3 +211,12 @@ def test_rewriting_the_review_reuses_the_floor_the_run_recorded(tmp_path, capsys
     assert code == 0
     assert "0.4321 recorded by the run" in out
     assert (directory / "review.md").exists()
+
+
+def test_the_source_the_repair_loop_ran_is_recovered_over_the_agent_argument(tmp_path):
+    """Would fail by replaying the cell as the agent wrote it rather than as it ran."""
+    broken = CODE.replace("import beacon_ws", "import beacon_ws\nimport nothing_of_the_kind")
+    cell = _cell(0, broken)
+    cell["output"]["source"] = CODE
+    rebuilt = rebuild(_run_dir(tmp_path, cells=[cell]))
+    assert rebuilt.code == CODE
