@@ -70,6 +70,7 @@ class Roads(ArcGISFeatureSource):
     service_url = f"{_BASE}/2"
 
     PARAMETERS: ClassVar[dict[str, str]] = {
+        **ArcGISFeatureSource.PARAMETERS,
         "road_class": (
             "Which roads to fetch. Required, with no default. One of: "
             + ", ".join(f"{k} (layer {v})" for k, v in sorted(_LAYERS.items()))

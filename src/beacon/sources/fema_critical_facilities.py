@@ -127,6 +127,7 @@ class CriticalFacilities(ArcGISFeatureSource):
     service_url = f"{_BASE}/10"
 
     PARAMETERS: ClassVar[dict[str, str]] = {
+        **ArcGISFeatureSource.PARAMETERS,
         "facility": (
             "Which class of facility to fetch. Required, with no default. Count fields "
             "(ENROLLMENT, BEDS) use -1 and -2 for 'not reported' -- filter them out before any "
