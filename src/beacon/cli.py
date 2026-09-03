@@ -469,7 +469,18 @@ def cmd_reverify(args: argparse.Namespace) -> int:
     # The original run measures it for its own region; a rebuilt pass measures the same one
     # from the same fetch record, so the two are comparable rather than merely similar.
     floor = None
-    if not args.no_floor:
+    recorded_floor = args.path / "noise_floor.json"
+    if args.write and recorded_floor.exists() and not args.no_floor:
+        # The review being rewritten sits next to a report that quotes the floor the run
+        # measured. Reusing that floor keeps the two saying one number; a fresh measurement
+        # differs in the third decimal from draw to draw.
+        try:
+            floor = float(json.loads(recorded_floor.read_text())["floor"])
+            print(f"floor      {floor:.4f} recorded by the run, reused so the rewritten review "
+                  "matches the report")
+        except (KeyError, TypeError, ValueError):
+            floor = None
+    if floor is None and not args.no_floor:
         from beacon.agent.orchestrate import measure_floor_for
 
         floor, spread, _frame, _resample = measure_floor_for(

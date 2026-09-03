@@ -195,3 +195,19 @@ def test_writing_the_review_replaces_only_the_report_review_section(tmp_path):
     assert report.startswith("# BEACON run report\n\n**Request.** which tracts are worst\n")
     assert "STALE" not in report
     assert report.count("## Reliability review") == 1
+
+
+def test_rewriting_the_review_reuses_the_floor_the_run_recorded(tmp_path, capsys):
+    """Would fail by quoting one floor in the rewritten review and another in the report."""
+    from beacon.cli import main
+
+    directory = _run_dir(tmp_path)
+    (directory / "ranking.csv").write_text("unit,score\n1,0.9\n2,0.5\n3,0.1\n")
+    (directory / "noise_floor.json").write_text(json.dumps({"floor": 0.4321, "k": 2}))
+
+    code = main(["reverify", str(directory), "--write", "--top-k", "2"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "0.4321 recorded by the run" in out
+    assert (directory / "review.md").exists()
