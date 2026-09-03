@@ -35,7 +35,7 @@ is how twelve requests cover ten shapes.
 | R1 | CEJST designation rule, applied to its published indicator percentiles | Exact match on the published flag |
 | R2 (flood) | Released per-hospital inundation flags, 682 coastal hospitals, twelve scenarios | Agreement on which facilities are exposed |
 | R2 (earthquake) | No independent reference | Not reference-compared |
-| R3 | Released per-segment inundated length and mean depth, 70,916 segments | Rank correlation and top-*k* overlap |
+| R3 | No released per-segment reference for the county | Not reference-compared |
 | C1 | Published counts of facilities at flood risk, which differ by flood model and depth threshold | Reported as a comparison across methods |
 | W1 | Published correlation between the two candidate vulnerability indices, 0.46 county and 0.64 tract | Motivating magnitude |
 | W2 | The published quantities behind each weighting, carried with the frontier | Internal consistency of the frontier and curve |
@@ -47,17 +47,19 @@ is how twelve requests cover ten shapes.
 **The rows are not all checked the same way, because the references that exist do not support
 the same check.** Where a body publishes a recipe and its output -- R1, L1, D1 -- the comparison
 establishes that the agent executes a specified method faithfully, on the reference's own inputs.
-R3's released per-segment measure establishes ordering. R2's binary scenario flags establish
+R2's binary scenario flags establish
 membership of the exposed set and not the order within it. L2's published distances check the
 computed quantity directly. C1 is a comparison across published methods that disagree, and W1's
 published correlation is a motivating magnitude, not a target. Reading any of these as one of the
 others would overstate what was checked.
 
-Four of these carry conditions that shape what the comparison can show.
+Four of these carry conditions that shape what the comparison can show, and one has no reference at all.
 
-**R3** covers exposed segments only, so there are no true negatives and the comparison is limited
-to rank correlation. The national flood layer is riverine while most road flooding is pluvial, so
-a reference built from it measures exposure rather than impassability.
+**R3** has no per-segment reference that covers its county. The released road-flooding datasets
+we could locate are for other Texas counties, at other segment identifiers, and none carries a
+per-segment inundated length for the road network the run ranks. The national flood layer is
+riverine while most road flooding is pluvial, so even a matched reference would measure exposure
+rather than impassability. The run is reported; it is not reference-compared.
 
 **L2** has two references that disagree with each other by construction: one measures
 straight-line distance from population-weighted centroids, the other road-network time from
