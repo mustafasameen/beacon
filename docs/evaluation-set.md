@@ -41,12 +41,17 @@ is how twelve requests cover ten shapes.
 | W2 | The published quantities behind each weighting, carried with the frontier | Internal consistency of the frontier and curve |
 | L1 | Published reproduction of the founding tables, four weights specifications by two variance assumptions | Exact match on standard deviates |
 | L2 | Two national per-tract distance datasets: straight-line from the tract centroid to the nearest hospital, and straight-line from the population-weighted ZIP centroid to the nearest emergency department | Agreement against the declared convention |
-| D1 | Two federal screening tools with published recipes and per-tract designations | Exact match on designation |
+| D1 | The CEJST per-tract designation: the share of designated tracts inside the selected set, against the county-wide share | Comparison of shares; the designation rule itself is reproduced under R1 |
 | C2 | The loss and population totals it is a share of, recomputed from the same staged inputs | Arithmetic reproduction |
 
+The scripts under `scripts/validation/` run these comparisons; each names the reference it
+reads and writes its result beside the run it checked.
+
 **The rows are not all checked the same way, because the references that exist do not support
-the same check.** Where a body publishes a recipe and its output -- R1, L1, D1 -- the comparison
+the same check.** Where a body publishes a recipe and its output -- R1, L1 -- the comparison
 establishes that the agent executes a specified method faithfully, on the reference's own inputs.
+D1 asks whether a selected set is skewed relative to a published designation, which is a
+comparison of shares rather than a reproduction.
 R2's binary scenario flags establish
 membership of the exposed set and not the order within it. L2's published distances check the
 computed quantity directly. C1 is a comparison across published methods that disagree, and W1's
