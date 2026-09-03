@@ -71,4 +71,6 @@ probabilities.
 | `workspace/` | the staged layers as fetched, the agent's figures, and the module its code ran against |
 
 `beacon reverify examples/run --write` re-executes the measurement half of this run from these
-files, with no model call, and rewrites the review from the current checks.
+files, with no model call, and rewrites the review from the current checks. A replay works in
+`workspace/`: it regenerates the helper module there and leaves the last configuration's
+choices, objectives and result behind it.

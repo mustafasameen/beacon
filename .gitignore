@@ -44,3 +44,8 @@ literature/
 
 # local editor and tooling config
 .claude/
+
+# what a replay of the shipped example writes into its workspace
+examples/run/workspace/beacon_ws.py
+examples/run/workspace/result.csv
+examples/run/workspace/__pycache__/
