@@ -941,7 +941,18 @@ def _check_data_validity(
     if staged is None and alignment is None:
         staged = _largest_layer_rows(layers)
     n = _n_units(ranking)
-    if alignment == "units-filtered" and staged is not None and n is not None:
+    if str(result_meta.get("kind", "")) == "number":
+        # A quantity has no units to survive a join: the result is one number, and the
+        # layers it was computed from are inputs, not a frame it should match row for row.
+        checks.append(Check(
+            id="data.unit_coverage",
+            dimension="data_validity",
+            title="Units survived the join",
+            verdict="not_checked",
+            finding="The result is a single quantity, so there is no unit frame to cover.",
+            confidence="low",
+        ))
+    elif alignment == "units-filtered" and staged is not None and n is not None:
         checks.append(Check(
             id="data.unit_coverage",
             dimension="data_validity",
