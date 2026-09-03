@@ -781,28 +781,47 @@ def _equity_lines(equity: dict[str, Any]) -> list[str]:
         f"{across.configurations} configurations the sweep executed, next to how much that "
         f"same share moves when only the input data is resampled:",
         "",
-        "| group | exclusion across choices | across noise alone | delivered |",
-        "|---|---|---|---|",
+        "| group | exclusion across choices | across noise alone | choices vs noise | delivered |",
+        "|---|---|---|---|---|",
     ]
-    decided: list[str] = []
+    # How far the choices move a group's exclusion, as a multiple of how far noise does.
+    # A ratio per group says which groups the analysis decides about and by how much; a
+    # list of every group over the line says only that there is a line.
+    ratios: list[tuple[float, str]] = []
     for g in across.groups:
         n = noise_by_group.get(g.group)
-        noise_cell = f"{n.lowest:.2f}\u2013{n.highest:.2f}" if n is not None else "not measured"
-        delivered = "\u2014" if g.delivered is None else f"{g.delivered:.2f}"
+        name = labels.get(g.group, g.group)
+        noise_cell = f"{n.lowest:.3f}\u2013{n.highest:.3f}" if n is not None else "not measured"
+        ratio_cell = "\u2014"
+        if n is not None:
+            if n.spread > 0:
+                ratios.append((g.spread / n.spread, name))
+                ratio_cell = f"{g.spread / n.spread:.1f}\u00d7"
+            elif g.spread > 0:
+                ratios.append((float("inf"), name))
+                ratio_cell = "noise did not move it"
+            else:
+                ratios.append((0.0, name))
+                ratio_cell = "neither moves it"
+        delivered = "\u2014" if g.delivered is None else f"{g.delivered:.3f}"
         lines.append(
-            f"| {labels.get(g.group, g.group)} | {g.lowest:.2f}\u2013{g.highest:.2f} "
-            f"| {noise_cell} | {delivered} |"
+            f"| {name} | {g.lowest:.3f}\u2013{g.highest:.3f} "
+            f"| {noise_cell} | {ratio_cell} | {delivered} |"
         )
-        if n is not None and g.spread > n.spread:
-            decided.append(labels.get(g.group, g.group))
     lines.append("")
+    decided = [(ratio, name) for ratio, name in ratios if ratio > 1.0]
     if decided:
+        widest_ratio, widest = max(decided)
+        by_how_much = (
+            "further than resampling moves it at all"
+            if widest_ratio == float("inf")
+            else f"{widest_ratio:.1f} times as far as resampling does"
+        )
         lines.append(
-            "For "
-            + ", ".join(decided)
-            + ", the recorded choices move the exclusion further than resampling the data "
-            "does: how much of this group the answer reaches was decided by the analysis, "
-            "not the data."
+            f"For {len(decided)} of {len(ratios)} groups the recorded choices move the exclusion "
+            f"further than resampling the data does; the widest gap is {widest}, where the "
+            f"choices move it {by_how_much}. How much of these groups the answer reaches was "
+            "decided by the analysis, not the data."
         )
     elif noise_by_group:
         lines.append(

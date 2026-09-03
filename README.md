@@ -190,7 +190,7 @@ it ranks follows from what was asked: census tracts, hospitals, schools, shelter
 | **Grade against measured noise** | Effects are compared against the movement produced by resampling the input data inside its own published margins. An effect smaller than that has not been shown to be an effect |
 | **Show what the weighting decides** | When a result declares the competing quantities behind its score, the frontier and the full weight curve are computed from them. A ranking reports one position in a disagreement; the curve says which units no weighting can dismiss, and where the answer actually changes |
 | **Compute the geography, never describe it** | Size, true edge-to-edge distance, the topological predicates, and which candidates are nearest to each target are operators the analysis calls, not statements it writes. Asked to describe a spatial pattern without computing one, a language model produces a fluent and invented answer; these return numbers instead |
-| **Check independently** | A critic reads the run record and the outputs rather than the reasoning that produced them, and reports what it finds — including choices the analysis never read, and ties that the priority-set cutoff split arbitrarily |
+| **Check independently** | A critic reads the run record and the outputs rather than the reasoning that produced them, and reports what it finds — including choices the analysis never read, and ties that the priority-set cutoff split arbitrarily. A reliability review, by Yuran Sun, then says whether the run can be released, released with caveats, or must wait for an expert: only a check that measured something can hold a run, and every check carries a stable identifier and a slot for the expert's verdict |
 
 ## Data
 
@@ -225,8 +225,9 @@ src/beacon/
   measure/         the measured noise floor, the exact variance decomposition,
                    how far a group's exclusion moves across the alternatives,
                    and what share of a run's variability its record explains
-  check/           the critic, the routing gate and the claim-traceability
-                   audit: what grades a run, kept where the agent cannot call it
+  check/           the critic, the reliability review, the routing gate and
+                   the claim-traceability audit: what grades a run, kept where
+                   the agent cannot call it
   hitl/            the human checkpoints and how a question is put
   sandbox/         kernel-enforced isolation for generated code
   analysis/        the trade-off frontier, the weight sweep and what stays
