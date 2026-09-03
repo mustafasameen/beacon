@@ -182,11 +182,18 @@ def inert_choices(
     """
     findings: list[Finding] = []
     bound = set(_BOUND_CHOICE.findall(analysis_code)) if analysis_code else set()
+    # A choice the screening pass pinned is still a recorded choice. Skipping it here left
+    # both checks silent on exactly the choices most likely to be disconnected: a person's
+    # answer the code never read moved nothing when varied alone, was pinned for that reason,
+    # and then escaped the check that would have said why. Observed on two live runs.
+    screened = {str(n) for n in (getattr(sweep, "screened_out", []) or [])}
+    alternatives = {c.name: len(c.alternatives) + 1 for c in manifest.choices}
 
     for name in sweep.factor_names:
         levels = levels_for_name(sweep, name)
-        if len(levels) < 2:
+        if len(levels) < 2 and name not in screened:
             continue
+        n_values = max(len(levels), alternatives.get(name, 0))
 
         if analysis_code is not None and name not in bound:
             findings.append(
@@ -194,8 +201,9 @@ def inert_choices(
                     severity="blocking",
                     stage="verify",
                     message=(
-                        f"choice {name!r} was recorded and varied across {len(levels)} values, "
-                        f"and the analysis code never reads it -- there is no "
+                        f"choice {name!r} was recorded with {n_values} value(s)"
+                        + (", pinned by the screening pass," if name in screened else ", varied,")
+                        + f" and the analysis code never reads it -- there is no "
                         f"beacon_ws.choice({name!r}, ...) binding it. Its reported effect of "
                         f"zero measures nothing."
                     ),
@@ -205,6 +213,29 @@ def inert_choices(
                         "be varied, so it drops out of the reported uncertainty silently."
                     ),
                     code=f"choice_never_bound:{name}",
+                )
+            )
+            continue
+
+        if len(levels) < 2:
+            # Pinned by the screen: varying it alone moved nothing, which is the one-at-a-time
+            # finding below, established one step earlier and reported under the same name.
+            findings.append(
+                Finding(
+                    severity="warning",
+                    stage="verify",
+                    message=(
+                        f"choice {name!r} was pinned by the screening pass: varied alone across "
+                        f"{n_values} values, with every other choice held at the value the "
+                        "analysis took, every one produced an identical answer, so it was left "
+                        "out of the sweep. This is a one-at-a-time result and does not mean the "
+                        "choice does not matter."
+                    ),
+                    remedy=(
+                        "Check that the branches on this choice actually differ. If they do, "
+                        "this is a real robustness finding and worth saying so explicitly."
+                    ),
+                    code=f"choice_inert:{name}",
                 )
             )
             continue

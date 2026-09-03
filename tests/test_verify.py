@@ -691,3 +691,39 @@ def test_code_with_no_choices_and_code_that_does_not_parse_are_silent():
     assert unread_after_binding("import beacon_ws\nt = beacon_ws.load('tracts')\n") == []
     assert unread_after_binding("def (:") == []
     assert unread_after_binding(None) == []
+
+
+def test_a_choice_pinned_by_the_screen_is_still_checked_for_being_bound():
+    """Would fail by letting a pinned choice escape the never-bound check.
+
+    Observed on two live runs: a person's answer the code never read moved nothing when varied
+    alone, was pinned for that reason, and the review said nothing about it.
+    """
+    from beacon.agent.verify import inert_choices
+
+    sweep = _sweep_with(["w", "s"], [[0.3, "x"], [0.7, "x"]], [["a", "b"], ["c", "d"]])
+    sweep.screened_out = ["s"]
+    manifest = Manifest(run_id="t", prompt="p")
+    manifest.choices.append(Choice(stage="analyst", name="s", taken="x", alternatives=["y", "z"],
+                                   kind=ChoiceKind.VALUE, settled_by=Settlement.HUMAN,
+                                   rationale="a person chose"))
+    code = "w = beacon_ws.choice('w', 0.3)"
+
+    findings = inert_choices(sweep, manifest, code, k=2)
+
+    assert [(f.severity, f.code) for f in findings] == [("blocking", "choice_never_bound:s")]
+    assert "3 value(s), pinned by the screening pass" in findings[0].message
+
+
+def test_a_bound_choice_pinned_by_the_screen_is_reported_as_inert():
+    """Would fail by reporting a pinned choice nowhere but under a variable name."""
+    from beacon.agent.verify import inert_choices
+
+    sweep = _sweep_with(["w", "s"], [[0.3, "x"], [0.7, "x"]], [["a", "b"], ["c", "d"]])
+    sweep.screened_out = ["s"]
+    code = "w = beacon_ws.choice('w', 0.3)\ns = beacon_ws.choice('s', 'x')"
+
+    findings = inert_choices(sweep, Manifest(run_id="t", prompt="p"), code, k=2)
+
+    assert [(f.severity, f.code) for f in findings] == [("warning", "choice_inert:s")]
+    assert "pinned by the screening pass" in findings[0].message
