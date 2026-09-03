@@ -43,6 +43,7 @@ Usage: python3 nearest_hospital_distance.py [<run dir>] [<out json>]
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import tempfile
@@ -55,18 +56,7 @@ import openpyxl
 import pandas as pd
 from scipy.stats import spearmanr
 
-RUN_DIR = Path(
-    "/Users/mustafasameen/UF Dropbox/Mustafa Sameen/projects/oasis2026/runs/final/nearest-shelter-tract"
-)
-HOSPITALS_PARQUET = RUN_DIR / "workspace" / "hospitals.parquet"
-NRI_TRACTS_PARQUET = RUN_DIR / "workspace" / "nri_tracts.parquet"
-RANKING_CSV = RUN_DIR / "ranking.csv"
-
-OUT_DIR = Path("/Users/mustafasameen/UF Dropbox/Mustafa Sameen/projects/oasis2026/runs/validation")
-OUT_JSON = OUT_DIR / "nearest_hospital_distance.json"
-CACHE_DIR = OUT_DIR / "cache"
-OEPS_CACHE_CSV = CACHE_DIR / "oeps_hospmindis_san_bernardino.csv"
-AHRQ_CACHE_CSV = CACHE_DIR / "ahrq_pos_dist_ed_san_bernardino.csv"
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "beacon-validation"
 
 COUNTY_FIPS = "06071"  # San Bernardino County, CA
 TOP_N_TRACTS = 20  # report.md's "top_tracts_threshold" choice for the run being checked
@@ -106,7 +96,9 @@ def _download_to_path(url: str, dest: Path, timeout: int = 120) -> None:
             fh.write(chunk)
 
 
-def reproduce_run_pairs() -> pd.DataFrame:
+def reproduce_run_pairs(
+    hospitals_parquet: Path, nri_tracts_parquet: Path, ranking_csv: Path
+) -> pd.DataFrame:
     """Recover the run's (hospital, nearest top-EAL tract, distance_km) pairs.
 
     Reproduces the run's reported hospital->tract centroid distances from its own
@@ -114,8 +106,8 @@ def reproduce_run_pairs() -> pd.DataFrame:
     county hospitals to its paired tract (i.e. the pair is symmetric and usable as a
     per-tract "distance to nearest hospital", not just a per-hospital minimum).
     """
-    hosp = gpd.read_parquet(HOSPITALS_PARQUET)
-    nri = gpd.read_parquet(NRI_TRACTS_PARQUET)
+    hosp = gpd.read_parquet(hospitals_parquet)
+    nri = gpd.read_parquet(nri_tracts_parquet)
 
     top = nri.sort_values("ERQK_EALT", ascending=False).head(TOP_N_TRACTS).copy()
     eal_sum = float(top["ERQK_EALT"].sum())
@@ -130,7 +122,7 @@ def reproduce_run_pairs() -> pd.DataFrame:
     hosp_m = hosp.to_crs(3310)
     top_m["centroid"] = top_m.geometry.centroid
 
-    ranking = pd.read_csv(RANKING_CSV)
+    ranking = pd.read_csv(ranking_csv)
     rows = []
     for _, h in hosp_m[hosp_m["NAME"].isin(ranking["unit"])].iterrows():
         dists_to_top = top_m["centroid"].distance(h.geometry) / 1000.0
@@ -157,12 +149,12 @@ def reproduce_run_pairs() -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values("ours_km").reset_index(drop=True)
 
 
-def fetch_oeps_san_bernardino() -> pd.DataFrame:
+def fetch_oeps_san_bernardino(cache_csv: Path) -> pd.DataFrame:
     """OEPS tract table, San Bernardino County rows, from cache or a fresh download."""
-    if OEPS_CACHE_CSV.exists():
-        return pd.read_csv(OEPS_CACHE_CSV, dtype={"GEOID": str})
+    if cache_csv.exists():
+        return pd.read_csv(cache_csv, dtype={"GEOID": str})
 
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_csv.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(suffix=".csv") as tmp:
         _download_to_path(OEPS_SOURCE_URL, Path(tmp.name))
         df = pd.read_csv(
@@ -173,20 +165,20 @@ def fetch_oeps_san_bernardino() -> pd.DataFrame:
     df["GEOID"] = df["GEOID"].str.zfill(11)
     sb = df[df["GEOID"].str.startswith(COUNTY_FIPS)].copy()
     sb["source_url"] = OEPS_SOURCE_URL
-    sb.to_csv(OEPS_CACHE_CSV, index=False)
+    sb.to_csv(cache_csv, index=False)
     return sb
 
 
-def fetch_ahrq_san_bernardino() -> pd.DataFrame:
+def fetch_ahrq_san_bernardino(cache_csv: Path) -> pd.DataFrame:
     """AHRQ CLH tract table, San Bernardino County rows, from cache or a fresh download.
 
     Tries the most recent tract file first and falls back through AHRQ_TRACT_URLS on
     an HTTP error (as of 2026-09-03 the 2023 file 403s and 2022 succeeds).
     """
-    if AHRQ_CACHE_CSV.exists():
-        return pd.read_csv(AHRQ_CACHE_CSV, dtype={"TRACTFIPS": str})
+    if cache_csv.exists():
+        return pd.read_csv(cache_csv, dtype={"TRACTFIPS": str})
 
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_csv.parent.mkdir(parents=True, exist_ok=True)
     last_error: Exception | None = None
     for year, url in AHRQ_TRACT_URLS:
         try:
@@ -207,7 +199,7 @@ def fetch_ahrq_san_bernardino() -> pd.DataFrame:
             df = pd.DataFrame(out)
             df["source_year"] = year
             df["source_url"] = url
-            df.to_csv(AHRQ_CACHE_CSV, index=False)
+            df.to_csv(cache_csv, index=False)
             return df
         except urllib.error.HTTPError as exc:
             last_error = exc
@@ -220,19 +212,32 @@ def spearman_pair(a: pd.Series, b: pd.Series) -> dict:
     return {"n": int(len(a)), "rho": round(float(rho), 4), "p_value": round(float(p_value), 6)}
 
 
-def main(argv: list[str]) -> int:
-    global RUN_DIR, HOSPITALS_PARQUET, NRI_TRACTS_PARQUET, RANKING_CSV
-    if len(argv) > 1 and Path(argv[1]).is_dir():
-        RUN_DIR = Path(argv[1])
-        HOSPITALS_PARQUET = RUN_DIR / "workspace" / "hospitals.parquet"
-        NRI_TRACTS_PARQUET = RUN_DIR / "workspace" / "nri_tracts.parquet"
-        RANKING_CSV = RUN_DIR / "ranking.csv"
-        argv = [argv[0]] + argv[2:]
-    out_json = Path(argv[1]) if len(argv) > 1 else OUT_JSON
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Compare BEACON's San Bernardino County, CA nearest-hospital distances against "
+            "two published tract-level reference datasets."
+        )
+    )
+    parser.add_argument("run_dir")
+    parser.add_argument("--out", default=None)
+    parser.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
+    args = parser.parse_args()
 
-    ours = reproduce_run_pairs()
-    oeps = fetch_oeps_san_bernardino()
-    ahrq = fetch_ahrq_san_bernardino()
+    run_dir = Path(args.run_dir)
+    hospitals_parquet = run_dir / "workspace" / "hospitals.parquet"
+    nri_tracts_parquet = run_dir / "workspace" / "nri_tracts.parquet"
+    ranking_csv = run_dir / "ranking.csv"
+    cache_dir = Path(args.cache)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    oeps_cache_csv = cache_dir / "oeps_hospmindis_san_bernardino.csv"
+    ahrq_cache_csv = cache_dir / "ahrq_pos_dist_ed_san_bernardino.csv"
+    out_dir = Path(args.out) if args.out else run_dir
+    out_json = out_dir / "nearest_hospital_distance.json"
+
+    ours = reproduce_run_pairs(hospitals_parquet, nri_tracts_parquet, ranking_csv)
+    oeps = fetch_oeps_san_bernardino(oeps_cache_csv)
+    ahrq = fetch_ahrq_san_bernardino(ahrq_cache_csv)
 
     oeps_by_geoid = oeps.set_index("GEOID")
     ahrq_by_geoid = ahrq.set_index("TRACTFIPS")
@@ -274,11 +279,11 @@ def main(argv: list[str]) -> int:
     }
 
     results = {
-        "run_checked": str(RUN_DIR),
+        "run_checked": str(run_dir),
         "sources": {
             "our_run": {
-                "ranking_csv": str(RANKING_CSV),
-                "report_md": str(RUN_DIR / "report.md"),
+                "ranking_csv": str(ranking_csv),
+                "report_md": str(run_dir / "report.md"),
                 "unit_of_analysis": "hospital (not tract) -- distance from each of the 5 ranked "
                 "hospitals to the nearest of the county's top-20-by-earthquake-loss tracts",
                 "n_units": int(len(ours)),
@@ -335,7 +340,7 @@ def main(argv: list[str]) -> int:
         ],
     }
 
-    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
     text = json.dumps(results, indent=2, default=str)
     out_json.write_text(text)
     print(text)
@@ -343,4 +348,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())

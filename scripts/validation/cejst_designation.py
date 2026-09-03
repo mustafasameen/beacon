@@ -52,21 +52,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-VALIDATION_DIR = "/Users/mustafasameen/UF Dropbox/Mustafa Sameen/projects/oasis2026/runs/validation"
-DEFAULT_CEJST_CSV = f"{VALIDATION_DIR}/source_data/cejst_2.0-communities.csv"
-DEFAULT_RELATIONSHIP_FILE = f"{VALIDATION_DIR}/source_data/census_tab20_tract20_tract10_natl.txt"
-DEFAULT_OUTPUT_DIR = VALIDATION_DIR
-
-DEFAULT_PRIORITY_SETS = {
-    "rank-flood-tract": (
-        "/Users/mustafasameen/UF Dropbox/Mustafa Sameen/projects/oasis2026/runs/final/"
-        "rank-flood-tract/ranking.csv"
-    ),
-    "equity-flood-tract": (
-        "/Users/mustafasameen/UF Dropbox/Mustafa Sameen/projects/oasis2026/runs/final/"
-        "equity-flood-tract/ranking.csv"
-    ),
-}
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "beacon-validation"
 
 TRACT_ID_COL = "Census tract 2010 ID"
 FINAL_COL = "Identified as disadvantaged"
@@ -234,13 +220,40 @@ def priority_set_report(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cejst-csv", default=DEFAULT_CEJST_CSV)
-    parser.add_argument("--relationship-file", default=DEFAULT_RELATIONSHIP_FILE)
-    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR)
+    parser = argparse.ArgumentParser(
+        description='Check the CEJST "Identified as disadvantaged" tract flag against its published rule.'
+    )
+    parser.add_argument(
+        "--ranking",
+        action="append",
+        required=True,
+        metavar="LABEL=RUN_DIR",
+        help="Priority-set ranking to check, as LABEL=RUN_DIR; repeatable.",
+    )
+    parser.add_argument("--cejst-csv", default=None)
+    parser.add_argument("--relationship-file", default=None)
+    parser.add_argument("--out", default=None)
+    parser.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
     args = parser.parse_args()
 
-    df = pd.read_csv(args.cejst_csv, low_memory=False, dtype=str)
+    cache_dir = Path(args.cache)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cejst_csv = args.cejst_csv or str(cache_dir / "cejst_2.0-communities.csv")
+    relationship_file = args.relationship_file or str(
+        cache_dir / "census_tab20_tract20_tract10_natl.txt"
+    )
+
+    priority_sets = {}
+    run_dirs = []
+    for item in args.ranking:
+        label, sep, run_dir = item.partition("=")
+        if not sep:
+            parser.error(f"--ranking must be LABEL=RUN_DIR, got {item!r}")
+        priority_sets[label] = str(Path(run_dir) / "ranking.csv")
+        run_dirs.append(run_dir)
+    output_dir = Path(args.out) if args.out else Path(run_dirs[0])
+
+    df = pd.read_csv(cejst_csv, low_memory=False, dtype=str)
     rep = reproduce_disadvantaged(df)
 
     results: dict = {
@@ -286,7 +299,7 @@ def main() -> None:
         )
 
     disadvantaged_by_2010_id = dict(zip(rep[TRACT_ID_COL], rep["published_final"]))
-    harris_crosswalk = build_2020_to_2010_crosswalk(args.relationship_file, COUNTIES["harris_county_tx"])
+    harris_crosswalk = build_2020_to_2010_crosswalk(relationship_file, COUNTIES["harris_county_tx"])
     results["harris_crosswalk_summary"] = {
         "tracts_2020": int(len(harris_crosswalk)),
         "exact_geoid_match_count": int(harris_crosswalk["exact_geoid_match"].sum()),
@@ -297,12 +310,11 @@ def main() -> None:
         ),
     }
 
-    for set_name, ranking_path in DEFAULT_PRIORITY_SETS.items():
+    for set_name, ranking_path in priority_sets.items():
         results["priority_sets"][set_name] = priority_set_report(
             ranking_path, harris_crosswalk, disadvantaged_by_2010_id
         )
 
-    output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     json_path = output_dir / "cejst_designation.json"

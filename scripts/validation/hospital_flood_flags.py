@@ -27,6 +27,7 @@ Usage: python3 hospital_flood_flags.py [<run dir>] [<out json>]
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import re
@@ -38,18 +39,11 @@ import geopandas as gpd
 import pandas as pd
 from scipy.stats import spearmanr
 
-RUN_DIR = Path(
-    "/Users/mustafasameen/UF Dropbox/Mustafa Sameen/projects/oasis2026/runs/final/rank-flood-facility"
-)
-HOSPITALS_PARQUET = RUN_DIR / "workspace" / "hospitals.parquet"
-RANKING_CSV = RUN_DIR / "ranking.csv"
-
-OUT_DIR = Path("/Users/mustafasameen/UF Dropbox/Mustafa Sameen/projects/oasis2026/runs/validation")
-OUT_JSON = OUT_DIR / "hospital_flood_flags.json"
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "beacon-validation"
 
 # Harvard Dataverse, dataset doi:10.7910/DVN/TYOHSF, file "Supplemental data.xlsx"
 # (datafile id 6285779). Cached locally after the first download.
-REFERENCE_XLSX = OUT_DIR / "tarabochia_gast_2022_hospital_supplemental_data.xlsx"
+REFERENCE_FILENAME = "tarabochia_gast_2022_hospital_supplemental_data.xlsx"
 REFERENCE_FILE_URL = "https://dataverse.harvard.edu/api/access/datafile/6285779"
 REFERENCE_DOI = "10.7910/DVN/TYOHSF"
 REFERENCE_DATASET_TITLE = "Hurricane risk to healthcare on the United States Atlantic and Gulf Coasts"
@@ -70,8 +64,9 @@ CATEGORY2_COLUMN = "SS_Cat2"
 COORD_MATCH_RADIUS_M = 500.0
 
 
-def fetch_reference(path: Path = REFERENCE_XLSX, url: str = REFERENCE_FILE_URL) -> Path:
+def fetch_reference(cache_dir: Path, url: str = REFERENCE_FILE_URL) -> Path:
     """Download the Dataverse supplemental-data file once and cache it locally."""
+    path = cache_dir / REFERENCE_FILENAME
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         # Dataverse's access endpoint 403s on urllib's default "Python-urllib/x.y" UA.
@@ -161,20 +156,33 @@ def match_hospitals(ours: pd.DataFrame, ref: pd.DataFrame) -> pd.DataFrame:
     return ours.merge(pd.DataFrame(rows), on="NAME", how="left")
 
 
-def main(argv: list[str]) -> int:
-    global RUN_DIR
-    if len(argv) > 1 and Path(argv[1]).is_dir():
-        RUN_DIR = Path(argv[1])
-        argv = [argv[0]] + argv[2:]
-    out_json = Path(argv[1]) if len(argv) > 1 else OUT_JSON
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Compare BEACON's ranked Miami-Dade County, FL hospital flood-exposure output "
+            "against per-hospital storm-surge flooding flags from a published reference dataset."
+        )
+    )
+    parser.add_argument("run_dir")
+    parser.add_argument("--out", default=None)
+    parser.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
+    args = parser.parse_args()
 
-    ref_path = fetch_reference()
+    run_dir = Path(args.run_dir)
+    hospitals_parquet = run_dir / "workspace" / "hospitals.parquet"
+    ranking_csv = run_dir / "ranking.csv"
+    cache_dir = Path(args.cache)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(args.out) if args.out else run_dir
+    out_json = out_dir / "hospital_flood_flags.json"
+
+    ref_path = fetch_reference(cache_dir)
     ref = load_reference(ref_path)
 
-    hosp = gpd.read_parquet(HOSPITALS_PARQUET)
+    hosp = gpd.read_parquet(hospitals_parquet)
     hosp["_lat"] = hosp.geometry.y
     hosp["_lon"] = hosp.geometry.x
-    ranking = pd.read_csv(RANKING_CSV)
+    ranking = pd.read_csv(ranking_csv)
 
     ours = hosp.merge(ranking, left_on="NAME", right_on="unit", how="inner")
     if not (len(ours) == len(hosp) == len(ranking)):
@@ -249,7 +257,7 @@ def main(argv: list[str]) -> int:
         "top10_by_score": sorted(top10),
     }
 
-    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
     text = json.dumps(results, indent=2, default=str)
     out_json.write_text(text)
     print(text)
@@ -257,4 +265,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())

@@ -18,6 +18,7 @@ Usage: python scripts/validation/internal_reproduction.py <runs dir> [<out json>
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -126,9 +127,22 @@ def pattern(run: Path) -> dict:
     }
 
 
-def main(argv: list[str]) -> int:
-    runs = Path(argv[1])
-    out = Path(argv[2]) if len(argv) > 2 else None
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Reproduce three delivered numbers from the run's own staged inputs, with no model."
+        )
+    )
+    parser.add_argument("runs_dir", help="Directory containing the run subdirectories to check")
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="Directory to write internal_reproduction.json into (default: runs_dir)",
+    )
+    args = parser.parse_args()
+
+    runs = Path(args.runs_dir)
+    output_dir = Path(args.out) if args.out else runs
     results = {}
     for name, fn in (
         ("quantity-loss-share", loss_share),
@@ -142,10 +156,10 @@ def main(argv: list[str]) -> int:
             results[name] = {"error": f"{type(exc).__name__}: {exc}"}
     text = json.dumps(results, indent=2)
     print(text)
-    if out is not None:
-        out.write_text(text)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "internal_reproduction.json").write_text(text)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())

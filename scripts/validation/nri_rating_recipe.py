@@ -43,14 +43,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-DEFAULT_INPUT = (
-    "/Users/mustafasameen/UF Dropbox/Mustafa Sameen/projects/oasis2026/runs/final/"
-    "rank-flood-tract/workspace/nri.parquet"
-)
-DEFAULT_OUTPUT_DIR = (
-    "/Users/mustafasameen/UF Dropbox/Mustafa Sameen/projects/oasis2026/runs/validation"
-)
-
 RATING_ORDER = [
     "Very Low",
     "Relatively Low",
@@ -176,14 +168,19 @@ def build_detail_frame(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", default=DEFAULT_INPUT, help="Path to nri.parquet")
+    parser = argparse.ArgumentParser(
+        description="Check FEMA National Risk Index tract Ratings against the published Score->Rating recipe."
+    )
+    parser.add_argument("run_dir", help="Run directory containing workspace/nri.parquet")
     parser.add_argument(
-        "--output-dir", default=DEFAULT_OUTPUT_DIR, help="Directory to write results into"
+        "--out", default=None, help="Directory to write results into (default: run_dir)"
     )
     args = parser.parse_args()
 
-    df = pd.read_parquet(args.input)
+    run_dir = Path(args.run_dir)
+    output_dir = Path(args.out) if args.out else run_dir
+
+    df = pd.read_parquet(run_dir / "workspace" / "nri.parquet")
 
     results: dict = {
         "source_documentation": {
@@ -222,7 +219,6 @@ def main() -> None:
     for score_col, rating_col, key in KMEANS_MEASURES:
         results["kmeans_rule_measures"][key] = check_kmeans_measure(df, score_col, rating_col)
 
-    output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     json_path = output_dir / "nri_rating_recipe.json"
