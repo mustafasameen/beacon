@@ -31,7 +31,7 @@ is how twelve requests cover ten shapes.
 
 | # | Compared against | Comparison |
 |---|---|---|
-| R1 | FEMA National Risk Index rating recipe, applied to its published scores | Exact match on published ratings |
+| R1 | FEMA National Risk Index rating recipe, applied to its published component scores | Exact match on the published social-vulnerability and resilience ratings; the risk rating is a national clustering and is not recomputed |
 | R1 | CEJST designation rule, applied to its published indicator percentiles | Exact match on the published flag |
 | R2 (flood) | Released per-hospital inundation flags, 682 coastal hospitals, twelve scenarios | Agreement on which facilities are exposed |
 | R2 (earthquake) | No independent reference | Not reference-compared |
