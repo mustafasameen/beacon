@@ -350,6 +350,13 @@ def run_everything(
     finally:
         restore_results(workspace, delivered_state)
 
+    # Into the record, because a sweep that quietly lost its parallelism looks the same as one
+    # that never had it: the same answer, several times the wait, and nothing saying which.
+    manifest.note(
+        f"sweep: {len(sweep.results)} configuration(s) executed "
+        + (f"{sweep.workers_used} at a time" if sweep.workers_used > 1 else "one at a time")
+    )
+
     floor: float | None = None
     detail: dict[str, Any] | None = None
     svi_frame: Any = None

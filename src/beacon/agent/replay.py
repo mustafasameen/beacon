@@ -292,12 +292,33 @@ def _worker_slots(workspace: Workspace, sandbox: ExecutionSandbox, workers: int)
         absolute[name] = entry
     index_json = json.dumps(absolute, indent=2)
 
+    # Everything a worker's directory must look like the real workspace for, beyond the index.
+    # Analysis code is written by a model and does not always go through the helper: it opens
+    # 'tracts.parquet' by name against its working directory, or writes a figure beside it. A
+    # worker holding only the index breaks exactly those lines, and the run then reports every
+    # configuration as failed. The files are linked rather than copied, so this stays free.
+    written_per_run = {
+        "layers.json", "beacon_ws.py", "choices.json", "result.csv", "result_meta.json",
+        "objectives.csv", "run-state.json",
+    }
+    to_link = [
+        entry for entry in sorted(workspace.directory.iterdir())
+        if entry.is_file() and entry.name not in written_per_run
+    ]
+
     root = Path(tempfile.mkdtemp(prefix="beacon-sweep-"))
     with contextlib.ExitStack() as stack:
         slots = []
         for index in range(workers):
             directory = root / f"w{index}"
             directory.mkdir(parents=True, exist_ok=True)
+            for source in to_link:
+                link = directory / source.name
+                if not link.exists():
+                    try:
+                        link.symlink_to(source.resolve())
+                    except OSError:
+                        shutil.copy2(source, link)
             (directory / "layers.json").write_text(index_json)
             worker_sandbox = stack.enter_context(ExecutionSandbox(
                 timeout=sandbox.timeout,

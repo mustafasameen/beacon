@@ -425,3 +425,39 @@ def test_a_sweep_that_cannot_build_its_workers_still_runs(tmp_path, monkeypatch)
 
     assert swept.workers_used == 1
     assert len(swept.results) == 6 and all(r.ok for r in swept.results)
+
+
+def test_a_worker_can_run_analysis_that_opens_a_staged_file_by_name(tmp_path, monkeypatch):
+    """Would fail by reporting every configuration as failed on a run that works serially.
+
+    The analysis is written by a model and does not always go through the helper: it opens
+    'tracts.parquet' against its working directory. A worker directory holding only the index
+    breaks that line and nothing else, so the sweep comes back with 128 identical failures and
+    no sensitivity analysis. Caught by the end-to-end replay of a real recording.
+    """
+    import geopandas as gpd
+    from shapely.geometry import Point
+
+    from beacon.agent.workspace import Workspace
+
+    monkeypatch.setenv("BEACON_SWEEP_WORKERS", "3")
+    workspace = Workspace(tmp_path / "ws")
+    workspace.stage("tracts", gpd.GeoDataFrame(
+        {"GEOID": ["a", "b", "c"], "v": [1.0, 2.0, 3.0]},
+        geometry=[Point(i, 0) for i in range(3)], crs="EPSG:4326",
+    ), role="boundary", source="test")
+    code = (
+        "import beacon_ws, geopandas\n"
+        "t = geopandas.read_parquet('tracts.parquet')\n"   # by name, not through the helper
+        "w = beacon_ws.choice('w', 1.0)\n"
+        "t['score'] = t['v'] * float(w)\n"
+        "beacon_ws.save_result(t, 'GEOID', 'score', 'a score', 'tracts', geometry_from=None,\n"
+        "    headline='a headline that says something')\n"
+    )
+
+    with ExecutionSandbox(timeout=60, workdir=workspace.directory) as sandbox:
+        swept = sweep(sandbox=sandbox, workspace=workspace, code=code,
+                      choices=[_choice("w", 1.0, [2.0, 3.0])])
+
+    assert swept.workers_used == 3
+    assert [r.ok for r in swept.results] == [True, True, True]
