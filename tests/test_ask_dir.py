@@ -158,3 +158,53 @@ def test_a_post_run_answer_that_differs_is_delivered_not_only_recorded(tmp_path)
     assert list(delivered.sort_values("score", ascending=False)["unit"].head(1)) == ["t5"]
     assert float(delivered.set_index("unit").loc["t3", "score"]) == 0.0  # below the person's cut now
     assert _delivery_notes(run) and "cut = 5.5" in _delivery_notes(run)[0]
+
+
+def test_a_post_run_answer_the_code_never_reads_is_reported_as_changing_nothing(tmp_path):
+    """Would fail by recording the person's choice over an answer computed without it.
+
+    Observed live: a person chose a percentile cutoff after the run, the analysis was
+    recomputed under it, and the delivered number was the agent's own to the last digit,
+    because the code read the choice into a variable it never used.
+    """
+    from types import SimpleNamespace
+
+    import geopandas as gpd
+    import pandas as pd
+    from shapely.geometry import Point
+
+    from beacon.agent.orchestrate import _delivery_notes, redeliver_under
+    from beacon.agent.workspace import Workspace
+    from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+
+    workspace = Workspace(tmp_path)
+    frame = gpd.GeoDataFrame(
+        {"GEOID": [f"t{i}" for i in range(6)], "x": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]},
+        geometry=[Point(i, 0) for i in range(6)], crs="EPSG:4326",
+    )
+    workspace.stage("tracts", frame, role="boundary", source="tigerweb")
+    code = (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "cut = beacon_ws.choice('cut', 3.5)\n"
+        "t['score'] = (t['x'] >= 3.5).astype(float) * t['x']\n"
+        "beacon_ws.save_result(t, 'GEOID', 'score', 'units above the cut', 'tracts', geometry_from=None,\n"
+        "    headline='a headline that says something')\n"
+    )
+    manifest = Manifest(prompt="which tracts")
+    manifest.choices.append(Choice(stage="analyst", name="cut", taken=5.5, alternatives=[3.5],
+                                   kind=ChoiceKind.VALUE, settled_by=Settlement.HUMAN,
+                                   rationale="a person moved it"))
+    agent_ranking = pd.DataFrame({"unit": ["t5", "t4", "t3", "t2", "t1", "t0"],
+                                  "score": [6.0, 5.0, 4.0, 0.0, 0.0, 0.0]})
+    run = SimpleNamespace(
+        manifest=manifest, workspace=workspace, analysis_code=code,
+        analyst=SimpleNamespace(ranking=agent_ranking, result_meta={"headline": "h"}),
+    )
+
+    outcome = redeliver_under(run, tmp_path, {"cut": 5.5})
+
+    assert outcome["ok"] is True
+    assert outcome.get("unchanged") is True
+    assert "nothing changed" in _delivery_notes(run)[0]
+    assert "does not act on these choices" in _delivery_notes(run)[0]

@@ -1096,6 +1096,12 @@ def redeliver_under(run: FullRun, workdir: str | Path, overridden: dict[str, Any
     assignment = {choice.name: choice.taken for choice in run.manifest.choices}
     names = ", ".join(f"{name} = {value!r}" for name, value in overridden.items())
     outcome: dict[str, Any] = {"overridden": dict(overridden), "ok": False}
+    # What the agent delivered, kept to compare against: a recomputation that reproduces it
+    # exactly means the code never read the choice the person answered, and a record saying
+    # the person chose otherwise would then describe an answer nobody computed.
+    before_ranking = _ranking_signature(getattr(run.analyst, "ranking", None))
+    meta_before = getattr(run.analyst, "result_meta", None)
+    before_value = meta_before.get("value") if isinstance(meta_before, dict) else None
     try:
         with ExecutionSandbox(timeout=300, workdir=workdir) as sandbox:
             result = replay_once(
@@ -1115,16 +1121,53 @@ def redeliver_under(run: FullRun, workdir: str | Path, overridden: dict[str, Any
         )
         outcome["stderr"] = result.stderr[-300:]
         return outcome
+    unchanged = _ranking_signature(result.ranking) == before_ranking and (
+        result.value is None or before_value is None or _same_number(result.value, before_value)
+    )
     run.analyst.ranking = result.ranking
     if result.value is not None:
         run.analyst.result_meta["value"] = result.value
-    run.manifest.note(
-        f"delivered: recomputed under the person's answers ({names}). The narrative the agent "
-        "wrote describes its own configuration; the ranking, number, map and files are the "
-        "configuration the person chose."
-    )
+    if unchanged:
+        run.manifest.note(
+            f"delivered: recomputed under the person's answers ({names}) and nothing changed: "
+            "the analysis computed the same result under them, so its code does not act on "
+            "these choices. The choice on record is the person's; the answer delivered is the "
+            "agent's own."
+        )
+        outcome["unchanged"] = True
+    else:
+        run.manifest.note(
+            f"delivered: recomputed under the person's answers ({names}). The narrative the "
+            "agent wrote describes its own configuration; the ranking, number, map and files "
+            "are the configuration the person chose."
+        )
     outcome["ok"] = True
     return outcome
+
+
+def _ranking_signature(frame: Any) -> Any:
+    """What a delivered ranking is, for an equality test: every unit with its score."""
+    if frame is None:
+        return None
+    try:
+        columns = list(frame.columns)
+        unit = "unit" if "unit" in columns else columns[0]
+        score = "score" if "score" in columns else columns[1]
+        rows = sorted(
+            (str(u), round(float(v), 9) if v == v else None)
+            for u, v in zip(frame[unit], frame[score])
+        )
+        return tuple(rows)
+    except Exception:  # noqa: BLE001 -- an unreadable frame compares as changed
+        return object()
+
+
+def _same_number(a: Any, b: Any) -> bool:
+    try:
+        a, b = float(a), float(b)
+    except (TypeError, ValueError):
+        return a == b
+    return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
 
 
 def _delivery_notes(run: FullRun) -> list[str]:
