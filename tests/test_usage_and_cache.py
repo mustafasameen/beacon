@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from beacon.agent import runtime as runtime_module
-from beacon.agent.runtime import AgentRuntime, _cacheable, _usage_of
+from beacon.agent.runtime import AgentRuntime, _cacheable, _mark_last_message, _usage_of
 from beacon.agent.runlog import events_for
 from beacon.agent.tools import ToolSpec
 
@@ -130,3 +130,25 @@ def test_the_transcript_carries_per_call_usage_and_a_total():
     assert [e["call"] for e in usage_events] == [0, 1]
     assert events[0]["usage_total"] == {"input_tokens": 400, "output_tokens": 15}
     assert events[0]["model_calls"] == 2
+
+
+def test_the_conversation_so_far_is_marked_cacheable_without_touching_the_record():
+    """Each request marks the last block of the last message, so the next turn reads the whole
+    conversation at the cached rate. The run's own message list must come back unmarked: it is
+    the record, and a marker in it would be resent as content."""
+    messages = [
+        {"role": "user", "content": "rank the tracts"},
+        {"role": "assistant", "content": [{"type": "text", "text": "fetching"}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+    ]
+    before = [dict(m) for m in messages]
+
+    marked = _mark_last_message(messages)
+
+    assert marked[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert marked[-1]["content"][-1]["type"] == "tool_result"
+    assert "cache_control" not in str(marked[:-1])
+    assert messages == before and "cache_control" not in str(messages)
+    assert _mark_last_message([{"role": "user", "content": "hi"}])[0]["content"] == [
+        {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
+    ]

@@ -116,6 +116,33 @@ def _cacheable(system: Any, api_tools: list[dict[str, Any]]) -> tuple[Any, list[
     return system_out, tools_out
 
 
+def _mark_last_message(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Mark the end of the conversation so far as a cache prefix too.
+
+    The system prompt and the tools are a fixed prefix; the conversation is a growing one, and
+    by the twentieth turn it is most of what each request sends. The API caches up to the
+    marked block and looks back from there for a prefix it already holds, so marking the last
+    block of the last message each turn lets every turn read the previous turn's whole
+    conversation at the cached rate. The first live run through the gateway read a quarter of
+    its input from cache with only the fixed prefix marked; the rest was the conversation,
+    resent in full forty-five times.
+
+    Returns a shallow copy; the caller's list, which is the run's own record, is not touched.
+    """
+    if not messages:
+        return messages
+    marker = {"type": "ephemeral"}
+    last = messages[-1]
+    content = last.get("content")
+    if isinstance(content, str):
+        marked_content: Any = [{"type": "text", "text": content, "cache_control": marker}]
+    elif isinstance(content, list) and content and isinstance(content[-1], dict):
+        marked_content = [*content[:-1], {**content[-1], "cache_control": marker}]
+    else:
+        return messages
+    return [*messages[:-1], {**last, "content": marked_content}]
+
+
 #: Fragments that identify a 400 as being about these parameters rather than about anything
 #: else in the request. Matched case-insensitively against the endpoint's own message.
 _THINKING_COMPLAINTS = ("thinking", "output_config", "effort")
@@ -556,7 +583,9 @@ class AgentRuntime:
                 "max_tokens": self.max_tokens,
                 "system": sys_block,
                 **_model_extras(self.model, self.effort),
-                "messages": messages,
+                "messages": (
+                    messages if self.model in _REJECTS_CACHE else _mark_last_message(messages)
+                ),
             }
             if tool_list:
                 kwargs["tools"] = tool_list
