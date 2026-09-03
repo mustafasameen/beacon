@@ -208,3 +208,18 @@ def test_a_post_run_answer_the_code_never_reads_is_reported_as_changing_nothing(
     assert outcome.get("unchanged") is True
     assert "nothing changed" in _delivery_notes(run)[0]
     assert "does not act on these choices" in _delivery_notes(run)[0]
+
+
+def test_the_same_ranking_under_the_agent_column_names_counts_as_unchanged():
+    """Would fail by calling a recomputation a change because the columns were spelt differently."""
+    import pandas as pd
+
+    from beacon.agent.orchestrate import _ranking_signature
+
+    agent = pd.DataFrame({"GEOID": ["a", "b"], "loss": [9.0, 1.0], "priority_score": [0.5, 0.25]})
+    replay = pd.DataFrame({"unit": ["b", "a"], "score": [0.25, 0.5]})
+    meta = {"unit_column": "unit", "score_column": "score",
+            "source_unit_column": "GEOID", "source_score_column": "priority_score"}
+
+    assert _ranking_signature(agent, meta) == _ranking_signature(replay, meta)
+    assert _ranking_signature(agent, {}) != _ranking_signature(replay, {})

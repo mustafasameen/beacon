@@ -1099,9 +1099,10 @@ def redeliver_under(run: FullRun, workdir: str | Path, overridden: dict[str, Any
     # What the agent delivered, kept to compare against: a recomputation that reproduces it
     # exactly means the code never read the choice the person answered, and a record saying
     # the person chose otherwise would then describe an answer nobody computed.
-    before_ranking = _ranking_signature(getattr(run.analyst, "ranking", None))
     meta_before = getattr(run.analyst, "result_meta", None)
-    before_value = meta_before.get("value") if isinstance(meta_before, dict) else None
+    meta_before = meta_before if isinstance(meta_before, dict) else {}
+    before_ranking = _ranking_signature(getattr(run.analyst, "ranking", None), meta_before)
+    before_value = meta_before.get("value")
     try:
         with ExecutionSandbox(timeout=300, workdir=workdir) as sandbox:
             result = replay_once(
@@ -1121,7 +1122,7 @@ def redeliver_under(run: FullRun, workdir: str | Path, overridden: dict[str, Any
         )
         outcome["stderr"] = result.stderr[-300:]
         return outcome
-    unchanged = _ranking_signature(result.ranking) == before_ranking and (
+    unchanged = _ranking_signature(result.ranking, meta_before) == before_ranking and (
         result.value is None or before_value is None or _same_number(result.value, before_value)
     )
     run.analyst.ranking = result.ranking
@@ -1145,14 +1146,22 @@ def redeliver_under(run: FullRun, workdir: str | Path, overridden: dict[str, Any
     return outcome
 
 
-def _ranking_signature(frame: Any) -> Any:
-    """What a delivered ranking is, for an equality test: every unit with its score."""
+def _ranking_signature(frame: Any, meta: dict[str, Any] | None = None) -> Any:
+    """What a delivered ranking is, for an equality test: every unit with its score.
+
+    The agent's frame carries the columns it named in the result description; a replay's
+    carries ``unit`` and ``score``. Both are read through the description, so the same
+    ranking under two spellings compares as the same.
+    """
     if frame is None:
         return None
+    meta = meta or {}
     try:
         columns = list(frame.columns)
-        unit = "unit" if "unit" in columns else columns[0]
-        score = "score" if "score" in columns else columns[1]
+        candidates_unit = ["unit", meta.get("source_unit_column"), meta.get("unit_column")]
+        candidates_score = ["score", meta.get("source_score_column"), meta.get("score_column")]
+        unit = next((c for c in candidates_unit if c in columns), columns[0])
+        score = next((c for c in candidates_score if c in columns), columns[1])
         rows = sorted(
             (str(u), round(float(v), 9) if v == v else None)
             for u, v in zip(frame[unit], frame[score])
