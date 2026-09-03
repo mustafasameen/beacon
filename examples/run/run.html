@@ -1,0 +1,340 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>run</title>
+<style>
+:root {
+  --ink: #17181c; --muted: #5b6070; --rule: #dcdfe6; --ground: #ffffff;
+  --panel: #f6f7f9; --accent: #7a1120; --hold: #b3261e; --release: #1f6b3a;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink);
+  font: 16px/1.65 "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; }
+main { max-width: 46rem; margin: 0 auto; padding: 3rem 1.5rem 6rem; }
+h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 .3rem; letter-spacing: -.01em; }
+h2 { font-size: 1.25rem; margin: 2.6rem 0 .8rem; padding-top: 1.4rem;
+  border-top: 1px solid var(--rule); letter-spacing: -.005em; }
+h3 { font-size: 1.02rem; margin: 1.8rem 0 .5rem; }
+p, li { color: var(--ink); }
+code, pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .86em; }
+code { background: var(--panel); padding: .1em .35em; border-radius: 3px; }
+table { border-collapse: collapse; width: 100%; margin: 1.1rem 0; font-size: .88rem;
+  font-variant-numeric: tabular-nums; display: block; overflow-x: auto; }
+th, td { text-align: left; padding: .45rem .7rem; border-bottom: 1px solid var(--rule);
+  vertical-align: top; }
+th { font-weight: 600; font-size: .78rem; text-transform: uppercase;
+  letter-spacing: .06em; color: var(--muted); }
+tr:last-child td { border-bottom: none; }
+img { max-width: 100%; height: auto; display: block; margin: 1.4rem auto;
+  border: 1px solid var(--rule); border-radius: 4px; }
+blockquote { margin: 1.2rem 0; padding: .6rem 1rem; border-left: 3px solid var(--accent);
+  background: var(--panel); color: var(--muted); }
+.banner { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .82rem;
+  letter-spacing: .04em; text-transform: uppercase; font-weight: 600;
+  padding: .55rem .9rem; border-radius: 4px; display: inline-block; margin-bottom: 1.2rem; }
+.hold { background: #fdecea; color: var(--hold); border: 1px solid #f5c2bd; }
+.release { background: #eaf5ee; color: var(--release); border: 1px solid #bfe0cb; }
+.request { font-size: 1.05rem; color: var(--muted); font-style: italic;
+  margin: 0 0 1.6rem; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  gap: .1rem 1.4rem; margin: 0 0 2rem; padding: 1rem 0; border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule); font-size: .84rem; }
+.facts div { padding: .25rem 0; }
+.facts dt { color: var(--muted); font-size: .72rem; text-transform: uppercase;
+  letter-spacing: .06em; }
+.facts dd { margin: .1rem 0 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+figure { margin: 2rem 0; }
+figcaption { color: var(--muted); font-size: .82rem; text-align: center;
+  margin-top: .5rem; font-style: italic; }
+.note { color: var(--muted); font-size: .82rem; margin-top: 3rem;
+  padding-top: 1rem; border-top: 1px solid var(--rule); }
+@media (prefers-color-scheme: dark) {
+  :root { --ink: #e8e9ec; --muted: #9aa0ae; --rule: #2c2f38; --ground: #14151a;
+    --panel: #1c1e25; --accent: #d98b98; --hold: #f2857c; --release: #79c895; }
+  .hold { background: #2a1614; border-color: #4a2320; }
+  .release { background: #12261a; border-color: #234a31; }
+  img { background: #fff; }
+}
+</style>
+<main>
+<h1>Which census tracts in Harris County, Texas are most exposed to flooding, and which of those have the least capacity to recover</h1>
+<p class="request">run</p>
+<span class="banner hold">Hold for expert review</span>
+<dl class="facts"><div><dt>checks run</dt><dd>33</dd></div><div><dt>failed</dt><dd>3</dd></div><div><dt>warnings</dt><dd>6</dd></div><div><dt>noise floor</dt><dd>0.595</dd></div><div><dt>resampling draws</dt><dd>400</dd></div><div><dt>configurations</dt><dd>324</dd></div><div><dt>units ranked</dt><dd>1110</dd></div></dl>
+<h1>BEACON run report</h1>
+<p><strong>Request.</strong> Which census tracts in Harris County, Texas are most exposed to flooding, and which of those have the least capacity to recover?</p>
+<p><strong>What this says.</strong> Identified 1110 census tracts in Harris County with measurable flood exposure and recovery capacity. 111 tracts score in the highest-priority tier, combining substantial Special Flood Hazard Area coverage with the county's highest social vulnerability scores. These neighborhoods face the dual challenge of significant flood risk and limited resources to prepare, evacuate, and rebuild.</p>
+<p><strong>Result.</strong> 1110 census tracts ranked by combined flood exposure and recovery capacity deficit, in 26 agent step(s).</p>
+<h2>Where flood risk meets social vulnerability</h2>
+<p>The highest-ranked tracts sit where FEMA Special Flood Hazard Areas (the 1% annual chance floodplain) overlap with communities scoring in the top tier of social vulnerability. 80 tracts fall into both the top quartile for flood exposure and the top quartile for vulnerability. These are neighborhoods where flooding is both physically likely and socially consequential—where households face barriers including poverty, limited English proficiency, elderly or disabled members, unstable housing, and limited vehicle access.</p>
+<h2>The range across Harris County</h2>
+<p>Flood exposure varies widely: 295 tracts have no SFHA coverage at all, 118 have more than half their area in the floodplain, and 30 are almost entirely within it. Social vulnerability also spans the full range, with SVI scores from 0.000 to 1.000. The top 278 tracts (the highest priority quarter) all combine above-median exposure with above-median vulnerability.</p>
+<h2>What the agent did</h2>
+<ul>
+<li>resolved the region, once</li>
+<li>listed the registered sources, once</li>
+<li>read a source's handbook, 4 times</li>
+<li>fetched a source, 6 times (3 of these returned an error and were retried)</li>
+<li>inspected a staged layer, 4 times</li>
+<li>wrote and ran analysis code, 9 times (2 of these returned an error and were retried)</li>
+<li>recorded a judgement call, 4 times (1 of these returned an error and was retried)</li>
+<li>put a question to a person, 4 times</li>
+<li>declared what the request left open, 2 times</li>
+</ul>
+<h2>Which data it chose, and what it passed over</h2>
+<p>Used: cdc_svi_tract, fema_nfhl_flood_zones, tigerweb_census_tracts.</p>
+<p>Registered and not used: census_acs, cms_hospitals, fema_critical_facilities, fema_nri_tract, nhc_active_storms, nifc_wfigs_fire_perimeters, tigerweb_roads, usgs_3dep_elevation, usgs_3dep_elevation_raster, usgs_earthquake_catalog. Choosing among these is a judgement call like any other, and it is the one the sensitivity analysis below does <strong>not</strong> cover -- varying it means fetching a different dataset for every configuration rather than re-running the same code. A different source here could move the answer by more than anything that was measured.</p>
+<h2>The choices it made, and what each cost</h2>
+<table>
+<thead>
+<tr>
+<th>choice</th>
+<th>taken</th>
+<th>moved the answer</th>
+<th>share of variance</th>
+<th>above the noise floor?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>exposure_metric</td>
+<td>Use the fraction of each tract's area that falls</td>
+<td>0.000</td>
+<td>0.000</td>
+<td>no</td>
+</tr>
+<tr>
+<td>recovery_reading</td>
+<td>inverse_svi_overall</td>
+<td>0.000</td>
+<td>0.000</td>
+<td>no</td>
+</tr>
+<tr>
+<td>blend_weight</td>
+<td>Emphasize recovery capacity deficit more (0.3 ex</td>
+<td>0.246</td>
+<td>0.182</td>
+<td>no</td>
+</tr>
+<tr>
+<td>flood_zone_filter</td>
+<td>Special Flood Hazard Areas only (SFHA_TF='T')</td>
+<td>1.000</td>
+<td>0.909</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>svi_vintage</td>
+<td>CDC SVI 2022 release</td>
+<td>0.000</td>
+<td>0.000</td>
+<td>no</td>
+</tr>
+<tr>
+<td>exposure_weight_recovery_weight</td>
+<td>{'exposure': 0.3, 'recovery': 0.7}</td>
+<td>0.000</td>
+<td>0.000</td>
+<td>no</td>
+</tr>
+</tbody>
+</table>
+<p>Noise floor: <strong>0.5952</strong> (measured for this county).</p>
+<p>An effect below the floor moved the ranking less than resampling the input data
+within its own published margins does.</p>
+<h2>What the weighting decides</h2>
+<p>The analysis balances flood_fraction against recovery_deficit. Of 1110 census tracts with values on both, <strong>10</strong> sit on the non-dominated frontier: no weighting of these objectives can dismiss them in favour of another unit that is better on everything.
+Across every weighting tried, <strong>0</strong> census tracts are selected at all of them and <strong>63</strong> move in or out depending on the balance. The first group is not worth arguing about; the second is what the weighting actually decides.
+The selection changes at 15 point(s) on the curve — crossing weight 0.05, 0.10, 0.15, 0.20, 0.30, 0.40, and 9 more on flood_fraction. Between those points the answer is the same however the slider is set.</p>
+<h2>Who the answer serves</h2>
+<p>How much of each group the priority set leaves out, across the 324 configurations the sweep executed, next to how much that same share moves when only the input data is resampled:</p>
+<table>
+<thead>
+<tr>
+<th>group</th>
+<th>exclusion across choices</th>
+<th>across noise alone</th>
+<th>choices vs noise</th>
+<th>delivered</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>households with no vehicle</td>
+<td>0.950–0.977</td>
+<td>0.953–0.966</td>
+<td>2.1×</td>
+<td>0.976</td>
+</tr>
+<tr>
+<td>residents with a disability</td>
+<td>0.968–0.986</td>
+<td>0.971–0.980</td>
+<td>2.1×</td>
+<td>0.984</td>
+</tr>
+<tr>
+<td>residents 65 and over</td>
+<td>0.979–0.990</td>
+<td>0.980–0.988</td>
+<td>1.4×</td>
+<td>0.988</td>
+</tr>
+<tr>
+<td>limited-English households</td>
+<td>0.965–0.974</td>
+<td>0.953–0.962</td>
+<td>0.9×</td>
+<td>0.973</td>
+</tr>
+<tr>
+<td>residents under 18</td>
+<td>0.977–0.985</td>
+<td>0.975–0.982</td>
+<td>1.2×</td>
+<td>0.985</td>
+</tr>
+<tr>
+<td>minority residents</td>
+<td>0.976–0.983</td>
+<td>0.974–0.979</td>
+<td>1.4×</td>
+<td>0.983</td>
+</tr>
+</tbody>
+</table>
+<p>For 5 of 6 groups the recorded choices move the exclusion further than resampling the data does; the widest gap is residents with a disability, where the choices move it 2.1 times as far as resampling does. How much of these groups the answer reaches was decided by the analysis, not the data.</p>
+<h2>How stable the answer is</h2>
+<p>Across 324 configuration(s) of the agent's own alternatives:</p>
+<ul>
+<li>0 unit(s) were in the priority set under every configuration tried</li>
+<li>49 were in it under some and not others, so their place depends on a choice rather than on the data</li>
+<li>49 appeared at all</li>
+</ul>
+<p>Of the contested ones, 0 came up in at least 90% of configurations and 31 in at least half. <strong>These are counts over the configurations that were run, not probabilities.</strong> Reading them as likelihoods would assume every configuration is equally likely to be the right one and that they are interchangeable, which is not something this run establishes -- the alternatives were proposed by the agent, not weighed against each other.</p>
+<h2>What was put to a person, and what they said</h2>
+<p>A person settled 3 choice(s) in this run.</p>
+<ul>
+<li><strong>How should I measure flood exposure for Harris County census tracts?</strong></li>
+<li>they chose <strong>Use the fraction of each tract's area that falls within FEMA flood hazard zones</strong></li>
+<li>over: Use expected annual loss from coastal and riverine flooding (FEMA NRI dollar estimates), Combine both: expected annual loss weighted by the proportion of tract area in flood zones</li>
+<li><strong>this answer changed nothing</strong>: every alternative produced the same priority set, because the analysis code never branched on it. The choice was recorded and not honoured; see the checks below.</li>
+<li><strong>Which aspects of recovery capacity matter most for Harris County tracts facing flood risk?</strong></li>
+<li>they chose <strong>inverse_svi_overall</strong></li>
+<li>over: inverse_svi_resources_access</li>
+<li><strong>this answer changed nothing</strong>: every alternative produced the same priority set, because the analysis code never branched on it. The choice was recorded and not honoured; see the checks below.</li>
+<li><strong>When identifying tracts that are both highly exposed and have low recovery capacity, how should these two factors be weighted?</strong></li>
+<li>they chose <strong>Emphasize recovery capacity deficit more (0.3 exposure, 0.7 recovery capacity deficit)</strong></li>
+<li>over: Equal weight (0.5 exposure, 0.5 recovery capacity deficit), Emphasize exposure more (0.7 exposure, 0.3 recovery capacity deficit)</li>
+</ul>
+<h2>Reliability review</h2>
+<p><strong>HOLD FOR EXPERT REVIEW -- do not release unreviewed</strong></p>
+<p>33 checks ran, 3 failed, 6 raised a warning, 2 could not be evaluated. A human expert should review before this result is used.</p>
+<h3>What the analysis produced</h3>
+<ul>
+<li><strong>1110</strong> census tracts scored by <em>combined flood exposure and recovery capacity deficit</em></li>
+<li>Highest-ranked: 48201422601, 48201423002, 48201433503, 48201530701, 48201240101</li>
+</ul>
+<h3>Verdict by dimension</h3>
+<table>
+<thead>
+<tr>
+<th>Dimension</th>
+<th>Verdict</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>task alignment</td>
+<td>pass</td>
+</tr>
+<tr>
+<td>data validity</td>
+<td>warning</td>
+</tr>
+<tr>
+<td>spatial consistency</td>
+<td>pass</td>
+</tr>
+<tr>
+<td>computational correctness</td>
+<td>warning</td>
+</tr>
+<tr>
+<td>uncertainty</td>
+<td>FAIL</td>
+</tr>
+<tr>
+<td>external evidence</td>
+<td>not checked</td>
+</tr>
+</tbody>
+</table>
+<h3>Uncertainty</h3>
+<p>The measured noise floor is 0.5952; movement smaller than that is indistinguishable from the input data's own margins of error. 1 choice(s) move the priority set by more than that: flood_zone_filter. The answer is one position among several defensible ones.</p>
+<h3>Issues found</h3>
+<p><strong>[FAIL] Value-laden choices were put to a person</strong> (<code>uncertainty.value_choices_defaulted</code>, deterministic, high confidence)</p>
+<ul>
+<li>1 value-laden choice(s) were settled by default, not by a person: exposure_weight_recovery_weight</li>
+<li>Evidence: exposure_weight_recovery_weight={'exposure': 0.3, 'recovery': 0.7}</li>
+<li>Would clear if: Every value-laden choice is answered by a person.</li>
+</ul>
+<p><strong>[FAIL] verify: choice never bound</strong> (<code>verify.choice_never_bound:svi_vintage</code>, deterministic, high confidence)</p>
+<ul>
+<li>choice 'svi_vintage' was recorded and varied across 3 values, and the analysis code never reads it -- there is no beacon_ws.choice('svi_vintage', ...) binding it. Its reported effect of zero measures nothing.</li>
+<li>Would clear if: Bind it in the analysis: svi_vintage = beacon_ws.choice('svi_vintage', <default>), and use the value. A choice the code does not read cannot be varied, so it drops out of the reported uncertainty silently.</li>
+</ul>
+<p><strong>[FAIL] verify: choice never bound</strong> (<code>verify.choice_never_bound:exposure_weight_recovery_weight</code>, deterministic, high confidence)</p>
+<ul>
+<li>choice 'exposure_weight_recovery_weight' was recorded and varied across 3 values, and the analysis code never reads it -- there is no beacon_ws.choice('exposure_weight_recovery_weight', ...) binding it. Its reported effect of zero measures nothing.</li>
+<li>Would clear if: Bind it in the analysis: exposure_weight_recovery_weight = beacon_ws.choice('exposure_weight_recovery_weight', <default>), and use the value. A choice the code does not read cannot be varied, so it drops out of the reported uncertainty silently.</li>
+</ul>
+<p><strong>[warning] critic: units dropped</strong> (<code>critic.units_dropped:svi</code>, deterministic, high confidence)</p>
+<ul>
+<li>layer 'svi' has 1115 row(s) and the analysis delivered 1110 unit(s): 5 unit(s) the layer carries are not in the result</li>
+<li>Would clear if: say which units were left out and why (no data, sentinel values, no geometry), or deliver them with an empty score</li>
+</ul>
+<p><strong>[warning] critic: units dropped</strong> (<code>critic.units_dropped:tracts</code>, deterministic, high confidence)</p>
+<ul>
+<li>layer 'tracts' has 1115 row(s) and the analysis delivered 1110 unit(s): 5 unit(s) the layer carries are not in the result</li>
+<li>Would clear if: say which units were left out and why (no data, sentinel values, no geometry), or deliver them with an empty score</li>
+</ul>
+<p><strong>[warning] critic: sentinel values</strong> (<code>critic.sentinel_values:svi</code>, deterministic, high confidence)</p>
+<ul>
+<li>staged layer 'svi' carries sentinel values (-999, -9999, -99999) in 95 column(s), up to 5 row(s) each: EP_POV150 (5), MP_POV150 (5), EP_UNEMP (3), MP_UNEMP (3) and 91 more; the analysis must mask them wherever these columns are read</li>
+<li>Would clear if: mask the sentinel rows of 'svi' before any of its columns is read</li>
+</ul>
+<p><strong>[warning] critic: sentinel values</strong> (<code>critic.sentinel_values:flood_zones</code>, deterministic, high confidence)</p>
+<ul>
+<li>staged layer 'flood_zones' carries sentinel values (-999, -9999, -99999) in 5 column(s), up to 10802 row(s) each: STATIC_BFE (10226), DEPTH (10771), VELOCITY (10802), BFE_REVERT (10802) and 1 more; the analysis must mask them wherever these columns are read</li>
+<li>Would clear if: mask the sentinel rows of 'flood_zones' before any of its columns is read</li>
+</ul>
+<p><strong>[warning] verify: choice inert</strong> (<code>verify.choice_inert:exposure_metric</code>, deterministic, high confidence)</p>
+<ul>
+<li>choice 'exposure_metric' was varied across 3 values and every one produced an identical answer, with every other choice held at the value the analysis took. This is a one-at-a-time result and does not mean the choice does not matter: check its total effect in the table above, which counts what it does in combination with the others.</li>
+<li>Would clear if: Check that the branches on this choice actually differ. If they do, this is a real robustness finding and worth saying so explicitly -- and if its total effect is large while this says it changed nothing alone, that is the more interesting finding: the choice matters only together with another one, which a one-at-a-time analysis would report as harmless.</li>
+</ul>
+<p><strong>[warning] verify: choice inert</strong> (<code>verify.choice_inert:recovery_reading</code>, deterministic, high confidence)</p>
+<ul>
+<li>choice 'recovery_reading' was varied across 2 values and every one produced an identical answer, with every other choice held at the value the analysis took. This is a one-at-a-time result and does not mean the choice does not matter: check its total effect in the table above, which counts what it does in combination with the others.</li>
+<li>Would clear if: Check that the branches on this choice actually differ. If they do, this is a real robustness finding and worth saying so explicitly -- and if its total effect is large while this says it changed nothing alone, that is the more interesting finding: the choice matters only together with another one, which a one-at-a-time analysis would report as harmless.</li>
+</ul>
+<h3>Decisions for a human expert</h3>
+<p>The system does not act on these. It has no repair loop: it cannot revise the analysis or re-run it, so each item below is a decision a person makes using the analysis output together with this review.</p>
+<ul>
+<li><strong>Choices that move the answer more than noise does</strong> (<code>uncertainty.effects_above_floor</code>) -- Read the answer as one position among several: these choices change it by more than the data's own uncertainty.</li>
+<li><strong>Value-laden choices were put to a person</strong> (<code>uncertainty.value_choices_defaulted</code>) -- Decide these yourself before the result is used. They encode what the analysis is trying to protect, and no measurement settles them.</li>
+<li><strong>The result was compared against published assessments</strong> (<code>external.triangulation</code>) -- If corroboration matters for this decision, check the top-ranked units against a published assessment yourself.</li>
+<li><strong>verify: choice never bound</strong> (<code>verify.choice_never_bound:svi_vintage</code>) -- Bind it in the analysis: svi_vintage = beacon_ws.choice('svi_vintage', <default>), and use the value. A choice the code does not read cannot be varied, so it drops out of the reported uncertainty silently.</li>
+<li><strong>verify: choice never bound</strong> (<code>verify.choice_never_bound:exposure_weight_recovery_weight</code>) -- Bind it in the analysis: exposure_weight_recovery_weight = beacon_ws.choice('exposure_weight_recovery_weight', <default>), and use the value. A choice the code does not read cannot be varied, so it drops out of the reported uncertainty silently.</li>
+</ul>
+<h3>Not checked</h3>
+<ul>
+<li><code>compute.score_within_declared_range</code> -- The result's description states no numeric range for the score.</li>
+<li><code>external.triangulation</code> -- No external corroboration was attempted. Nothing here compares this ranking against FEMA NRI, USGS, NOAA, CDC or state emergency-management assessments.</li>
+</ul>
+<h2>Figures</h2><figure><img src="priority_map.png" alt="priority_map" loading="lazy"><figcaption>The delivered priority set. The colour scale is clipped to the 2nd and 98th percentiles, so one extreme unit cannot flatten the rest.</figcaption></figure><figure><img src="selection_frequency_map.png" alt="selection_frequency_map" loading="lazy"><figcaption>How often each unit is in the priority set across every configuration of the agent's own recorded choices. Counts over what was run, not probabilities.</figcaption></figure><figure><img src="tradeoff_curve.png" alt="tradeoff_curve" loading="lazy"><figcaption>What each weighting of the two objectives buys, at a fixed budget.</figcaption></figure><figure><img src="workspace/distributions.png" alt="distributions" loading="lazy"><figcaption>Drawn by the agent, which chose this figure.</figcaption></figure><figure><img src="workspace/exposure_vulnerability_scatter.png" alt="exposure_vulnerability_scatter" loading="lazy"><figcaption>Drawn by the agent, which chose this figure.</figcaption></figure><figure><img src="workspace/priority_maps.png" alt="priority_maps" loading="lazy"><figcaption>Drawn by the agent, which chose this figure.</figcaption></figure>
+<p class="note">Rendered from the files in <code>run/</code>. Nothing here was
+recomputed: the report, the review, the figures and the numbers are the ones the run
+wrote.</p>
+</main>
