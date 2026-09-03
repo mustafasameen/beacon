@@ -291,7 +291,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     from beacon.agent.workspace import Workspace
     from beacon.sandbox import ExecutionSandbox
 
-    out = Path(args.out) if args.out else Path.cwd() / "beacon-run"
+    # Absolute, so every path the run records -- staged layers, the result, the question
+    # file -- reads the same from the sandbox child, whose working directory is not the
+    # caller's, as from the process that wrote it.
+    out = (Path(args.out) if args.out else Path.cwd() / "beacon-run").resolve()
     out.mkdir(parents=True, exist_ok=True)
     workdir = out / "workspace"
     workdir.mkdir(parents=True, exist_ok=True)
