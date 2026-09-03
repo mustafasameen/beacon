@@ -77,3 +77,36 @@ def test_the_runner_only_re_enters_an_existing_run_when_told_to():
 
     assert 'if out_dir.exists() and not args.resume:' in source
     assert '"--resume", action="store_true"' in source
+
+
+def test_a_unit_layer_wider_than_the_result_is_explained_by_the_region_or_flagged(tmp_path):
+    """A hospitals table staged nationally and cut to a county in the analysis is a filter,
+    not a lost join; the same width with nothing saying which county is unexplained."""
+    import geopandas as gpd
+    import pandas as pd
+    from shapely.geometry import Point
+
+    from beacon.agent.orchestrate import state_from_workspace
+    from beacon.agent.workspace import Workspace
+    from beacon.check import critic
+    from beacon.manifest import Manifest
+
+    workspace = Workspace(tmp_path)
+    national = gpd.GeoDataFrame(
+        {"ID": [f"h{i}" for i in range(8)], "COUNTYFIPS": ["12086"] * 3 + ["12011"] * 5},
+        geometry=[Point(i, i) for i in range(8)], crs="EPSG:4326",
+    )
+    workspace.stage("hospitals", national, role="infrastructure", source="fema")
+    workspace.stage("loss", pd.DataFrame({"TRACTFIPS": ["12086000100", "12086000200"], "EAL": [1.0, 2.0]}),
+                    role="hazard", source="nri")
+    result = pd.DataFrame({"unit": ["h0", "h1", "h2"], "score": [0.9, 0.5, 0.1]})
+
+    explained = state_from_workspace(workspace, result, region_fips="12086")
+    assert explained.layers["hospitals"].alignment == "units-filtered"
+    assert explained.layers["loss"].alignment == "lookup"
+    assert not [f for f in critic.run(Manifest(prompt="p"), explained) if f.code.startswith("layer_row_count")]
+
+    unexplained = state_from_workspace(workspace, result, region_fips=None)
+    assert unexplained.layers["hospitals"].alignment == "units-wider"
+    rows = [f for f in critic.run(Manifest(prompt="p"), unexplained) if f.code.startswith("layer_row_count")]
+    assert len(rows) == 1 and rows[0].severity == "warning" and "check the filter" in rows[0].message

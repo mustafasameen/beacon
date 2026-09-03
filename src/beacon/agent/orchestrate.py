@@ -361,7 +361,7 @@ def run_everything(
 
     plural = str(dict(analyst.result_meta).get("units") or "units").strip()
     try:
-        state = state_from_workspace(workspace, analyst.ranking)
+        state = state_from_workspace(workspace, analyst.ranking, region_fips=_region_fips(manifest))
     except Exception:  # noqa: BLE001 -- the checks run without it, and say what they lacked
         state = None
     verified = verify(
@@ -865,7 +865,41 @@ def _equity_lines(equity: dict[str, Any]) -> list[str]:
     return lines
 
 
-def state_from_workspace(workspace: Any, ranking: Any) -> Any:
+def _region_fips(manifest: Any) -> str | None:
+    """The five-digit county FIPS the run resolved its region to, from the manifest's own note."""
+    for note in getattr(manifest, "notes", None) or []:
+        match = re.search(r"\bfips=(\d{5})\b", str(note))
+        if match:
+            return match.group(1)
+    return None
+
+
+def _rows_in_region(frame: Any, fips: str) -> int | None:
+    """How many rows of ``frame`` carry an identifier inside the county ``fips``, or None.
+
+    Looked for in any column whose values are digit strings that begin with the FIPS: a tract
+    GEOID, an NRI TRACTFIPS, an SVI FIPS, a facility's COUNTYFIPS all qualify. A frame with
+    no such column returns None rather than zero, because "cannot tell" is a different
+    answer from "none".
+    """
+    best: int | None = None
+    for column in getattr(frame, "columns", []):
+        if column == "geometry":
+            continue
+        try:
+            values = frame[column].astype(str)
+            digits = values.str.fullmatch(r"\d{5,}")
+            if not bool(digits.any()):
+                continue
+            count = int(values[digits].str.startswith(fips).sum())
+        except Exception:  # noqa: BLE001
+            continue
+        if best is None or count > best:
+            best = count
+    return best
+
+
+def state_from_workspace(workspace: Any, ranking: Any, region_fips: str | None = None) -> Any:
     """What the critic's data checks read: the delivered units and every staged layer.
 
     The critic's sentinel, range, row-count and coordinate-system checks take a
@@ -915,6 +949,39 @@ def state_from_workspace(workspace: Any, ranking: Any) -> Any:
                 epsg = layer_epsg
                 break
     units = ranking
+    # Which staged layer the result's units come from: the one whose identifiers are the
+    # ranking's own. Every other layer is a lookup the analysis read values from, and a row
+    # count that differs from the units is what a lookup looks like, not a failed join.
+    aligned: dict[str, str] = {}
+    try:
+        if ranking is not None and "unit" in getattr(ranking, "columns", []):
+            wanted_ids = set(ranking["unit"].astype(str))
+            best_name, best_overlap = None, 0
+            for name, (frame, kind, layer_epsg, role, source) in layers.items():
+                for candidate in frame.columns:
+                    if candidate == "geometry":
+                        continue
+                    try:
+                        overlap = len(wanted_ids & set(frame[candidate].astype(str)))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if overlap > best_overlap:
+                        best_overlap, best_name = overlap, name
+            if best_name is not None and best_overlap >= max(1, len(wanted_ids) // 2):
+                aligned = {name: ("units" if name == best_name else "lookup") for name in layers}
+                unit_frame = layers[best_name][0]
+                if len(unit_frame) > len(wanted_ids) * 1.1:
+                    # Wider than the result. If the county explains it -- the rows inside the
+                    # region are about the result's size -- the analysis filtered a wider
+                    # layer, which is a scope decision, not a loss. If nothing in the layer
+                    # says which county its rows are in, the width is unexplained.
+                    in_region = _rows_in_region(unit_frame, region_fips) if region_fips else None
+                    if in_region is not None and abs(in_region - len(wanted_ids)) <= 0.1 * max(1, in_region):
+                        aligned[best_name] = "units-filtered"
+                    else:
+                        aligned[best_name] = "units-wider"
+    except Exception:  # noqa: BLE001
+        aligned = {}
     try:
         if boundary is not None and ranking is not None and "unit" in getattr(ranking, "columns", []):
             # The boundary column that identifies the units is the one whose values are the
@@ -952,6 +1019,7 @@ def state_from_workspace(workspace: Any, ranking: Any) -> Any:
             # A plain table has no coordinate system to disagree with the units' one.
             epsg=int(layer_epsg if layer_epsg is not None else (epsg or 0)),
             source=source,
+            alignment=aligned.get(name),
         )
     # No coordinate system is claimed for the units. The frame here is the boundary layer as
     # fetched, which is always geographic, and coordinate discipline for the agent's own
@@ -983,7 +1051,7 @@ def review_of(run: FullRun, extra_findings: list | None = None):
     except Exception:  # noqa: BLE001 -- same reasoning
         layers = {}
     try:
-        state = state_from_workspace(run.workspace, ranking)
+        state = state_from_workspace(run.workspace, ranking, region_fips=_region_fips(run.manifest))
     except Exception:  # noqa: BLE001 -- same reasoning
         state = None
 

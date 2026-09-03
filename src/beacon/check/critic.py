@@ -371,16 +371,28 @@ def _check_row_counts(state: State) -> list[Finding]:
     for layer in state.layers.values():
         if layer.kind != "vector":
             continue
+        alignment = getattr(layer, "alignment", None)
+        if alignment in ("lookup", "units-filtered"):
+            # A lookup is read for its values by identifier, not joined by position, and a
+            # unit layer the county explains was staged wider than the request and cut to
+            # it in the analysis. Neither is a join that paired the wrong rows.
+            continue
         row_count = len(layer.data)
         if row_count == unit_count:
             continue
+        # A unit layer wider than the result for a reason the record cannot supply is a
+        # filter to read, not a lost unit; it is said so. A layer whose alignment nobody
+        # established keeps the strict reading.
+        unexplained_width = alignment == "units-wider"
         findings.append(
             Finding(
-                severity="blocking",
+                severity="warning" if unexplained_width else "blocking",
                 stage=STAGE,
                 message=(
                     f"layer '{layer.name}' has {row_count} row(s), "
                     f"the analysis has {unit_count} unit(s)"
+                    + ("; the analysis filtered it and the record does not say by what, so "
+                       "check the filter" if unexplained_width else "")
                 ),
                 remedy=(
                     f"reduce '{layer.name}' onto the analysis units (zonal statistic, join, "

@@ -860,6 +860,7 @@ def _check_data_validity(
     result_meta: dict[str, Any],
     ranking: Any,
     layers: dict[str, Any] | None,
+    state: Any = None,
 ) -> list[Check]:
     checks: list[Check] = []
 
@@ -936,9 +937,38 @@ def _check_data_validity(
     # Join preservation. The largest staged layer is the population of units the analysis had
     # available; the result should not silently hold fewer. This is the deterministic form of
     # "were all units preserved after the join".
-    staged = _largest_layer_rows(layers)
+    staged, alignment = _unit_layer(state) if state is not None else (None, None)
+    if staged is None and alignment is None:
+        staged = _largest_layer_rows(layers)
     n = _n_units(ranking)
-    if staged is None or n is None:
+    if alignment == "units-filtered" and staged is not None and n is not None:
+        checks.append(Check(
+            id="data.unit_coverage",
+            dimension="data_validity",
+            title="Units survived the join",
+            verdict="pass",
+            finding=(
+                f"The unit layer was staged with {staged} row(s), wider than the request, and "
+                f"the {n} in the result are the rows inside the resolved county."
+            ),
+            evidence=f"staged={staged}, result={n}, alignment={alignment}",
+        ))
+    elif alignment == "units-wider" and staged is not None and n is not None:
+        checks.append(Check(
+            id="data.unit_coverage",
+            dimension="data_validity",
+            title="Units survived the join",
+            verdict="not_checked",
+            finding=(
+                f"The unit layer was staged with {staged} row(s) and the result has {n}; the "
+                "analysis filtered it and nothing in the layer says which rows belong to the "
+                "region, so a loss cannot be told from a filter here."
+            ),
+            evidence=f"staged={staged}, result={n}, alignment={alignment}",
+            confidence="low",
+            expert_action="Check what the analysis filtered the unit layer by.",
+        ))
+    elif staged is None or n is None:
         checks.append(Check(
             id="data.unit_coverage",
             dimension="data_validity",
@@ -950,6 +980,9 @@ def _check_data_validity(
     else:
         lost = staged - n
         share = lost / staged if staged else 0.0
+        # Half the staged units or more "lost" is not a join that dropped them: it is a layer
+        # staged wider than the request and filtered in the analysis, which this check cannot
+        # tell from a loss and should not call one.
         verdict = "pass" if share <= 0.01 else ("warning" if share <= 0.1 else "fail")
         checks.append(Check(
             id="data.unit_coverage",
@@ -982,6 +1015,18 @@ def _missing_share(ranking: Any, column: Any) -> float | None:
         return float(ranking[column].isna().sum()) / total
     except Exception:  # noqa: BLE001 -- a review must never break a finished run
         return None
+
+
+def _unit_layer(state: Any) -> tuple[int | None, str | None]:
+    """Rows of the staged layer the result's units come from, and how it is aligned."""
+    for layer in (getattr(state, "layers", None) or {}).values():
+        alignment = getattr(layer, "alignment", None)
+        if alignment in ("units", "units-filtered", "units-wider"):
+            try:
+                return int(len(layer.data)), alignment
+            except Exception:  # noqa: BLE001
+                return None, alignment
+    return None, None
 
 
 def _largest_layer_rows(layers: dict[str, Any] | None) -> int | None:
@@ -1642,7 +1687,7 @@ def run(
     layers = _normalise_layers(layers)
     checks: list[Check] = []
     checks += _check_task_alignment(manifest, meta, ranking, layers)
-    checks += _check_data_validity(manifest, meta, ranking, layers)
+    checks += _check_data_validity(manifest, meta, ranking, layers, state=state)
     checks += _check_spatial_consistency(manifest, meta, layers, state)
     checks += _check_computation(meta, ranking, top_k)
     checks += _check_uncertainty(manifest, sensitivity)
