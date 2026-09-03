@@ -113,9 +113,16 @@ beacon sources          # what data sources are registered
 beacon check            # probe every source for liveness
 beacon run "assess flood risk to hospitals in Harris County, Texas"
 beacon run "which census tracts in Sonoma County, California are most exposed to wildfire"
+beacon run "..." --ask-dir DIR   # a person answers through DIR/question.json and answer.json
 beacon failures runs/   # read run transcripts back and report what fails across them
 beacon trace runs/      # check every number in each write-up against the code that ran
 ```
+
+A run with no terminal can still put its questions to a person: with `--ask-dir` every question
+is written to a file and the run waits for the answer beside it, recorded as that person's
+decision. Without it, or with `--defaults`, the agent's own recommendation stands and is
+recorded as a default. `scripts/run_evaluation_set.py` drives one such run per request and
+continues an interrupted one from its checkpoint under `--resume`.
 
 The hazard and the county come from the request. Any US county resolves live against the Census
 Bureau's own boundary tables. There is no hazard-to-source routing table: the agent lists the
