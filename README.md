@@ -116,6 +116,7 @@ beacon run "which census tracts in Sonoma County, California are most exposed to
 beacon run "..." --ask-dir DIR   # a person answers through DIR/question.json and answer.json
 beacon failures runs/   # read run transcripts back and report what fails across them
 beacon trace runs/      # check every number in each write-up against the code that ran
+beacon reverify RUN     # re-run a finished run's measurement half with no model; --write rewrites its review
 ```
 
 A run with no terminal can still put its questions to a person: with `--ask-dir` every question
