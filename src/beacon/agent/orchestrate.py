@@ -956,30 +956,32 @@ def state_from_workspace(workspace: Any, ranking: Any, region_fips: str | None =
     try:
         if ranking is not None and "unit" in getattr(ranking, "columns", []):
             wanted_ids = set(ranking["unit"].astype(str))
-            best_name, best_overlap = None, 0
+            # Every layer that shares the result's identifiers is at the units' resolution;
+            # a boundary table and a loss table can both be, and a dropped unit shows in
+            # whichever of them still carries it. The rest are lookups.
             for name, (frame, kind, layer_epsg, role, source) in layers.items():
+                overlap = 0
                 for candidate in frame.columns:
                     if candidate == "geometry":
                         continue
                     try:
-                        overlap = len(wanted_ids & set(frame[candidate].astype(str)))
+                        overlap = max(overlap, len(wanted_ids & set(frame[candidate].astype(str))))
                     except Exception:  # noqa: BLE001
                         continue
-                    if overlap > best_overlap:
-                        best_overlap, best_name = overlap, name
-            if best_name is not None and best_overlap >= max(1, len(wanted_ids) // 2):
-                aligned = {name: ("units" if name == best_name else "lookup") for name in layers}
-                unit_frame = layers[best_name][0]
-                if len(unit_frame) > len(wanted_ids) * 1.1:
+                if overlap < max(1, len(wanted_ids) // 2):
+                    aligned[name] = "lookup"
+                    continue
+                aligned[name] = "units"
+                if len(frame) > len(wanted_ids) * 1.1:
                     # Wider than the result. If the county explains it -- the rows inside the
                     # region are about the result's size -- the analysis filtered a wider
                     # layer, which is a scope decision, not a loss. If nothing in the layer
                     # says which county its rows are in, the width is unexplained.
-                    in_region = _rows_in_region(unit_frame, region_fips) if region_fips else None
+                    in_region = _rows_in_region(frame, region_fips) if region_fips else None
                     if in_region is not None and abs(in_region - len(wanted_ids)) <= 0.1 * max(1, in_region):
-                        aligned[best_name] = "units-filtered"
+                        aligned[name] = "units-filtered"
                     else:
-                        aligned[best_name] = "units-wider"
+                        aligned[name] = "units-wider"
     except Exception:  # noqa: BLE001
         aligned = {}
     try:

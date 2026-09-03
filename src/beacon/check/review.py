@@ -1019,14 +1019,23 @@ def _missing_share(ranking: Any, column: Any) -> float | None:
 
 def _unit_layer(state: Any) -> tuple[int | None, str | None]:
     """Rows of the staged layer the result's units come from, and how it is aligned."""
+    # Several layers can be at the units' resolution; the one that says most is the plain
+    # "units" layer that is narrowest or widest against the result, so a dropped unit is seen
+    # before a filtered one is explained away.
+    found: list[tuple[int, str]] = []
     for layer in (getattr(state, "layers", None) or {}).values():
         alignment = getattr(layer, "alignment", None)
         if alignment in ("units", "units-filtered", "units-wider"):
             try:
-                return int(len(layer.data)), alignment
+                found.append((int(len(layer.data)), alignment))
             except Exception:  # noqa: BLE001
-                return None, alignment
-    return None, None
+                continue
+    if not found:
+        return None, None
+    plain = [f for f in found if f[1] == "units"]
+    if plain:
+        return max(plain, key=lambda f: f[0])
+    return found[0]
 
 
 def _largest_layer_rows(layers: dict[str, Any] | None) -> int | None:
