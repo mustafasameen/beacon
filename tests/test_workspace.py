@@ -1227,3 +1227,25 @@ def test_the_pattern_report_agrees_with_itself(tmp_path):
     assert result.ok, result.stderr
     selected, touching, pieces = (int(x) for x in result.stdout.split())
     assert (selected, touching, pieces) == (4, 4, 1)
+
+
+def test_an_objective_triple_is_read_by_what_each_item_is(tmp_path):
+    """The documented order is (name, column, direction). What gets written, run after run, is
+    (column, direction, plain words), and a turn spent on that refusal buys nothing: the three
+    items tell themselves apart. Either order must land the same objective."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("tracts", _tracts(), role="boundary", source="tigerweb")
+
+    code = _save_with(
+        "[('svi', 'higher', 'social vulnerability'), ('economic loss', 'eal', 'max')]"
+    )
+    with ExecutionSandbox(timeout=120, workdir=tmp_path) as sandbox:
+        result = sandbox.run(code)
+    assert result.ok, result.stderr
+
+    objectives = workspace.read_objectives()
+    assert set(objectives.columns) == {"unit", "social vulnerability", "economic loss"}
+    declared = {o["name"]: o for o in workspace.result_meta()["objectives"]}
+    assert declared["social vulnerability"]["column"] == "svi"
+    assert declared["social vulnerability"]["direction"] == "max"
+    assert declared["economic loss"]["column"] == "eal"

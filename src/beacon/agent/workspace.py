@@ -764,6 +764,35 @@ def save_number(value, what, headline="__unset__", sections="__unset__"):
 MINIMUM_UNITS_TO_JUDGE_A_FRONTIER = 10
 
 
+_DIRECTION_WORDS = {
+    "max", "maximize", "maximise", "higher", "high", "desc", "descending", "more",
+    "min", "minimize", "minimise", "lower", "low", "asc", "ascending", "less",
+}
+
+
+def _objective_from_triple(entry, frame):
+    """Read a three-item objective by what each item is, not by where it sits.
+
+    The documented order is (name, column, direction), and the order people actually write
+    is (column, direction, plain words): the column first because it is what they just
+    computed, the direction next to it, the label last. Two live runs each spent two turns
+    being refused for that. The three items are distinguishable on their own -- one is a
+    direction word, one is a column of the frame -- so positional reading is kept only for a
+    triple where they are not.
+    """
+    items = list(entry)
+    columns = set(getattr(frame, "columns", []))
+    direction_at = [i for i, x in enumerate(items) if str(x).strip().lower() in _DIRECTION_WORDS]
+    column_at = [i for i, x in enumerate(items) if x in columns]
+    if len(direction_at) == 1 and len(column_at) >= 1:
+        d = direction_at[0]
+        c = next((i for i in column_at if i != d), None)
+        if c is not None:
+            n = next(i for i in range(3) if i not in (d, c))
+            return {"name": items[n], "column": items[c], "direction": items[d]}
+    return {"name": items[0], "column": items[1], "direction": items[2]}
+
+
 def _refuse_if_frontier_is_degenerate(frame, objectives, entry, score_column):
     """Refuse an objective pointing at the score only when it flattens the frontier.
 
@@ -991,9 +1020,7 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
             # write it. Accepted rather than refused: the shape is not in doubt, and the whole
             # cost of refusing is a step spent rewriting something that was already clear.
             if isinstance(entry, (list, tuple)) and len(entry) == 3:
-                entry = {
-                    "name": entry[0], "column": entry[1], "direction": entry[2]
-                }
+                entry = _objective_from_triple(entry, frame)
             if not isinstance(entry, dict):
                 raise ValueError(
                     "each objective is a dict with 'name', 'column' and 'direction', or a "
