@@ -678,3 +678,21 @@ def test_a_score_outside_its_own_declared_range_fails_the_run():
         Manifest(prompt="p"), ranking=ranking, result_meta={**meta, "what": "expected annual loss in dollars"},
     )
     assert next(c for c in undeclared.checks if c.id == "compute.score_within_declared_range").verdict == "not_checked"
+
+
+
+def test_a_quantity_result_has_no_unit_coverage_to_check():
+    """Nine hospitals in the floodplain is one number; the 13,765 flood zones it was counted
+    against are inputs, not units that were lost."""
+    import pandas as pd
+    from beacon.manifest import Manifest
+    from beacon.check import review
+
+    ranking = pd.DataFrame({"unit": ["(the answer)"], "score": [9.0]})
+    meta = {"unit_column": "unit", "score_column": "score", "kind": "number", "what": "hospitals inside the floodplain"}
+    layers = {"flood_zones": {"rows": 13765, "fields": ["FLD_ZONE"], "epsg": 4326, "source": "fema"}}
+
+    assessment = review.run(Manifest(prompt="p"), ranking=ranking, result_meta=meta, layers=layers)
+
+    check = next(c for c in assessment.checks if c.id == "data.unit_coverage")
+    assert check.verdict == "not_checked" and "single quantity" in check.finding

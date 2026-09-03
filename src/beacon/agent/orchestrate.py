@@ -949,6 +949,13 @@ def state_from_workspace(workspace: Any, ranking: Any, region_fips: str | None =
                 epsg = layer_epsg
                 break
     units = ranking
+    try:
+        # A quantity result is one row named "(the answer)"; it is not a unit frame, and
+        # every layer would mismatch it row for row.
+        if ranking is not None and len(ranking) == 1 and str(ranking["unit"].iloc[0]) == "(the answer)":
+            units = None
+    except Exception:  # noqa: BLE001
+        pass
     # Which staged layer the result's units come from: the one whose identifiers are the
     # ranking's own. Every other layer is a lookup the analysis read values from, and a row
     # count that differs from the units is what a lookup looks like, not a failed join.
@@ -985,7 +992,7 @@ def state_from_workspace(workspace: Any, ranking: Any, region_fips: str | None =
     except Exception:  # noqa: BLE001
         aligned = {}
     try:
-        if boundary is not None and ranking is not None and "unit" in getattr(ranking, "columns", []):
+        if units is not None and boundary is not None and ranking is not None and "unit" in getattr(ranking, "columns", []):
             # The boundary column that identifies the units is the one whose values are the
             # ranking's own unit identifiers: no column name is assumed, so a facility, a road
             # segment and a tract all resolve the same way.
