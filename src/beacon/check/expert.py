@@ -226,6 +226,49 @@ def _current_fingerprints(runs_dir: Path) -> dict[str, str]:
     return out
 
 
+#: The three questions asked once per run, about where the system drew its own boundary.
+RUN_QUESTIONS = {
+    "escalated_were_value_laden":
+        "Were the questions it asked genuinely ones no measurement settles?",
+    "should_have_asked":
+        "Should it have asked about something it decided itself?",
+    "would_defend":
+        "Would a domain reader defend the analysis?",
+}
+
+
+def _report_run_judgements(reviewers: dict[str, dict], write: Any) -> None:
+    """What the per-run questions say about the autonomy boundary.
+
+    Separate from the check agreement because it measures a different thing: the checks ask
+    whether the system was right about a run, these ask whether the line between what it
+    settled and what it escalated was drawn in the right place. Nothing inside the system
+    tests that, which is why it is asked of people.
+    """
+    by_question: dict[str, Counter] = defaultdict(Counter)
+    per_run: dict[str, Counter] = defaultdict(Counter)
+    for marks in reviewers.values():
+        for key, m in marks.items():
+            if m.get("kind") != "run_judgement":
+                continue
+            by_question[m.get("question", "")][m.get("verdict", "")] += 1
+            if m.get("question") == "should_have_asked" and m.get("verdict") == "yes":
+                per_run[m.get("run", "")]["missed"] += 1
+    total = sum(sum(c.values()) for c in by_question.values())
+    if not total:
+        return
+    write(f"\nthe autonomy boundary, {total} answer(s) across the runs:")
+    for question, counts in by_question.items():
+        n = sum(counts.values())
+        spread = "  ".join(f"{v} {c}" for v, c in counts.most_common())
+        write(f"  {RUN_QUESTIONS.get(question, question)}")
+        write(f"    n={n}   {spread}")
+    if per_run:
+        write("  runs where a reader said a choice should have been escalated:")
+        for run, counts in sorted(per_run.items(), key=lambda kv: -kv[1]["missed"]):
+            write(f"    {run:30s} {counts['missed']} reader(s)")
+
+
 def report(runs_dir: Path, write: Any = print) -> int:
     """Agreement by failure type, across runs and reviewers.
 
@@ -254,7 +297,7 @@ def report(runs_dir: Path, write: Any = print) -> int:
     for name, marks in reviewers.items():
         for key, m in marks.items():
             verdict = m.get("verdict", "")
-            if verdict not in VERDICTS:
+            if m.get("kind") == "run_judgement" or verdict not in VERDICTS:
                 continue
             if current.get(key) and current[key] != m.get("finding_fingerprint"):
                 stale += 1
@@ -280,6 +323,8 @@ def report(runs_dir: Path, write: Any = print) -> int:
         n = sum(counts.values())
         write(f"  {kind:42s} {n:4d} {counts['agree'] / n:6.0%} "
               f"{counts['disagree'] / n:8.0%} {counts['unsure'] / n:6.0%}")
+
+    _report_run_judgements(reviewers, write)
 
     overlapping = {k: v for k, v in by_key.items() if len(v) > 1}
     write(f"\n{len(overlapping)} check(s) marked by more than one reviewer.")

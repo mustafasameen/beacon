@@ -108,3 +108,32 @@ def test_a_mark_made_against_a_finding_that_has_since_changed_is_set_aside(tmp_p
 
     assert any("1 mark(s) set aside" in line for line in lines)
     assert any(line.startswith("0 mark(s) from") for line in lines)
+
+
+def test_run_judgements_are_reported_apart_from_check_agreement(tmp_path):
+    """Would fail by mixing two instruments into one number.
+
+    The checks ask whether the system was right about a run. The per-run questions ask
+    whether the line between what it settled and what it escalated was drawn in the right
+    place. Averaging them together would answer neither.
+    """
+    _run_dir(tmp_path, "run-a", [_check("critic.units_dropped:svi")])
+    (tmp_path / "expert").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "expert" / "ally.json").write_text(json.dumps({"reviewer": "Ally", "marks": {
+        "run-a/critic.units_dropped:svi": {
+            "run": "run-a", "check_id": "critic.units_dropped:svi",
+            "kind": "critic.units_dropped", "verdict": "agree", "note": "",
+            "finding_fingerprint": expert.fingerprint("something"), "at": "2026-09-03T00:00:00Z"},
+        "run-a#should_have_asked": {
+            "kind": "run_judgement", "run": "run-a", "question": "should_have_asked",
+            "verdict": "yes", "note": "the cutoff", "at": "2026-09-03T00:00:00Z"},
+    }}))
+
+    lines: list[str] = []
+    assert expert.report(tmp_path, write=lines.append) == 0
+    text = "\n".join(lines)
+
+    assert "1 mark(s) from 1 reviewer(s)" in text          # the run judgement is not counted here
+    assert "the autonomy boundary, 1 answer(s)" in text
+    assert "Should it have asked about something it decided itself?" in text
+    assert "run-a" in text.split("should have been escalated")[1]
