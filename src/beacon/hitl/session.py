@@ -17,6 +17,8 @@ manifest says so, plainly, rather than the record looking like a person quietly 
 
 from __future__ import annotations
 
+from beacon.hitl.model import consequence_impacts
+
 import sys
 from typing import Any, Mapping, Sequence, TextIO
 
@@ -45,6 +47,7 @@ def run_hitl(
     consequences: Mapping[str, Consequence] | None = None,
     answers: Mapping[str, Any] | None = None,
     defaults: bool = False,
+    answerer: Any = None,
     commit_first: bool = False,
     interactive: bool | None = None,
     console: Console | None = None,
@@ -72,6 +75,14 @@ def run_hitl(
     ``defaults`` forces every remaining question to accept the agent's recommendation,
     recorded as :attr:`~beacon.manifest.Settlement.DEFAULT`. This is what a ``--defaults``
     CLI flag should set.
+
+    ``answerer`` is a callable taking one question as a plain dict and returning the chosen
+    option, for a caller that has a person to ask but no terminal to ask them on -- a
+    scripted run relaying its questions through files (:mod:`beacon.agent.asking`). It is
+    consulted after ``answers`` and before any prompt. What comes back is matched to the
+    options the way a mid-run ``ask_person`` answer is, and recorded as
+    :attr:`~beacon.manifest.Settlement.HUMAN`; ``None``, or an answer that matches none of
+    them, leaves the recommendation standing as a default and keeps what was said as a note.
 
     ``interactive`` overrides TTY detection. Leave it unset to auto-detect from
     ``input_stream`` (or ``sys.stdin`` if that is not given); a missing TTY then falls
@@ -117,6 +128,29 @@ def run_hitl(
             settlement = Settlement.HUMAN
             console.print(f"  answered: {selected!r}\n")
             _reveal_after_commit(question, recommended, selected, console, revealed=reveal)
+        elif answerer is not None:
+            print_question(
+                question, position, len(ask_decisions), console, reveal_recommendation=reveal
+            )
+            given = _ask_through(answerer, manifest, question, position, len(ask_decisions))
+            resolved = _resolve_loosely(given, question.options)
+            if resolved is not None:
+                selected, settlement = resolved, Settlement.HUMAN
+                console.print(f"  answered: {selected!r}\n")
+                _reveal_after_commit(question, recommended, selected, console, revealed=reveal)
+            else:
+                selected, settlement = recommended, Settlement.DEFAULT
+                defaulted_count += 1
+                said = str(given).strip() if given is not None else ""
+                if said:
+                    manifest.note(
+                        f"hitl: {choice.stage}.{choice.name}: a person answered {said!r}, which "
+                        "is not one of the options offered, so the agent's proposal stands"
+                    )
+                console.print(
+                    f"[{position}/{len(ask_decisions)}] {choice.stage}.{choice.name}: "
+                    f"no usable answer arrived, kept the agent's proposal {recommended!r}"
+                )
         elif is_interactive:
             print_question(
                 question, position, len(ask_decisions), console, reveal_recommendation=reveal
@@ -214,6 +248,52 @@ def _apply_answer(
         f"settled_by={settlement.value}, selected {selected!r}, "
         f"matched={selected == recommended}"
     )
+
+
+def _ask_through(
+    answerer: Any, manifest: Manifest, question: Question, position: int, total: int
+) -> Any:
+    """Put one question to ``answerer`` as a plain payload and return what came back.
+
+    The payload carries what the panel shows: the wording, the options with the
+    recommendation first, why it is being asked, the agent's reasoning, and what each
+    alternative would do to the priority set when that is known. An answerer that raises is
+    treated as nobody having answered, and the failure is kept on the record.
+    """
+    choice = question.choice
+    impacts = consequence_impacts(question)
+    payload = {
+        "stage": choice.stage,
+        "choice": choice.name,
+        "position": position,
+        "total": total,
+        "question": getattr(choice, "question", "")
+        or f'Which alternative should settle "{choice.name}"?',
+        "options": list(question.options),
+        "recommended": question.recommended,
+        "why_asked": question.decision.basis,
+        "kind": question.kind_label,
+        "rationale": getattr(choice, "rationale", ""),
+        "cost": question.cost_text,
+        "consequences": [
+            {"alternative": i.alternative, "enters": i.entering_total, "leaves": i.leaving_total}
+            for i in impacts
+        ]
+        if impacts
+        else None,
+    }
+    try:
+        return answerer(payload)
+    except Exception as exc:  # noqa: BLE001 -- an unreachable person is not a crash
+        manifest.note(f"hitl: could not reach a person for {choice.stage}.{choice.name}: {exc}"[:300])
+        return None
+
+
+def _resolve_loosely(given: Any, options: list[Any]) -> Any | None:
+    """Map an answer onto one of ``options`` by the rules a mid-run answer gets, or None."""
+    from beacon.agent.toolbelt import resolve_answer
+
+    return resolve_answer(given, options)
 
 
 def _match_choice(manifest: Manifest, decision: Decision, used: set[int]) -> Choice:

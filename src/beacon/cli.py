@@ -258,6 +258,25 @@ def cmd_run(args: argparse.Namespace) -> int:
     substituted a hand-built frame so a run could proceed without a model, and the agent has
     no equivalent -- writing the analysis is the thing it does.
     """
+    ask_dir = getattr(args, "ask_dir", None)
+    if ask_dir is not None and args.defaults:
+        print(
+            "run failed: --ask-dir relays every question to a person and --defaults answers "
+            "them all for one; choose one"
+        )
+        return 1
+    answerer = None
+    if ask_dir is not None:
+        from beacon.agent.asking import ANSWER_FILE, QUESTION_FILE, file_answerer
+
+        # Fifteen minutes per question. Long enough for a person who is watching the
+        # directory; short enough that an unattended run still finishes and says so.
+        answerer = file_answerer(ask_dir, timeout=900.0)
+        print(
+            f"questions go to {Path(ask_dir) / QUESTION_FILE}; answer each by writing "
+            f"{ANSWER_FILE} beside it\n"
+        )
+
     if config.api_key() is None:
         print(
             "run failed: ANTHROPIC_API_KEY is not set. This command runs the agent, which writes "
@@ -292,6 +311,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 sandbox=sandbox,
                 manifest=manifest,
                 k=args.top_k,
+                answerer=answerer,
             )
     except Exception as exc:  # noqa: BLE001 -- report every failure, never a raw traceback
         print(f"run failed: {type(exc).__name__}: {exc}")
@@ -334,6 +354,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 sensitivity=run.verified.sensitivity,
                 consequences=run.verified.consequences,
                 defaults=args.defaults,
+                answerer=answerer,
                 commit_first=True,
             )
             if summary.answered_by_human:
@@ -664,6 +685,19 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "accept the agent's recommendation for every escalated choice without asking. "
             "Recorded as a default rather than a human decision, because nobody was asked"
+        ),
+    )
+    p_run.add_argument(
+        "--ask-dir",
+        type=Path,
+        default=None,
+        dest="ask_dir",
+        metavar="DIR",
+        help=(
+            "relay every question to a person through files instead of a terminal: the run "
+            "writes question.json into DIR and waits up to fifteen minutes for answer.json "
+            "beside it. A question nobody answers in time is recorded as a default, exactly "
+            "as under --defaults. Cannot be combined with --defaults"
         ),
     )
     p_run.add_argument(

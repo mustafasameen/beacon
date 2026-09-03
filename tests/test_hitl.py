@@ -754,3 +754,62 @@ def test_a_list_of_questions_is_still_a_list(tmp_path):
     )
 
     assert preflight.open_questions == ["first one", "second one"]
+
+
+# ---------------------------------------------------------------------------------------
+# answering through a callable: a scripted run with a person behind it
+# ---------------------------------------------------------------------------------------
+
+
+def test_an_answerer_settles_the_choice_as_a_human_decision():
+    """A run with no terminal can still put its questions to a person. What comes back is
+    matched the way a typed answer is, and recorded as the person's decision."""
+    choice = _choice(ChoiceKind.VALUE, name="weighting", taken="a", alternatives=["b"])
+    manifest = _manifest_with(choice)
+    console, _ = _console()
+    seen: list[dict] = []
+
+    def answerer(payload):
+        seen.append(payload)
+        return "2"  # the number beside the option, as a person would type it
+
+    summary = run_hitl(manifest, [_ask(choice)], answerer=answerer, console=console)
+
+    assert seen and seen[0]["options"] == ["a", "b"] and seen[0]["recommended"] == "a"
+    assert seen[0]["choice"] == "weighting"
+    assert choice.taken == "b"
+    assert choice.settled_by is Settlement.HUMAN
+    assert summary.records[0].settlement is Settlement.HUMAN
+
+
+def test_an_answerer_that_returns_nothing_leaves_a_default_not_a_human_answer():
+    """Silence is not consent. A question nobody answered in time stays at the agent's
+    proposal and is recorded as a default, so the record says nobody decided it."""
+    choice = _choice(ChoiceKind.VALUE, name="weighting", taken="a", alternatives=["b"])
+    manifest = _manifest_with(choice)
+    console, _ = _console()
+
+    summary = run_hitl(manifest, [_ask(choice)], answerer=lambda payload: None, console=console)
+
+    assert choice.taken == "a"
+    assert choice.settled_by is Settlement.DEFAULT
+    assert summary.defaulted and not summary.answered_by_human
+
+
+def test_an_answer_matching_no_option_is_kept_on_the_record_but_not_applied():
+    """Words that name none of the options cannot be bound to a value. They are kept, so a
+    reader sees what the person wanted, and the choice stays a default."""
+    choice = _choice(
+        ChoiceKind.VALUE, name="weighting", taken="population-weighted",
+        alternatives=["area-weighted"],
+    )
+    manifest = _manifest_with(choice)
+    console, _ = _console()
+
+    run_hitl(
+        manifest, [_ask(choice)],
+        answerer=lambda payload: "neither, weight by exposure", console=console,
+    )
+
+    assert choice.settled_by is Settlement.DEFAULT
+    assert any("neither, weight by exposure" in note for note in manifest.notes)

@@ -11,6 +11,11 @@ fails does not stop the evaluation set; it is reported at the end with the other
 
     python scripts/run_evaluation_set.py --out ../runs/final            # everything, once
     python scripts/run_evaluation_set.py --out ../runs/final --repeat 5 --only rank-flood-tract
+    python scripts/run_evaluation_set.py --out ../runs/final --ask   # a person answers
+
+With `--ask`, each run relays its questions through `question.json` in its own directory and
+waits for `answer.json` beside it; without it the agent's recommendation stands and is
+recorded as a default.
 """
 
 from __future__ import annotations
@@ -27,12 +32,27 @@ REPO = Path(__file__).resolve().parents[1]
 PROMPTS = REPO / "examples" / "evaluation-set" / "prompts.jsonl"
 
 
+def command_for(prompt: str, out_dir: Path, top_k: int, max_steps: int | None, *, ask: bool) -> list[str]:
+    """The `beacon run` invocation for one prompt.
+
+    With ``ask`` the run's questions are relayed through files in its own directory, so the
+    person answering has the run's outputs beside the question; otherwise the agent's own
+    recommendation stands and is recorded as a default.
+    """
+    command = [sys.executable, "-m", "beacon.cli", "run", prompt, "--out", str(out_dir), "--top-k", str(top_k)]
+    command += ["--ask-dir", str(out_dir)] if ask else ["--defaults"]
+    if max_steps:
+        command += ["--max-steps", str(max_steps)]
+    return command
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--out", type=Path, required=True, help="directory to hold one subdirectory per run")
     parser.add_argument("--only", action="append", metavar="ID", help="run only these prompt ids (repeatable)")
     parser.add_argument("--repeat", type=int, default=1, metavar="N", help="repetitions per prompt (default 1); repeats feed the coverage comparison")
     parser.add_argument("--top-k", type=int, default=20, dest="top_k")
+    parser.add_argument("--ask", action="store_true", help="relay each run's questions to a person through question.json in the run directory, instead of recording the agent's recommendation as a default")
     parser.add_argument("--max-steps", type=int, default=None, dest="max_steps")
     args = parser.parse_args(argv)
 
@@ -67,12 +87,7 @@ def main(argv: list[str] | None = None) -> int:
             if out_dir.exists():
                 print(f"skip {name}: {out_dir} already exists")
                 continue
-            command = [
-                sys.executable, "-m", "beacon.cli", "run", row["prompt"],
-                "--defaults", "--out", str(out_dir), "--top-k", str(args.top_k),
-            ]
-            if args.max_steps:
-                command += ["--max-steps", str(args.max_steps)]
+            command = command_for(row["prompt"], out_dir, args.top_k, args.max_steps, ask=args.ask)
             print(f"\n=== {name} ===")
             started = time.time()
             result = subprocess.run(command, env=env, cwd=REPO)
@@ -81,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
                 "exit_code": result.returncode, "seconds": round(time.time() - started, 1),
                 "cache_ttl": env["BEACON_CACHE_TTL"], "git_rev": git_rev,
                 "model": _config.model(),
+                "answered_by": "person" if args.ask else "defaults",
             }, indent=2))
             if result.returncode != 0:
                 failures.append(name)
