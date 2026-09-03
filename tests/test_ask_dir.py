@@ -110,3 +110,51 @@ def test_a_unit_layer_wider_than_the_result_is_explained_by_the_region_or_flagge
     assert unexplained.layers["hospitals"].alignment == "units-wider"
     rows = [f for f in critic.run(Manifest(prompt="p"), unexplained) if f.code.startswith("layer_row_count")]
     assert len(rows) == 1 and rows[0].severity == "warning" and "check the filter" in rows[0].message
+
+
+
+def test_a_post_run_answer_that_differs_is_delivered_not_only_recorded(tmp_path):
+    """The person picks a different threshold after the analysis ran: the ranking delivered
+    is the one computed under that threshold, and the report says whose configuration the
+    narrative describes."""
+    from types import SimpleNamespace
+
+    import geopandas as gpd
+    import pandas as pd
+    from shapely.geometry import Point
+
+    from beacon.agent.orchestrate import _delivery_notes, redeliver_under
+    from beacon.agent.workspace import Workspace
+    from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+
+    workspace = Workspace(tmp_path)
+    frame = gpd.GeoDataFrame(
+        {"GEOID": [f"t{i}" for i in range(6)], "x": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]},
+        geometry=[Point(i, 0) for i in range(6)], crs="EPSG:4326",
+    )
+    workspace.stage("tracts", frame, role="boundary", source="tigerweb")
+    code = (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "cut = beacon_ws.choice('cut', 3.5)\n"
+        "t['score'] = (t['x'] >= cut).astype(float) * t['x']\n"
+        "beacon_ws.save_result(t, 'GEOID', 'score', 'units above the cut', 'tracts', geometry_from=None,\n"
+        "    headline='a headline that says something')\n"
+    )
+    manifest = Manifest(prompt="which tracts")
+    choice = Choice(stage="analyst", name="cut", taken=5.5, alternatives=[3.5], kind=ChoiceKind.VALUE,
+                    settled_by=Settlement.HUMAN, rationale="a person moved it")
+    manifest.choices.append(choice)
+    agent_ranking = pd.DataFrame({"unit": ["t5", "t4", "t3"], "score": [6.0, 5.0, 4.0]})
+    run = SimpleNamespace(
+        manifest=manifest, workspace=workspace, analysis_code=code,
+        analyst=SimpleNamespace(ranking=agent_ranking, result_meta={"headline": "h"}),
+    )
+
+    outcome = redeliver_under(run, tmp_path, {"cut": 5.5})
+
+    assert outcome["ok"] is True
+    delivered = run.analyst.ranking
+    assert list(delivered.sort_values("score", ascending=False)["unit"].head(1)) == ["t5"]
+    assert float(delivered.set_index("unit").loc["t3", "score"]) == 0.0  # below the person's cut now
+    assert _delivery_notes(run) and "cut = 5.5" in _delivery_notes(run)[0]

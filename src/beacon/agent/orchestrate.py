@@ -1076,6 +1076,60 @@ def review_of(run: FullRun, extra_findings: list | None = None):
     )
 
 
+def redeliver_under(run: FullRun, workdir: str | Path, overridden: dict[str, Any]) -> dict[str, Any]:
+    """Re-execute the analysis under the person's post-run answers and deliver that.
+
+    A question answered after the analysis ran changes the record, and until now only the
+    record: the ranking, the number and the map stayed as the agent had computed them under
+    its own value, while the report said the person had chosen otherwise. The replay can
+    execute the same code under any assignment without a model, so it is run once more here
+    under the full current configuration, and what it produces is what gets delivered. The
+    agent's own narrative is left as written and marked as written under its own values.
+
+    ``overridden`` maps the choices a person changed to what they chose. Returns what was
+    done, for the report; a re-execution that fails leaves the agent's delivery in place and
+    says so rather than delivering nothing.
+    """
+    from beacon.agent.replay import replay_once
+
+    assignment = {choice.name: choice.taken for choice in run.manifest.choices}
+    names = ", ".join(f"{name} = {value!r}" for name, value in overridden.items())
+    outcome: dict[str, Any] = {"overridden": dict(overridden), "ok": False}
+    try:
+        with ExecutionSandbox(timeout=300, workdir=workdir) as sandbox:
+            result = replay_once(
+                sandbox=sandbox, workspace=run.workspace, code=run.analysis_code,
+                assignment=assignment,
+            )
+    except Exception as exc:  # noqa: BLE001 -- the agent's delivery stands, and the note says why
+        run.manifest.note(
+            f"delivered: could not be recomputed under the person's answers ({names}): "
+            f"{type(exc).__name__}: {exc}"[:400]
+        )
+        return outcome
+    if not result.ok or result.ranking is None:
+        run.manifest.note(
+            f"delivered: the analysis failed under the person's answers ({names}); the agent's "
+            f"own configuration is delivered instead. {result.stderr[-300:]}"
+        )
+        outcome["stderr"] = result.stderr[-300:]
+        return outcome
+    run.analyst.ranking = result.ranking
+    if result.value is not None:
+        run.analyst.result_meta["value"] = result.value
+    run.manifest.note(
+        f"delivered: recomputed under the person's answers ({names}). The narrative the agent "
+        "wrote describes its own configuration; the ranking, number, map and files are the "
+        "configuration the person chose."
+    )
+    outcome["ok"] = True
+    return outcome
+
+
+def _delivery_notes(run: FullRun) -> list[str]:
+    return [n[len("delivered: "):] for n in run.manifest.notes if str(n).startswith("delivered: ")]
+
+
 def _report(run: FullRun) -> str:
     """A plain-language account of what the agent did and what the grading found."""
     v = run.verified
@@ -1085,12 +1139,16 @@ def _report(run: FullRun) -> str:
         f"**Request.** {run.manifest.prompt}",
         "",
         f"**What this says.** {result_meta_of(run).get('headline', '').strip()}"
+        + (" *(written by the agent under its own configuration; see the delivery note below)*"
+           if _delivery_notes(run) else "")
         if result_meta_of(run).get("headline")
         else "",
         "",
         _result_line(run),
         "",
     ]
+    for note in _delivery_notes(run):
+        lines += [f"**Delivered.** {note}", ""]
 
     # The agent's own account, in the parts it chose, before anything of ours. What a question
     # needs said about its answer is a property of the question, and a fixed set of headings

@@ -366,6 +366,20 @@ def cmd_run(args: argparse.Namespace) -> int:
                     f"\nthe agent's proposal matched the person on "
                     f"{rate:.0%} of the {len(summary.answered_by_human)} question(s) answered"
                 )
+            overridden = {
+                record.choice: record.selected
+                for record in summary.answered_by_human
+                if record.selected != record.recommended
+            }
+            if overridden:
+                # The person chose differently from the agent after the analysis ran. What is
+                # delivered should be what they chose, not a record saying they chose it.
+                from beacon.agent.orchestrate import redeliver_under
+
+                print(f"recomputing the answer under the person's answers: {', '.join(overridden)}")
+                outcome = redeliver_under(run, workdir, overridden)
+                print("  delivered under the person's answers" if outcome.get("ok")
+                      else "  could not be recomputed; the agent's own configuration is delivered and the report says so")
         except Exception as exc:  # noqa: BLE001 - a failed prompt must not lose the run
             print(f"could not run the human-in-the-loop step: {type(exc).__name__}: {exc}")
 
