@@ -155,3 +155,32 @@ def test_an_assistant_turn_survives_the_round_trip_as_structure(tmp_path):
     resumed = checkpoint.load(tmp_path, prompt="rank them", model="a-model")
     assert resumed is not None
     assert resumed.messages[1]["content"][0]["type"] == "text"
+
+
+def test_a_resumed_run_gets_its_answers_and_fetches_back(tmp_path):
+    """The conversation carries what a person answered; the manifest is what grades it. A run
+    continued after a stop must not read as one where nobody was asked and nothing arrived."""
+    from beacon.manifest import Choice, ChoiceKind, Fetch, Manifest, Settlement
+
+    before = Manifest(prompt="rank the tracts")
+    before.fetches.append(Fetch(source="cdc_svi_tract", url="https://x", ok=True, seconds=2.5, n_records=1115))
+    before.choices.append(Choice(
+        stage="analyst", name="exposure_threshold", taken="top 10%", alternatives=["top 20%"],
+        kind=ChoiceKind.VALUE, settled_by=Settlement.HUMAN, rationale="a person chose it",
+    ))
+    before.note("ask_person: exposure_threshold -> 'top 10%' (a person chose this)")
+    checkpoint.save(
+        tmp_path, prompt="rank the tracts", model="m", messages=_messages(),
+        steps=9, tool_calls=14, manifest=before,
+    )
+
+    resumed = checkpoint.load(tmp_path, prompt="rank the tracts", model="m")
+    after = Manifest(prompt="rank the tracts")
+    added = checkpoint.restore_manifest(after, resumed.manifest)
+
+    assert added == 3
+    assert after.fetches[0].source == "cdc_svi_tract" and after.fetches[0].n_records == 1115
+    assert after.choices[0].settled_by is Settlement.HUMAN
+    assert after.choices[0].kind is ChoiceKind.VALUE
+    assert after.notes == before.notes
+    assert checkpoint.restore_manifest(after, resumed.manifest) == 0  # twice adds nothing

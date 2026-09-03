@@ -52,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", action="append", metavar="ID", help="run only these prompt ids (repeatable)")
     parser.add_argument("--repeat", type=int, default=1, metavar="N", help="repetitions per prompt (default 1); repeats feed the coverage comparison")
     parser.add_argument("--top-k", type=int, default=20, dest="top_k")
+    parser.add_argument("--resume", action="store_true", help="re-enter runs whose directory already exists instead of skipping them; a run that stopped mid-way continues from its own checkpoint, with its answers and staged data, and only pays for the steps it has not taken")
     parser.add_argument("--ask", action="store_true", help="relay each run's questions to a person through question.json in the run directory, instead of recording the agent's recommendation as a default")
     parser.add_argument("--max-steps", type=int, default=60, dest="max_steps", help="ceiling on agent loop iterations per run (default 60). A measurement run asks its open questions before any analysis and is refused code that does not read its own choices, so it needs more turns than the CLI default")
     args = parser.parse_args(argv)
@@ -84,9 +85,10 @@ def main(argv: list[str] | None = None) -> int:
         for repeat in range(1, args.repeat + 1):
             name = row["id"] if args.repeat == 1 else f"{row['id']}-r{repeat}"
             out_dir = args.out / name
-            if out_dir.exists():
-                print(f"skip {name}: {out_dir} already exists")
+            if out_dir.exists() and not args.resume:
+                print(f"skip {name}: {out_dir} already exists (pass --resume to continue it)")
                 continue
+            resumed = out_dir.exists()
             command = command_for(row["prompt"], out_dir, args.top_k, args.max_steps, ask=args.ask)
             print(f"\n=== {name} ===")
             started = time.time()
@@ -97,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
                 "cache_ttl": env["BEACON_CACHE_TTL"], "git_rev": git_rev,
                 "model": _config.model(),
                 "answered_by": "person" if args.ask else "defaults",
+                "resumed": resumed,
             }, indent=2))
             if result.returncode != 0:
                 failures.append(name)

@@ -68,3 +68,12 @@ def test_the_run_directory_is_recorded_as_an_absolute_path(tmp_path, monkeypatch
 
     assert captured["workdir"].is_absolute()
     assert captured["workdir"] == (tmp_path / "relative-dir" / "workspace").resolve()
+
+
+def test_the_runner_only_re_enters_an_existing_run_when_told_to():
+    """A finished run must not be overwritten by accident, and a stopped one must not have to
+    start over: the same directory is skipped by default and continued under --resume."""
+    source = (Path(__file__).resolve().parent.parent / "scripts" / "run_evaluation_set.py").read_text()
+
+    assert 'if out_dir.exists() and not args.resume:' in source
+    assert '"--resume", action="store_true"' in source

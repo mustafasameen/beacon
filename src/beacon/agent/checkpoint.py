@@ -49,6 +49,8 @@ class Resumed:
     #: reliably JSON, and the loop does not read the records back -- they are the audit trail.
     #: Reporting the number lets a resumed run say how much of its own history it inherited.
     tool_calls_before: int
+    #: The manifest as it stood at the checkpoint, or None for one written without it.
+    manifest: dict[str, Any] | None = None
 
 
 def save(
@@ -124,10 +126,12 @@ def load(directory: str | Path, *, prompt: str, model: str) -> Resumed | None:
     if not messages:
         return None
 
+    snapshot = state.get("manifest")
     return Resumed(
         messages=messages,
         steps=int(state.get("steps") or 0),
         tool_calls_before=int(state.get("tool_calls") or 0),
+        manifest=snapshot if isinstance(snapshot, dict) else None,
     )
 
 
@@ -137,3 +141,61 @@ def clear(directory: str | Path) -> None:
         (Path(directory) / FILENAME).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def restore_manifest(manifest: Any, snapshot: dict[str, Any]) -> int:
+    """Put a checkpoint's fetches, choices and notes back onto a fresh manifest.
+
+    The conversation resumes with every answer a person gave still in it, but the manifest
+    is what the gate, the review and the report read, and a resumed process starts with an
+    empty one. Without this, a run continued after a stop would grade as if nobody had been
+    asked anything and nothing had been fetched. Records already present are left alone, so
+    restoring twice, or onto a manifest that has moved on, adds nothing twice.
+
+    Returns how many records were added.
+    """
+    import dataclasses
+
+    from beacon.manifest import Choice, ChoiceKind, Fetch, Settlement
+
+    added = 0
+    fetch_fields = {f.name for f in dataclasses.fields(Fetch)}
+    have_fetches = {(f.source, f.url, f.seconds) for f in manifest.fetches}
+    for entry in snapshot.get("fetches") or []:
+        if not isinstance(entry, dict):
+            continue
+        kwargs = {k: v for k, v in entry.items() if k in fetch_fields}
+        try:
+            fetch = Fetch(**kwargs)
+        except TypeError:
+            continue
+        if (fetch.source, fetch.url, fetch.seconds) in have_fetches:
+            continue
+        manifest.fetches.append(fetch)
+        added += 1
+
+    choice_fields = {f.name for f in dataclasses.fields(Choice)}
+    have_choices = {(c.stage, c.name) for c in manifest.choices}
+    for entry in snapshot.get("choices") or []:
+        if not isinstance(entry, dict):
+            continue
+        kwargs = {k: v for k, v in entry.items() if k in choice_fields}
+        try:
+            kwargs["kind"] = ChoiceKind(kwargs.get("kind", "technical"))
+            kwargs["settled_by"] = Settlement(kwargs.get("settled_by", "default"))
+            kwargs["alternatives"] = list(kwargs.get("alternatives") or [])
+            choice = Choice(**kwargs)
+        except (TypeError, ValueError):
+            continue
+        if (choice.stage, choice.name) in have_choices:
+            continue
+        manifest.choices.append(choice)
+        added += 1
+
+    have_notes = set(manifest.notes)
+    for note in snapshot.get("notes") or []:
+        if isinstance(note, str) and note not in have_notes:
+            manifest.notes.append(note)
+            have_notes.add(note)
+            added += 1
+    return added

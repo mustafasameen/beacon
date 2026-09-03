@@ -325,9 +325,11 @@ class AgentRuntime:
     def _done(self) -> None:
         """Drop the checkpoint: the loop returned, so there is nothing left to resume into.
 
-        Called on every return and on none of the exception paths. A process that raises still
-        has its state on disk; one that answered does not need it, and a stale checkpoint would
-        let a later run with the same prompt resume into a finished conversation.
+        Called when the loop answered or was refused, and on none of the exception paths. A
+        process that raises still has its state on disk, and so does one that stopped or hit
+        its step cap, since those are the runs worth continuing; one that answered does not
+        need it, and a stale checkpoint would let a later run with the same prompt resume into
+        a finished conversation.
         """
         if self.state_dir is not None:
             checkpoint.clear(self.state_dir)
@@ -371,6 +373,8 @@ class AgentRuntime:
                 # resumed run gets the rest of the budget, not a fresh one.
                 messages = resumed.messages
                 steps_used = resumed.steps
+                if self.manifest is not None and resumed.manifest:
+                    checkpoint.restore_manifest(self.manifest, resumed.manifest)
                 if self.manifest is not None:
                     self.manifest.note(
                         f"runtime: resumed after {resumed.steps} step(s) and "
@@ -379,7 +383,7 @@ class AgentRuntime:
 
         while steps_used < self.max_steps + min(spent_on_failure, self.recovery_steps):
             if self.should_stop is not None and self.should_stop():
-                self._done()
+                # The checkpoint stays: a stopped run is one somebody may want to continue.
                 return self._result(
                     text="", messages=messages, steps=steps_used, hit_step_cap=False,
                     refused=False, refusal_category=None, tool_calls=tool_calls, stopped=True,
@@ -508,7 +512,9 @@ class AgentRuntime:
                 )
                 + ") before a final turn"
             )
-        self._done()
+        # The checkpoint stays on disk here on purpose. A run that ran out of steps is the one
+        # worth continuing: the same directory with a higher cap resumes it, with every answer a
+        # person gave and every layer it fetched, and pays only for the steps it has not taken.
         return self._result(
             text=_last_assistant_text(messages),
             messages=messages,

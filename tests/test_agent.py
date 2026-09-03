@@ -1040,3 +1040,37 @@ def test_a_repair_that_comes_back_fenced_is_unwrapped_before_it_is_run():
 
     assert repaired == "import beacon_ws\nprint(1)"
     compile(repaired, "<repaired>", "exec")     # the point: it is runnable
+
+
+def test_a_run_that_hits_its_cap_keeps_its_checkpoint_and_resumes_with_its_record(tmp_path) -> None:
+    """Running out of steps is the one stop worth continuing from. The checkpoint must survive
+    it, and the continued run must get back what its manifest recorded, not only its words."""
+    from beacon.agent import checkpoint
+
+    noop = ToolSpec(
+        name="noop", description="Does nothing.", input_schema=permissive_schema(),
+        handler=lambda _: {"ok": True},
+    )
+    always_more = [
+        message(stop_reason="tool_use", content=[tool_use_block(f"t{i}", "noop", {})])
+        for i in range(3)
+    ]
+    first = Manifest(prompt="loop forever")
+    first.note("ask_person: something a person settled")
+    runtime = AgentRuntime(client=FakeClient(always_more), max_steps=3, manifest=first, state_dir=tmp_path)
+    result = runtime.run(system="sys", prompt="loop forever", tools=[noop])
+
+    assert result.hit_step_cap is True
+    assert checkpoint.load(tmp_path, prompt="loop forever", model=runtime.model) is not None
+
+    second = Manifest(prompt="loop forever")
+    continued = AgentRuntime(
+        client=FakeClient([message(stop_reason="end_turn", content=[text_block("done")])]),
+        max_steps=6, manifest=second, state_dir=tmp_path,
+    )
+    outcome = continued.run(system="sys", prompt="loop forever", tools=[noop])
+
+    assert outcome.hit_step_cap is False and outcome.steps >= 2  # inherited; the answer turn is not a step
+    assert "ask_person: something a person settled" in second.notes
+    assert any(note.startswith("runtime: resumed after") for note in second.notes)
+    assert checkpoint.load(tmp_path, prompt="loop forever", model=runtime.model) is None
