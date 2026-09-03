@@ -51,12 +51,21 @@ def loss_share(run: Path) -> dict:
 
 
 def _layer_path(run: Path, source: str) -> Path:
-    """The staged file for ``source``, whatever the run named the layer."""
-    index = json.loads((run / "workspace" / "layers.json").read_text())
-    for spec in index.values():
+    """The staged file for a source, wherever the run now sits.
+
+    The index records the path the run wrote at the time; a run copied or moved since then
+    still has the file beside the index under the same name.
+    """
+    workspace = run / "workspace"
+    index = json.loads((workspace / "layers.json").read_text())
+    for name, spec in index.items():
         if spec.get("source") == source:
-            return Path(spec["path"])
-    raise FileNotFoundError(f"no staged layer from {source} in {run}")
+            recorded = Path(spec["path"])
+            for candidate in (recorded, workspace / recorded, workspace / recorded.name):
+                if candidate.exists():
+                    return candidate
+            return recorded
+    raise FileNotFoundError(f"no staged layer from source {source!r} in {workspace}")
 
 
 def frontier(run: Path) -> dict:
