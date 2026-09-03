@@ -1249,3 +1249,42 @@ def test_an_objective_triple_is_read_by_what_each_item_is(tmp_path):
     assert declared["social vulnerability"]["column"] == "svi"
     assert declared["social vulnerability"]["direction"] == "max"
     assert declared["economic loss"]["column"] == "eal"
+
+
+def test_a_workspace_copied_elsewhere_keeps_its_layers_and_their_records(tmp_path):
+    """Would fail by dropping every layer of a run opened on another machine.
+
+    The index records absolute paths. A shipped or copied run finds its files beside the
+    index under the recorded name, with the role and source the run gave them, rather than
+    rebuilding an index that calls every layer recovered and unknown.
+    """
+    import shutil
+
+    origin = Workspace(tmp_path / "origin")
+    origin.stage("tracts", _tracts(), role="boundary", source="tigerweb_census_tracts")
+    shutil.copytree(tmp_path / "origin", tmp_path / "elsewhere")
+    # The copy still points at the origin; a relocated run's origin is gone.
+    shutil.rmtree(tmp_path / "origin")
+
+    reopened = Workspace(tmp_path / "elsewhere")
+
+    layer = reopened.layers["tracts"]
+    assert layer.path == tmp_path / "elsewhere" / "tracts.parquet"
+    assert (layer.role, layer.source) == ("boundary", "tigerweb_census_tracts")
+    index = json.loads((tmp_path / "elsewhere" / "layers.json").read_text())
+    assert index["tracts"]["path"] == str(tmp_path / "elsewhere" / "tracts.parquet")
+
+
+def test_a_relative_path_in_the_index_is_resolved_beside_it(tmp_path):
+    """Would fail by refusing an index written with paths relative to its own directory."""
+    origin = Workspace(tmp_path / "run")
+    origin.stage("tracts", _tracts(), role="boundary", source="test")
+    index_path = tmp_path / "run" / "layers.json"
+    index = json.loads(index_path.read_text())
+    index["tracts"]["path"] = "tracts.parquet"
+    index_path.write_text(json.dumps(index))
+
+    reopened = Workspace(tmp_path / "run")
+
+    assert reopened.layers["tracts"].path == tmp_path / "run" / "tracts.parquet"
+    assert reopened.layers["tracts"].source == "test"

@@ -1193,7 +1193,16 @@ class Workspace:
         for name, entry in recorded.items():
             path = Path(entry.get("path", ""))
             if not path.exists():
-                continue
+                # A run copied or shipped elsewhere carries the paths of the machine it ran
+                # on. The file is beside the index either way, so it is looked for there,
+                # first by the recorded relative path and then by name, before the layer and
+                # its record are given up on.
+                for candidate in (self.directory / path, self.directory / path.name):
+                    if path.name and candidate.exists():
+                        path = candidate
+                        break
+                else:
+                    continue
             self._layers[name] = StagedLayer(
                 name=name,
                 path=path,
