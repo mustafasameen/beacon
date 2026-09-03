@@ -818,6 +818,40 @@ def _equity_lines(equity: dict[str, Any]) -> list[str]:
     return lines
 
 
+def review_of(run: FullRun, extra_findings: list | None = None):
+    """Assemble the reliability review for a finished run.
+
+    One place builds it so the report, the JSON artefact and anything reading a run afterwards
+    all see the same assessment. Everything it needs is already on ``run``; nothing here
+    re-executes the analysis or calls a model.
+    """
+    from beacon.check import review as review_mod
+
+    meta = dict(result_meta_of(run))
+    ranking = run.analyst.ranking
+    unit_column = meta.get("unit_column") or "unit"
+    top: list[str] = []
+    try:
+        if ranking is not None and unit_column in ranking.columns:
+            top = [str(u) for u in ranking[unit_column].head(run.verified.k)]
+    except Exception:  # noqa: BLE001 -- a review must never be what breaks a finished run
+        top = []
+    try:
+        layers = run.workspace.layers()
+    except Exception:  # noqa: BLE001 -- same reasoning
+        layers = {}
+
+    return review_mod.run(
+        run.manifest,
+        sensitivity=run.verified.sensitivity,
+        ranking=ranking,
+        result_meta=meta,
+        layers=layers,
+        top_k=top,
+        extra_findings=list(extra_findings or []),
+    )
+
+
 def _report(run: FullRun) -> str:
     """A plain-language account of what the agent did and what the grading found."""
     v = run.verified
@@ -1124,7 +1158,6 @@ def _report(run: FullRun) -> str:
     # person settling it. A report that contradicts the record it is drawn from is worse than
     # one that omits the section.
     from beacon.agent.verify import inert_choices
-    from beacon.check import critic
 
     # The critic is re-run so it sees the human's answers (above), but re-running it alone drops
     # the inert-choice findings that verify() adds -- and those are the blocking ones. A wildfire
@@ -1132,17 +1165,8 @@ def _report(run: FullRun) -> str:
     # including the defect: the artifact that reads like an executive summary was the one hiding
     # it. Whatever the report says about checks has to be the whole set, or the summary is a
     # filter rather than a summary.
-    findings = critic.run(run.manifest, sensitivity=v.sensitivity) + inert_choices(
-        run.sweep, run.manifest, run.analysis_code, v.k
-    )
-    if findings:
-        lines += ["", "## Independent checks, after the human step", ""]
-        for finding in findings:
-            lines.append(
-                f"- [{getattr(finding, 'severity', '?')}] {getattr(finding, 'message', finding)}"
-            )
-    else:
-        lines += ["", "## Independent checks, after the human step", "", "No findings."]
+    extra = inert_choices(run.sweep, run.manifest, run.analysis_code, v.k)
+    lines += ["", review_of(run, extra_findings=extra).to_markdown()]
     return "\n".join(lines)
 
 
@@ -1343,6 +1367,26 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
     report_path = directory / "report.md"
     report_path.write_text(_report(run))
     written["report"] = report_path
+
+    # The review is written as its own two artefacts as well as being embedded in the report.
+    # The JSON is what a calibration pass reads: every check carries a stable id and an
+    # ``expert_agrees`` slot, so several people marking the same run produce comparable rows
+    # without anyone hand-transcribing findings out of prose. The markdown is the same
+    # assessment for a person who is not going to open a JSON file.
+    try:
+        from beacon.agent.verify import inert_choices
+
+        assessment = review_of(
+            run, extra_findings=inert_choices(run.sweep, run.manifest, run.analysis_code, run.verified.k)
+        )
+        review_path = directory / "review.json"
+        review_path.write_text(json.dumps(assessment.to_dict(), indent=2, default=str))
+        written["review"] = review_path
+        review_md = directory / "review.md"
+        review_md.write_text(assessment.to_markdown())
+        written["review_md"] = review_md
+    except Exception as exc:  # noqa: BLE001 -- a failed review must not lose a finished run
+        run.manifest.notes.append(f"review: could not be written ({type(exc).__name__}: {exc})")
 
     sweep_rows = []
     for result in run.sweep.results:
