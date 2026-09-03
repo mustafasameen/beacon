@@ -872,7 +872,8 @@ def _check_data_validity(
         finding=(
             f"All {len(manifest.fetches)} fetch attempt(s) that mattered succeeded."
             if not failed else
-            f"{len(failed)} required source(s) never arrived: "
+            f"{len({f.source for f in failed})} required source(s) never arrived "
+            f"({len(failed)} failed fetch(es)): "
             + ", ".join(sorted({f.source for f in failed}))
         ),
         evidence="; ".join(f"{f.source}: {f.error}" for f in failed[:3]),
@@ -1310,6 +1311,7 @@ def _check_computation(result_meta: dict[str, Any], ranking: Any, top_k: list[st
         ))
 
     checks.extend(_check_score_plausibility(score_column, _score_values(ranking, score_column)))
+    checks.extend(_check_declared_range(result_meta, score_column, _score_values(ranking, score_column)))
     return checks
 
 
@@ -1325,6 +1327,78 @@ def _guess_score_column(columns: list[str]) -> str | None:
         if candidate in columns:
             return candidate
     return columns[-1] if columns else None
+
+
+_DECLARED_RANGE = re.compile(
+    r"(?<![\d.])(?P<lo>-?\d+(?:\.\d+)?)\s*(?:-|\u2013|to)\s*(?P<hi>-?\d+(?:\.\d+)?)(?![\d.])"
+)
+
+
+def _declared_range(text: Any) -> tuple[float, float] | None:
+    """The numeric range a result's own description promises, if it states one.
+
+    "priority score (0-1, higher = higher priority)" declares [0, 1]; "share of population
+    (0 to 100)" declares [0, 100]. Only a plain low-to-high pair is read, so a year range or a
+    dollar figure with a hyphen does not get taken for a bound: the pair has to be short
+    numbers with the low one first, which is how a range is written and a date is not.
+    """
+    if not text:
+        return None
+    for match in _DECLARED_RANGE.finditer(str(text)):
+        lo, hi = float(match.group("lo")), float(match.group("hi"))
+        if lo < hi and abs(lo) <= 100 and abs(hi) <= 100 and (hi - lo) <= 100:
+            return lo, hi
+    return None
+
+
+def _check_declared_range(
+    result_meta: dict[str, Any], column: Any, values: list[float] | None
+) -> list[Check]:
+    """A score that leaves the range its description declares is not the score described.
+
+    The case that decided it: a run described its score as "(0-1, higher = higher priority)"
+    and delivered five tracts at -699, because a -999 sentinel in the vulnerability index was
+    never masked and the blend carried it through. Every downstream reader took the column as
+    the index it claimed to be. The description is the analysis's own promise, so holding the
+    numbers to it is deterministic: either they are inside it or they are not.
+    """
+    declared = _declared_range(result_meta.get("what"))
+    clean = [v for v in (values or []) if v is not None and not math.isnan(v) and not math.isinf(v)]
+    if declared is None or not clean:
+        return [Check(
+            id="compute.score_within_declared_range",
+            dimension="computational_correctness",
+            title="The scores stay inside the range their description declares",
+            verdict="not_checked",
+            finding=(
+                "The result's description states no numeric range for the score."
+                if declared is None else "No finite scores were available to this check."
+            ),
+            confidence="low",
+        )]
+    lo, hi = declared
+    outside = [v for v in clean if v < lo or v > hi]
+    return [Check(
+        id="compute.score_within_declared_range",
+        dimension="computational_correctness",
+        title="The scores stay inside the range their description declares",
+        verdict="pass" if not outside else "fail",
+        finding=(
+            f"All {len(clean)} scores in {column!r} lie within the declared {lo:g} to {hi:g}."
+            if not outside else
+            f"{len(outside)} of {len(clean)} scores in {column!r} fall outside the declared "
+            f"{lo:g} to {hi:g} (observed {min(clean):g} to {max(clean):g}). A value no index "
+            "can produce usually means a sentinel or a unit mismatch was carried into the "
+            "score, and every unit ranked near it is misplaced."
+        ),
+        evidence=f"declared=({lo:g}, {hi:g}), observed=({min(clean):g}, {max(clean):g}), outside={len(outside)}",
+        remedy="Mask sentinel values and check units before the score is computed, or describe the score as what it is.",
+        expert_action=(
+            "" if not outside else
+            "Treat the ranking as unreliable until the out-of-range units are explained; do not "
+            "read positions near them."
+        ),
+    )]
 
 
 def _check_score_plausibility(column: Any, values: list[float] | None) -> list[Check]:

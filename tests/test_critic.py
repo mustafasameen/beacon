@@ -590,3 +590,43 @@ def test_a_check_that_fires_twice_in_one_run_names_its_subject() -> None:
         "required_source_missing:fema_nri",
         "required_source_missing:census_acs",
     }
+
+
+
+def test_sentinels_in_a_staged_layer_are_named_by_layer_and_column():
+    """The analysis reads staged inputs, not only the delivered units. A -999 left in an input
+    is what turns into an impossible score downstream, so it is reported where it sits."""
+    import pandas as pd
+    from beacon.contracts import Layer, State
+
+    svi = pd.DataFrame({"FIPS": ["a", "b", "c"], "RPL_THEMES": [0.2, -999.0, 0.7]})
+    state = State(
+        layers={"svi": Layer(name="svi", role="population", data=svi, kind="vector", epsg=4326, source="cdc")},
+        units=None, epsg=4326,
+    )
+
+    from beacon.check import critic as _critic
+
+    findings = _critic.run(Manifest(prompt="p"), state)
+
+    hits = [f for f in findings if f.code == "sentinel_values:svi.RPL_THEMES"]
+    assert len(hits) == 1 and hits[0].severity == "warning"
+    assert "1 sentinel" in hits[0].message
+
+
+
+def test_a_source_that_failed_several_times_is_one_missing_source():
+    """Four attempts at one endpoint are one missing source with four errors behind it,
+    not four missing sources; the record should read the way the run happened."""
+    from beacon.check import critic as _critic
+
+    manifest = Manifest(prompt="p")
+    for i in range(3):
+        manifest.record_fetch(Fetch(source="fema_nfhl_flood_zones", url="https://x", ok=False,
+                                    seconds=1.0, error=f"error {i}"))
+
+    findings = [f for f in _critic.run(manifest) if f.code.startswith("required_source_missing")]
+
+    assert len(findings) == 1
+    assert findings[0].code == "required_source_missing:fema_nfhl_flood_zones"
+    assert "3 failed fetch(es)" in findings[0].message and "error 2" in findings[0].message

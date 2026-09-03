@@ -649,3 +649,32 @@ def test_the_markdown_names_the_recommendation_and_the_expert_decisions():
     assert "HOLD FOR EXPERT REVIEW" in text
     assert "Decisions for a human expert" in text
     assert "no repair loop" in text
+
+
+
+def test_a_score_outside_its_own_declared_range_fails_the_run():
+    """The description is the analysis's promise about its numbers; a -699 in a 0-1 score is
+    the sentinel that one live run carried through, and it holds the run."""
+    import pandas as pd
+    from beacon.manifest import Manifest
+    from beacon.check import review
+
+    ranking = pd.DataFrame({"unit": list("abcde"), "score": [0.9, 0.7, 0.5, 0.1, -699.3]})
+    meta = {"unit_column": "unit", "score_column": "score",
+            "what": "combined priority score (0-1, higher = higher priority)"}
+
+    assessment = review.run(Manifest(prompt="p"), ranking=ranking, result_meta=meta)
+
+    check = next(c for c in assessment.checks if c.id == "compute.score_within_declared_range")
+    assert check.verdict == "fail" and check.basis == "deterministic"
+    assert "1 of 5" in check.finding and assessment.release == "hold_for_expert"
+
+    fine = review.run(
+        Manifest(prompt="p"), ranking=ranking[ranking.score >= 0], result_meta=meta,
+    )
+    assert next(c for c in fine.checks if c.id == "compute.score_within_declared_range").verdict == "pass"
+
+    undeclared = review.run(
+        Manifest(prompt="p"), ranking=ranking, result_meta={**meta, "what": "expected annual loss in dollars"},
+    )
+    assert next(c for c in undeclared.checks if c.id == "compute.score_within_declared_range").verdict == "not_checked"

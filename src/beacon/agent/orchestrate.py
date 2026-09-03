@@ -360,6 +360,10 @@ def run_everything(
         )
 
     plural = str(dict(analyst.result_meta).get("units") or "units").strip()
+    try:
+        state = state_from_workspace(workspace, analyst.ranking)
+    except Exception:  # noqa: BLE001 -- the checks run without it, and say what they lacked
+        state = None
     verified = verify(
         sweep=sweep,
         manifest=manifest,
@@ -368,6 +372,7 @@ def run_everything(
         analysis_code=code,
         ranking=analyst.ranking,
         unit_word=plural,
+        state=state,
     )
 
     # Computed here rather than in write_outputs so an interface can show the curve without
@@ -594,12 +599,27 @@ def _write_map(joined: Any, out: Path, title: str, top_k: int) -> Path | None:
     points = kinds <= {"Point", "MultiPoint"}
     lines = kinds <= {"LineString", "MultiLineString"}
 
+    # The colour scale spans the bulk of the scores, not their extremes. One live run carried
+    # five tracts whose score was a leaked sentinel (-999 turned into -699 by the blend); on a
+    # scale that reached down to them every other tract was the same yellow and the answer was
+    # invisible. The bar still reports the true range in its label, so nothing is hidden.
+    finite_scores = [v for v in joined["score"].tolist() if v == v]
+    limits: dict[str, float] = {}
+    clipped = False
+    if len(finite_scores) >= 20:
+        ordered = sorted(finite_scores)
+        lo, hi = ordered[int(0.02 * (len(ordered) - 1))], ordered[int(0.98 * (len(ordered) - 1))]
+        if hi > lo and (ordered[0] < lo or ordered[-1] > hi):
+            limits = {"vmin": lo, "vmax": hi}
+            clipped = True
+
     fig, ax = plt.subplots(figsize=(8, 8))
     joined.plot(ax=ax, column="score", cmap="viridis",
                 linewidth=0 if points else (1.1 if lines else 0.1),
                 edgecolor="none" if points else "#ffffff",
                 markersize=34 if points else None,
-                missing_kwds={"color": "#e6e6e6", "label": "no ranking"}, legend=True)
+                missing_kwds={"color": "#e6e6e6", "label": "no ranking"}, legend=True,
+                **limits)
     top = joined.nlargest(top_k, "score")
     if points:
         top.plot(ax=ax, facecolor="none", edgecolor="#c1121f", linewidth=1.4, markersize=110)
@@ -607,13 +627,21 @@ def _write_map(joined: Any, out: Path, title: str, top_k: int) -> Path | None:
         # Redrawn thicker in the highlight colour: a line has no interior to outline.
         top.plot(ax=ax, color="#c1121f", linewidth=2.6)
     else:
-        top.boundary.plot(ax=ax, color="#c1121f", linewidth=1.1)
+        # Filled as well as outlined: a thin outline on a same-coloured field is the part of
+        # the map a reader looks for first and finds last.
+        top.plot(ax=ax, facecolor="#c1121f", alpha=0.55, edgecolor="#c1121f", linewidth=1.1)
     # Wrapped, not cut. The title was sliced at 70 characters, which ended it mid-sentence --
     # "...California are most exposed" -- and read as a rendering fault rather than a question.
     import textwrap
 
     heading = "\n".join(textwrap.wrap(title.strip(), width=64)[:3])
-    ax.set_title(f"{heading}\ntop {len(top)} outlined", fontsize=11)
+    marked = "highlighted" if not points and not lines else "outlined"
+    scale_note = (
+        f"; colour scale spans the 2nd to 98th percentile of scores "
+        f"(full range {min(finite_scores):,.3g} to {max(finite_scores):,.3g})"
+        if clipped else ""
+    )
+    ax.set_title(f"{heading}\ntop {len(top)} {marked}{scale_note}", fontsize=10)
     ax.set_axis_off()
     ax.margins(0.08)
 
@@ -837,6 +865,84 @@ def _equity_lines(equity: dict[str, Any]) -> list[str]:
     return lines
 
 
+def state_from_workspace(workspace: Any, ranking: Any) -> Any:
+    """What the critic's data checks read: the delivered units and every staged layer.
+
+    The critic's sentinel, range, row-count and coordinate-system checks take a
+    :class:`~beacon.contracts.State`, and no live run ever built one, so those checks had
+    only ever run in tests. This assembles it from what a run already has on disk: each staged
+    layer is read back with its frame, and the units are the delivered ranking joined to the
+    boundary layer's geometry when there is one. A layer that cannot be read is left out
+    rather than failing the review, and says so through the layer's absence.
+    """
+    from beacon.contracts import Layer, State
+
+    layers: dict[str, Any] = {}
+    boundary = None
+    epsg: int | None = None
+    try:
+        staged = dict(getattr(workspace, "layers", {}) or {})
+    except Exception:  # noqa: BLE001 -- a review must never be what breaks a finished run
+        staged = {}
+    for name, spec in staged.items():
+        try:
+            import pandas as _pd
+
+            path = getattr(spec, "path", None)
+            if path is None:
+                continue
+            fmt = str(getattr(spec, "format", "parquet"))
+            if fmt == "geoparquet":
+                import geopandas as _gpd
+
+                frame = _gpd.read_parquet(path)
+                kind = "vector"
+                layer_epsg = frame.crs.to_epsg() if frame.crs is not None else getattr(spec, "epsg", None)
+            else:
+                frame = _pd.read_parquet(path)
+                kind = "vector"
+                layer_epsg = None
+            role = str(getattr(spec, "role", "unknown") or "unknown")
+            if role == "boundary" and boundary is None:
+                boundary = frame
+                epsg = layer_epsg
+            layers[str(name)] = (frame, kind, layer_epsg, role, str(getattr(spec, "source", "") or ""))
+        except Exception:  # noqa: BLE001 -- same reasoning: skip what cannot be read
+            continue
+    if epsg is None:
+        for frame, kind, layer_epsg, role, source in layers.values():
+            if layer_epsg is not None:
+                epsg = layer_epsg
+                break
+    units = ranking
+    try:
+        if boundary is not None and ranking is not None and "unit" in getattr(ranking, "columns", []):
+            unit_column = next(
+                (c for c in ("GEOID", "GEOID20", "TRACTFIPS", "FIPS", "STCOFIPS", "unit")
+                 if c in boundary.columns), None,
+            )
+            if unit_column is not None:
+                geometry = boundary[[unit_column, "geometry"]].rename(columns={unit_column: "unit"})
+                geometry["unit"] = geometry["unit"].astype(str)
+                merged = geometry.merge(ranking.assign(unit=ranking["unit"].astype(str)), on="unit", how="right")
+                units = merged
+    except Exception:  # noqa: BLE001
+        units = ranking
+    built: dict[str, Any] = {}
+    for name, (frame, kind, layer_epsg, role, source) in layers.items():
+        allowed = {"hazard", "population", "infrastructure", "mobility", "boundary", "terrain"}
+        built[name] = Layer(
+            name=name,
+            role=role if role in allowed else "population",  # type: ignore[arg-type]
+            data=frame,
+            kind=kind,  # type: ignore[arg-type]
+            # A plain table has no coordinate system to disagree with the units' one.
+            epsg=int(layer_epsg if layer_epsg is not None else (epsg or 0)),
+            source=source,
+        )
+    return State(layers=built, units=units, epsg=epsg)
+
+
 def review_of(run: FullRun, extra_findings: list | None = None):
     """Assemble the reliability review for a finished run.
 
@@ -856,12 +962,17 @@ def review_of(run: FullRun, extra_findings: list | None = None):
     except Exception:  # noqa: BLE001 -- a review must never be what breaks a finished run
         top = []
     try:
-        layers = run.workspace.layers()
+        layers = dict(run.workspace.layers)  # a property, not a call
     except Exception:  # noqa: BLE001 -- same reasoning
         layers = {}
+    try:
+        state = state_from_workspace(run.workspace, ranking)
+    except Exception:  # noqa: BLE001 -- same reasoning
+        state = None
 
     return review_mod.run(
         run.manifest,
+        state=state,
         sensitivity=run.verified.sensitivity,
         ranking=ranking,
         result_meta=meta,
@@ -1125,6 +1236,13 @@ def _report(run: FullRun) -> str:
             else "A person settled 1 choice in this run."
         )
         lines.append("")
+        from beacon.agent.verify import inert_choices as _inert
+
+        inert_names: set[str] = set()
+        for finding in _inert(run.sweep, run.manifest, run.analysis_code, v.k):
+            code = str(getattr(finding, "code", "") or "")
+            if code.startswith(("choice_inert:", "choice_never_bound:")):
+                inert_names.add(code.split(":", 1)[1])
         for choice in answered:
             asked = choice.question or choice.name.replace("_", " ")
             lines.append(f"- **{asked}**")
@@ -1132,6 +1250,14 @@ def _report(run: FullRun) -> str:
             others = [a for a in choice.alternatives if a != choice.taken]
             if others:
                 lines.append(f"  - over: {', '.join(str(o) for o in others)}")
+            if choice.name in inert_names:
+                # A person deserves to know their answer was not used. The check below says
+                # so in its own terms; here it is said beside the answer it is about.
+                lines.append(
+                    "  - **this answer changed nothing**: every alternative produced the same "
+                    "priority set, because the analysis code never branched on it. The choice "
+                    "was recorded and not honoured; see the checks below."
+                )
 
     # Said, but not usable as a value. Reported separately and not folded in with the answered
     # ones: a person did answer these, and the run did not act on what they said. Leaving that

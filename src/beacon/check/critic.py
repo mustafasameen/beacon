@@ -90,19 +90,29 @@ def _check_required_sources(manifest: Manifest) -> list[Finding]:
     source as whole. This check makes the same refusal visible on the finding list itself,
     before anything downstream reaches the point of calling that method.
     """
-    return [
-        Finding(
-            severity="blocking",
-            stage=STAGE,
-            message=(
-                f"required source '{fetch.source}' did not arrive "
-                f"({fetch.error or 'no error recorded'})"
-            ),
-            remedy=f"acquire '{fetch.source}' successfully, or mark it optional or recovered",
-            code=f"required_source_missing:{fetch.source}",
+    # One finding per source, not per attempt. A source the agent tried four times is one
+    # missing source with four errors behind it; reporting it four times reads as four
+    # sources and makes a run look worse than its record says.
+    by_source: dict[str, list] = {}
+    for fetch in manifest.failures:
+        by_source.setdefault(fetch.source, []).append(fetch)
+    findings = []
+    for source, attempts in by_source.items():
+        last = attempts[-1]
+        tries = f"{len(attempts)} failed fetch(es); " if len(attempts) > 1 else ""
+        findings.append(
+            Finding(
+                severity="blocking",
+                stage=STAGE,
+                message=(
+                    f"required source '{source}' did not arrive "
+                    f"({tries}last error: {last.error or 'no error recorded'})"
+                ),
+                remedy=f"acquire '{source}' successfully, or mark it optional or recovered",
+                code=f"required_source_missing:{source}",
+            )
         )
-        for fetch in manifest.failures
-    ]
+    return findings
 
 
 def _check_cache(manifest: Manifest) -> list[Finding]:
@@ -402,30 +412,63 @@ def _check_sentinel_values(state: State) -> list[Finding]:
     value for. Left unmasked, -999 reads as a legitimate extreme value and pulls any mean,
     rank, or quantile computed over the column toward a number that was never a measurement.
     """
-    if state.units is None:
-        return []
-    units = state.units
-    geometry_columns = _geometry_column_names(units)
-    findings = []
-    for column in units.columns:
-        if column in geometry_columns:
-            continue
-        series = units[column]
-        if not _is_numeric_column(series):
-            continue
-        count = int(series.isin(_SENTINELS).sum())
-        if not count:
-            continue
-        sentinel_list = ", ".join(str(s) for s in _SENTINELS)
-        findings.append(
-            Finding(
-                severity="blocking",
-                stage=STAGE,
-                message=f"column '{column}' has {count} sentinel value(s) ({sentinel_list})",
-                remedy=f"mask or drop the sentinel rows in '{column}' before it is aggregated",
-                code=f"sentinel_values:{column}",
+    findings: list[Finding] = []
+    sentinel_list = ", ".join(str(s) for s in _SENTINELS)
+    if state.units is not None:
+        units = state.units
+        geometry_columns = _geometry_column_names(units)
+        for column in units.columns:
+            if column in geometry_columns:
+                continue
+            series = units[column]
+            if not _is_numeric_column(series):
+                continue
+            count = int(series.isin(_SENTINELS).sum())
+            if not count:
+                continue
+            findings.append(
+                Finding(
+                    severity="blocking",
+                    stage=STAGE,
+                    message=f"column '{column}' has {count} sentinel value(s) ({sentinel_list})",
+                    remedy=f"mask or drop the sentinel rows in '{column}' before it is aggregated",
+                    code=f"sentinel_values:{column}",
+                )
             )
-        )
+    # A staged input carrying sentinels is not wrong in itself -- CDC ships them -- but it is
+    # the thing the analysis has to mask, and a run that did not shows it downstream as a score
+    # no index could produce. Named per layer so a reader can go straight to the column.
+    for name, layer in (state.layers or {}).items():
+        frame = getattr(layer, "data", None)
+        columns = getattr(frame, "columns", None)
+        if columns is None:
+            continue
+        geometry_columns = _geometry_column_names(frame)
+        for column in columns:
+            if column in geometry_columns:
+                continue
+            try:
+                series = frame[column]
+                if not _is_numeric_column(series):
+                    continue
+                count = int(series.isin(_SENTINELS).sum())
+            except Exception:  # noqa: BLE001 -- an unreadable column is not a finding
+                continue
+            if not count:
+                continue
+            findings.append(
+                Finding(
+                    severity="warning",
+                    stage=STAGE,
+                    message=(
+                        f"staged layer '{name}' column '{column}' carries {count} sentinel "
+                        f"value(s) ({sentinel_list}); the analysis must mask them before "
+                        "reading the column"
+                    ),
+                    remedy=f"mask the sentinel rows of '{name}.{column}' wherever it is read",
+                    code=f"sentinel_values:{name}.{column}",
+                )
+            )
     return findings
 
 

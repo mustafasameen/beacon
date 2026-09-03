@@ -502,6 +502,7 @@ def verify(
     analysis_code: str | None = None,
     ranking: Any = None,
     unit_word: str = "units",
+    state: Any = None,
 ) -> VerifiedRun:
     """Decompose the sweep, route every choice, and build the consequence of each question.
 
@@ -604,7 +605,7 @@ def verify(
     # The reliability review supersedes a bare critic call here. It runs the existing
     # critic internally, so every finding reported before is still reported, and adds
     # the task-alignment, spatial-rule and computational checks on top.
-    findings = review.findings_for(manifest, sensitivity=sensitivity)
+    findings = review.findings_for(manifest, state=state, sensitivity=sensitivity)
     findings = findings + inert_choices(sweep, manifest, analysis_code, k)
     findings = findings + identical_branches(analysis_code)
     findings = findings + unread_after_binding(analysis_code)
