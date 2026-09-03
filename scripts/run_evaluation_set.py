@@ -72,9 +72,12 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("BEACON_MAX_CONFIGURATIONS"):
         print(f"note: BEACON_MAX_CONFIGURATIONS={os.environ['BEACON_MAX_CONFIGURATIONS']} is set and will apply")
 
-    git_rev = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True
-    ).stdout.strip() or "unknown"
+    def current_rev() -> str:
+        # Read per run, not once: a source fixed while the set is running is a different
+        # revision for the runs that start after it, and the record should say so.
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True
+        ).stdout.strip() or "unknown"
     import sys as _sys
     _sys.path.insert(0, str(REPO / "src"))
     from beacon import config as _config
@@ -96,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
             (args.out / f"{name}.runinfo.json").write_text(json.dumps({
                 "id": row["id"], "repeat": repeat, "prompt": row["prompt"],
                 "exit_code": result.returncode, "seconds": round(time.time() - started, 1),
-                "cache_ttl": env["BEACON_CACHE_TTL"], "git_rev": git_rev,
+                "cache_ttl": env["BEACON_CACHE_TTL"], "git_rev": current_rev(),
                 "model": _config.model(),
                 "answered_by": "person" if args.ask else "defaults",
                 "resumed": resumed,

@@ -64,6 +64,17 @@ class FloodHazardZones(ArcGISFeatureSource):
     #: the only way to scope it. Count only keeps the probe cheap on a layer large enough that
     #: fetching geometry would not be.
     probe_params = {"bbox": (-95.97, 29.50, -94.91, 30.17), "count_only": True}
+    #: Measured on 2026-09-03 against layer 28 over a Miami-Dade tile of 215 polygons: at full
+    #: precision every page larger than one feature failed with "Error performing query
+    #: operation" or a 500, and a single feature was 39 KB; at five decimals with a 0.0002
+    #: degree (about 20 m) tolerance the whole tile returned in two seconds at 315 KB. A
+    #: county of five thousand zones is then a few megabytes over a dozen pages, which is
+    #: fetched here automatically. The tolerance is far inside a tract's width and a
+    #: facility's parcel, and far outside the survey detail the service is drawn at.
+    geometry_precision = 5
+    simplify_tolerance = 0.0002
+    auto_page = True
+    default_page_size = 500
     #: No county field exists on this layer (see ``probe_params`` above), so there is no
     #: ``where`` clause to give as an example. This service is scoped with ``bbox`` instead --
     #: use the box in ``probe_params`` as a worked Harris County, TX example.

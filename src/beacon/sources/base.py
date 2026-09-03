@@ -398,6 +398,21 @@ class ArcGISFeatureSource(Source):
     service_url: str = ""
     #: EPSG the service is asked to return. 4326 keeps GeoJSON conformant.
     out_epsg: int = 4326
+    #: Decimal places of coordinate precision to ask the service for when geometry is
+    #: returned (``geometryPrecision``), and the generalisation tolerance in the request's
+    #: units (``maxAllowableOffset``). ``None`` asks for the service's full precision. A
+    #: source whose polygons are drawn at survey detail sets these: FEMA's flood zones came
+    #: back at 39 KB per feature at full precision and the service failed on any page larger
+    #: than a handful of features, while at five decimals and a 20 m tolerance a 215-feature
+    #: page was 315 KB and took two seconds.
+    geometry_precision: int | None = None
+    simplify_tolerance: float | None = None
+    #: Whether a response the service truncated is completed by paging automatically, rather
+    #: than refused. Refusal is the safe default: a partial layer looks like a complete one.
+    #: A source that sets this knows its layer is large and pages well.
+    auto_page: bool = False
+    #: Page size used when paging automatically. The service's own maxRecordCount caps it.
+    default_page_size: int = 500
     #: Every keyword :meth:`build_request` actually reads, mapped to a one-line description of
     #: what it does. This exists because of a failure a live agent run actually hit: with no
     #: ``PARAMETERS`` declared, :func:`~beacon.agent.tools._source_parameters` fell back to
@@ -432,6 +447,16 @@ class ArcGISFeatureSource(Source):
             "If true, return only the count of matching records, as {'count': n}, rather "
             "than the records themselves -- a cheap way to size a query before fetching "
             "geometry."
+        ),
+        "precision": (
+            "Decimal places of coordinate precision to return (sent as geometryPrecision). "
+            "Defaults to the source's own setting; 5 is about a metre."
+        ),
+        "simplify": (
+            "Generalisation tolerance in the coordinate units of the returned geometry (sent "
+            "as maxAllowableOffset). Defaults to the source's own setting. Vertices closer "
+            "than this are dropped by the service, which is what makes a county of detailed "
+            "polygons fetchable."
         ),
     }
     #: A working ``where`` clause selecting Harris County, TX, in this service's own field
@@ -472,6 +497,17 @@ class ArcGISFeatureSource(Source):
             query["resultOffset"] = params["offset"]
         if params.get("page_size") is not None:
             query["resultRecordCount"] = params["page_size"]
+        if query["returnGeometry"] not in (False, "false"):
+            precision = params.get("precision")
+            if precision is None:
+                precision = self.geometry_precision
+            if precision is not None:
+                query["geometryPrecision"] = int(precision)
+            simplify = params.get("simplify")
+            if simplify is None:
+                simplify = self.simplify_tolerance
+            if simplify is not None:
+                query["maxAllowableOffset"] = float(simplify)
         if params.get("count_only"):
             query = {"f": "json", "where": query["where"], "returnCountOnly": "true"}
             if bbox is not None:
@@ -480,6 +516,29 @@ class ArcGISFeatureSource(Source):
                 query["inSR"] = params.get("bbox_epsg", 4326)
                 query["spatialRel"] = "esriSpatialRelIntersects"
         return f"{self.service_url}/query", query
+
+    def fetch(self, manifest: Manifest, **params: Any) -> Payload | None:
+        """Fetch, and for a source that pages itself, size the query first.
+
+        A source with :attr:`auto_page` set asks the service how many records match before
+        asking for them, and fetches in pages when the answer exceeds one page. The count is a
+        cheap request the service answers in a second or two even where a bulk geometry
+        request fails, and it is recorded on the manifest like any other fetch. A caller that
+        already pages, or asked only for a count, gets the plain behaviour.
+        """
+        paging_already = params.get("page_size") is not None or params.get("offset") is not None
+        if self.auto_page and not paging_already and not params.get("count_only"):
+            sized = super().fetch(manifest, **{**params, "count_only": True})
+            count = None
+            if sized is not None and isinstance(sized.data, dict):
+                count = sized.data.get("count")
+            if isinstance(count, int) and count > self.default_page_size:
+                manifest.note(
+                    f"{self.name}: {count} records match, more than one page; fetched in "
+                    f"pages of {self.default_page_size}"
+                )
+                return self.fetch_all(manifest, page_size=self.default_page_size, **params)
+        return super().fetch(manifest, **params)
 
     def fetch_all(
         self,

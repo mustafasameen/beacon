@@ -151,6 +151,8 @@ def test_arcgis_sources_declare_exactly_what_build_request_reads() -> None:
         "offset",
         "page_size",
         "count_only",
+        "precision",
+        "simplify",
     }
     for name, cls in registered().items():
         if not issubclass(cls, ArcGISFeatureSource):
@@ -810,3 +812,76 @@ def test_the_facility_handbook_warns_about_negative_count_sentinels():
     assert "sentinel" in handbook or "-1" in handbook
     assert "negative" in handbook
     assert "-1" in CriticalFacilities.PARAMETERS["facility"]
+
+
+
+def test_fema_nfhl_asks_for_generalised_geometry_and_pages_itself() -> None:
+    """The service fails on bulk full-precision polygons and serves generalised ones in
+    seconds; the source must ask for what the service can deliver, and complete a truncated
+    response itself rather than handing the agent a page."""
+    from beacon.sources.fema_nfhl import FloodHazardZones
+
+    source = FloodHazardZones()
+    _url, query = source.build_request(bbox=(-80.9, 25.1, -80.1, 26.0))
+    assert query["geometryPrecision"] == 5
+    assert query["maxAllowableOffset"] == 0.0002
+    assert source.auto_page is True and source.default_page_size <= 2000
+
+    _url, counted = source.build_request(bbox=(-80.9, 25.1, -80.1, 26.0), count_only=True)
+    assert "geometryPrecision" not in counted and "maxAllowableOffset" not in counted
+
+    _url, flat = source.build_request(bbox=(-80.9, 25.1, -80.1, 26.0), return_geometry=False)
+    assert "geometryPrecision" not in flat and "maxAllowableOffset" not in flat
+
+    _url, custom = source.build_request(bbox=(-80.9, 25.1, -80.1, 26.0), precision=4, simplify=0.001)
+    assert custom["geometryPrecision"] == 4 and custom["maxAllowableOffset"] == 0.001
+
+
+def test_a_truncated_response_is_completed_by_paging_when_the_source_allows(monkeypatch) -> None:
+    """The count says seven match and a page holds three: the caller gets all seven in one
+    payload, and the manifest says the layer was paged."""
+    from types import SimpleNamespace
+
+    from beacon.manifest import Manifest
+    from beacon.sources import base
+    from beacon.sources.fema_nfhl import FloodHazardZones
+
+    def feature(i: int) -> dict:
+        return {"type": "Feature", "properties": {"FLD_ZONE": "AE", "id": i},
+                "geometry": {"type": "Point", "coordinates": [0, 0]}}
+
+    calls: list[dict] = []
+
+    def fake_get(url, params=None, timeout=None, headers=None):
+        calls.append(dict(params))
+        if params.get("returnCountOnly"):
+            body = {"count": 7}
+            return SimpleNamespace(status_code=200, headers={"Content-Type": "application/json"},
+                                   json=lambda: body, text="", raise_for_status=lambda: None)
+        offset = int(params.get("resultOffset", 0))
+        size = params.get("resultRecordCount")
+        if size is None:
+            body = {"type": "FeatureCollection", "features": [feature(i) for i in range(3)],
+                    "exceededTransferLimit": True}
+        else:
+            size = int(size)
+            rows = [feature(i) for i in range(offset, min(offset + size, 7))]
+            body = {"type": "FeatureCollection", "features": rows,
+                    "exceededTransferLimit": offset + size < 7}
+        return SimpleNamespace(status_code=200, headers={"Content-Type": "application/geo+json"},
+                               json=lambda: body, text="", raise_for_status=lambda: None)
+
+    monkeypatch.setattr(base.requests, "get", fake_get)
+    source = FloodHazardZones()
+    source.default_page_size = 3
+    monkeypatch.setattr(source, "_fresh_cache", lambda url, query: None)
+    monkeypatch.setattr(source, "_store_cache", lambda *a, **k: None, raising=False)
+    manifest = Manifest(prompt="p")
+
+    payload = source.fetch(manifest, bbox=(-80.9, 25.1, -80.1, 26.0))
+
+    assert payload is not None and payload.n_records == 7
+    assert [f["properties"]["id"] for f in payload.data["features"]] == list(range(7))
+    assert any("fetched in pages" in note for note in manifest.notes)
+    assert calls[0].get("returnCountOnly") == "true" and calls[1]["resultRecordCount"] == 3
+    assert all(c.get("resultRecordCount") == 3 for c in calls[1:])
