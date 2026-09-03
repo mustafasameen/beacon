@@ -185,6 +185,70 @@ def _reject_unknown_params(name: str, cls: type, params: dict[str, Any]) -> None
     )
 
 
+_COUNTY_FIELD_WORDS = ("STCOFIPS", "COUNTYFIPS", "COUNTY", "STCNTY", "CNTY", "FIPS", "GEOID")
+
+
+def _region_bbox(workspace: Workspace) -> tuple[float, float, float, float] | None:
+    """The bounding box of the staged boundary layer, or of any staged geometry, or None."""
+    try:
+        staged = dict(workspace.layers)
+    except Exception:  # noqa: BLE001
+        return None
+    ordered = sorted(staged.items(), key=lambda kv: 0 if getattr(kv[1], "role", "") == "boundary" else 1)
+    for _name, spec in ordered:
+        if str(getattr(spec, "format", "")) != "geoparquet":
+            continue
+        try:
+            import geopandas as _gpd
+
+            frame = _gpd.read_parquet(getattr(spec, "path"))
+            if frame.crs is not None and frame.crs.to_epsg() != 4326:
+                frame = frame.to_crs(4326)
+            minx, miny, maxx, maxy = (float(v) for v in frame.total_bounds)
+            return (minx, miny, maxx, maxy)
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _scope_by_region_if_needed(cls: type, params: dict[str, Any], workspace: Workspace, manifest: Manifest) -> dict[str, Any]:
+    """Give a bbox-scoped source the resolved region's box when the caller filtered by a field.
+
+    Some services have no county field at all (FEMA's flood zones are one), and say so by
+    declaring no county filter example. An agent still writes ``STCOFIPS='48201'`` for them
+    -- three live runs did, and every such query came back as a 400 -- because a county
+    filter is what every other source taught it. The staged boundary layer already knows
+    where the county is, so the query is scoped by its bounding box instead and the field
+    filter that could not have worked is dropped, with a note saying so.
+    """
+    if getattr(cls, "COUNTY_FILTER_EXAMPLE", "__unset__") is not None:
+        return params
+    if params.get("bbox") is not None or params.get("count_only"):
+        return params
+    where = str(params.get("where") or "")
+    names_a_county_field = any(word in where.upper() for word in _COUNTY_FIELD_WORDS)
+    if not names_a_county_field and where.strip() not in ("", "1=1"):
+        return params
+    bbox = _region_bbox(workspace)
+    if bbox is None:
+        return params
+    scoped = dict(params)
+    scoped["bbox"] = bbox
+    if names_a_county_field:
+        scoped.pop("where", None)
+        manifest.note(
+            f"fetch: {getattr(cls, 'name', cls.__name__)} has no county field, so the filter "
+            f"{where!r} was dropped and the query scoped by the resolved region's bounding box "
+            f"{tuple(round(v, 4) for v in bbox)} instead"
+        )
+    else:
+        manifest.note(
+            f"fetch: {getattr(cls, 'name', cls.__name__)} is scoped by bounding box; the "
+            f"resolved region's box {tuple(round(v, 4) for v in bbox)} was supplied"
+        )
+    return scoped
+
+
 def make_fetch_tool(workspace: Workspace, manifest: Manifest) -> ToolSpec:
     """Build the ``fetch`` tool: acquire one registered source and stage it for analysis.
 
@@ -229,6 +293,7 @@ def make_fetch_tool(workspace: Workspace, manifest: Manifest) -> ToolSpec:
         stage_as = tool_input.get("stage_as") or name
         source = cls(cache_dir=config.cache_dir(), cache_max_age=config.cache_max_age())
         allowed = bool(tool_input.get("allow_unscoped"))
+        params = _scope_by_region_if_needed(cls, params, workspace, manifest)
         _refuse_if_count_is_unscoped(source, manifest, params, allowed=allowed)
 
         paged = hasattr(source, "fetch_all")

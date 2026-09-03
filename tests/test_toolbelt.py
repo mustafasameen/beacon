@@ -974,3 +974,23 @@ def test_the_gate_names_also_settles_when_it_refuses(tmp_path):
 
     assert "also_settles" in str(raised.value)
     assert "a question nobody asked" in str(raised.value)
+
+
+def test_a_county_filter_on_a_source_without_a_county_field_becomes_the_regions_box(tmp_path):
+    """FEMA's flood zones have no county field and say so; an agent still writes one. The
+    query is scoped by the staged boundary's bounding box instead, and the record says why."""
+    workspace = Workspace(tmp_path)
+    boundary = gpd.GeoDataFrame(
+        {"GEOID": ["48201001", "48201002"]},
+        geometry=[Point(-95.9, 29.5), Point(-94.9, 30.2)], crs="EPSG:4326",
+    )
+    workspace.stage("tracts", boundary, role="boundary", source="tigerweb")
+    manifest = _manifest()
+    tool = make_fetch_tool(workspace, manifest)
+
+    with _service(_geojson_payload("fema_nfhl_flood_zones")):
+        tool.handler({"source": "fema_nfhl_flood_zones", "params": {"where": "STCOFIPS='48201'"}, "stage_as": "zones"})
+
+    notes = [n for n in manifest.notes if n.startswith("fetch: fema_nfhl_flood_zones")]
+    assert notes and "no county field" in notes[0] and "STCOFIPS='48201'" in notes[0]
+    assert "(-95.9, 29.5, -94.9, 30.2)" in notes[0]

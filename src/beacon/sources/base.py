@@ -558,11 +558,20 @@ class ArcGISFeatureSource(Source):
         ``max_pages`` is a runaway guard. Reaching it is reported rather than passed over:
         silently stopping partway would again produce a partial layer that looks complete.
         """
+        # A caller that already names a page size or an offset is asking for this loop, not
+        # for a collision with it: its page size becomes the page size, its offset the start.
+        # Before this, passing either alongside the loop's own raised "got multiple values for
+        # keyword argument 'offset'", and the agent read that as the source refusing paging.
+        params = dict(params)
+        given_size = params.pop("page_size", None)
+        if given_size is not None:
+            page_size = max(1, min(int(given_size), 2000))
+        start = int(params.pop("offset", 0) or 0)
         collected: list[Any] = []
         merged: dict[str, Any] | None = None
         for page in range(max_pages):
             payload = self.fetch(
-                manifest, offset=page * page_size, page_size=page_size, **params
+                manifest, offset=start + page * page_size, page_size=page_size, **params
             )
             if payload is None:
                 return None

@@ -885,3 +885,40 @@ def test_a_truncated_response_is_completed_by_paging_when_the_source_allows(monk
     assert any("fetched in pages" in note for note in manifest.notes)
     assert calls[0].get("returnCountOnly") == "true" and calls[1]["resultRecordCount"] == 3
     assert all(c.get("resultRecordCount") == 3 for c in calls[1:])
+
+
+def test_a_callers_own_paging_keys_drive_the_loop_instead_of_colliding(monkeypatch) -> None:
+    """An agent that passes page_size and offset is asking for paging; the loop must take
+    them as the page size and the start, not raise a duplicate-keyword error."""
+    from types import SimpleNamespace
+
+    from beacon.manifest import Manifest
+    from beacon.sources import base
+    from beacon.sources.fema_nfhl import FloodHazardZones
+
+    def feature(i: int) -> dict:
+        return {"type": "Feature", "properties": {"FLD_ZONE": "AE", "id": i},
+                "geometry": {"type": "Point", "coordinates": [0, 0]}}
+
+    sizes: list[int] = []
+
+    def fake_get(url, params=None, timeout=None, headers=None):
+        if params.get("returnCountOnly"):
+            body = {"count": 5}
+        else:
+            offset, size = int(params.get("resultOffset", 0)), int(params["resultRecordCount"])
+            sizes.append(size)
+            rows = [feature(i) for i in range(offset, min(offset + size, 5))]
+            body = {"type": "FeatureCollection", "features": rows, "exceededTransferLimit": offset + size < 5}
+        return SimpleNamespace(status_code=200, headers={"Content-Type": "application/geo+json"},
+                               json=lambda: body, text="", raise_for_status=lambda: None)
+
+    monkeypatch.setattr(base.requests, "get", fake_get)
+    source = FloodHazardZones()
+    monkeypatch.setattr(source, "_fresh_cache", lambda url, query: None)
+    monkeypatch.setattr(source, "_store_cache", lambda *a, **k: None, raising=False)
+
+    payload = source.fetch_all(Manifest(prompt="p"), page_size=2, offset=0, bbox=(-80.9, 25.1, -80.1, 26.0))
+
+    assert payload is not None and payload.n_records == 5
+    assert set(sizes) == {2}
