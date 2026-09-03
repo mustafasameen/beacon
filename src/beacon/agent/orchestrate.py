@@ -1455,6 +1455,7 @@ def _report(run: FullRun) -> str:
         from beacon.agent.verify import inert_choices as _inert
 
         inert_names: set[str] = set()
+        screened_names = {str(n) for n in (getattr(run.sweep, "screened_out", []) or [])}
         for finding in _inert(run.sweep, run.manifest, run.analysis_code, v.k):
             code = str(getattr(finding, "code", "") or "")
             if code.startswith(("choice_inert:", "choice_never_bound:")):
@@ -1473,6 +1474,19 @@ def _report(run: FullRun) -> str:
                     "  - **this answer changed nothing**: every alternative produced the same "
                     "priority set, because the analysis code never branched on it. The choice "
                     "was recorded and not honoured; see the checks below."
+                )
+            elif choice.name in screened_names:
+                # Pinned by the one-at-a-time screen: the same silence as above, one step
+                # earlier, and until now said only in the choices section under a name the
+                # person never saw. Observed live: a person chose life-safety facilities over
+                # hospitals, the delivered ranking was of hospitals, and this section said
+                # nothing.
+                lines.append(
+                    "  - **varying this answer alone moved nothing**: with every other choice "
+                    "held fixed, each alternative gave the same priority set, so it was pinned "
+                    "at the value chosen and left out of the sweep. Either the analysis code "
+                    "did not act on it or it matters only together with another choice; this "
+                    "run did not find out which."
                 )
 
     # Said, but not usable as a value. Reported separately and not folded in with the answered
