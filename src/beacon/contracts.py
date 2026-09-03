@@ -260,6 +260,17 @@ class Finding:
     message: str
     #: What would have to change for the finding to clear.
     remedy: str = ""
+    #: Which check produced this, named for what it looks at rather than for where it
+    #: happened to land in the list. Several people are going to read finished runs and mark
+    #: agree/disagree per finding, and that only aggregates into a per-failure-type picture if
+    #: the same problem carries the same name in every run -- a position in a list does not.
+    #:
+    #: Written as ``check_name`` or, when one check can fire more than once in a run,
+    #: ``check_name:subject`` (``required_source_missing:cdc_svi_tract``). The part before the
+    #: colon is the failure type to aggregate on; the part after distinguishes the rows within
+    #: one run. Empty means the producer has not been given codes yet, and a consumer should
+    #: treat the identity as unstable rather than invent one.
+    code: str = ""
 
 
 Route = Literal["settle", "span", "ask"]

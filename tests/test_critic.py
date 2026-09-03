@@ -556,3 +556,37 @@ def test_every_finding_names_a_remedy() -> None:
     result = run(manifest, state=state, sensitivity=sensitivity)
     assert result
     assert all(f.remedy for f in result)
+
+
+def test_every_finding_names_the_check_that_produced_it() -> None:
+    """Would fail if a check reported a problem with no stable name for it.
+
+    The review folds these findings into its own report, and its ids used to be positions in
+    this list -- ``critic.00``, ``critic.01`` -- so a finding was renamed whenever an earlier
+    one happened not to fire. Several people are going to mark agree/disagree on finished runs,
+    and that only aggregates per failure type if the same problem carries the same name in
+    every run.
+    """
+    manifest = make_manifest()
+    manifest.record_fetch(make_fetch("fema_nri", ok=False, error="timeout"))
+    manifest.record_fetch(make_fetch("census_acs", ok=True, from_cache=True))
+    manifest.record_choice(
+        make_choice(kind=ChoiceKind.VALUE, settled_by=Settlement.DEFAULT, name="equity")
+    )
+    state = State(layers={}, units=None, epsg=4326)
+    sensitivity = Sensitivity(noise_floor=0.0, effects=[], converged=False)
+    result = run(manifest, state=state, sensitivity=sensitivity)
+    assert result
+    assert all(f.code for f in result)
+
+
+def test_a_check_that_fires_twice_in_one_run_names_its_subject() -> None:
+    """Two missing sources are two findings, told apart by what they are about."""
+    manifest = make_manifest()
+    manifest.record_fetch(make_fetch("fema_nri", ok=False, error="timeout"))
+    manifest.record_fetch(make_fetch("census_acs", ok=False, error="503"))
+    codes = {f.code for f in run(manifest)}
+    assert codes == {
+        "required_source_missing:fema_nri",
+        "required_source_missing:census_acs",
+    }

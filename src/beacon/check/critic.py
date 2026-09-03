@@ -99,6 +99,7 @@ def _check_required_sources(manifest: Manifest) -> list[Finding]:
                 f"({fetch.error or 'no error recorded'})"
             ),
             remedy=f"acquire '{fetch.source}' successfully, or mark it optional or recovered",
+            code=f"required_source_missing:{fetch.source}",
         )
         for fetch in manifest.failures
     ]
@@ -122,6 +123,7 @@ def _check_cache(manifest: Manifest) -> list[Finding]:
             stage=STAGE,
             message=f"result rests on cached data for: {', '.join(cached)}",
             remedy="re-run with the cache disabled, or confirm the cached copies are current",
+            code="cached_data",
         )
     ]
 
@@ -148,6 +150,7 @@ def _check_choice_alternatives(manifest: Manifest) -> list[Finding]:
                     f"record the alternatives considered for '{choice.name}', or remove "
                     "the choice if none were ever real"
                 ),
+                code=f"choice_without_alternatives:{choice.stage}.{choice.name}",
             )
         )
     return findings
@@ -175,6 +178,7 @@ def _check_defaulted_choices(manifest: Manifest) -> list[Finding]:
                 stage=STAGE,
                 message=f"choices settled by default: {names}",
                 remedy="settle these by rule, measurement, or a person instead of a default",
+                code="choices_defaulted",
             )
         )
     if value_defaults:
@@ -190,6 +194,7 @@ def _check_defaulted_choices(manifest: Manifest) -> list[Finding]:
                     "route these to a person; a default must not stand in for a value "
                     "judgement"
                 ),
+                code="value_choices_defaulted",
             )
         )
     return findings
@@ -222,6 +227,7 @@ def _check_fast_fetches(manifest: Manifest) -> list[Finding]:
                     f"confirm whether '{fetch.source}' was served from an unlabelled cache "
                     "and set from_cache accordingly"
                 ),
+                code=f"implausibly_fast_fetch:{fetch.source}",
             )
         )
     return findings
@@ -250,6 +256,7 @@ def _check_retry_storms(manifest: Manifest) -> list[Finding]:
                 f"up to {max(attempts)}"
             ),
             remedy=f"report '{source}' endpoint flakiness in the write-up",
+            code=f"retry_storm:{source}",
         )
         for source, attempts in sorted(by_source.items())
     ]
@@ -286,6 +293,7 @@ def _check_geographic_crs(state: State) -> list[Finding]:
                 "reproject the state to a projected CRS (a local UTM zone or an "
                 "equal-area system) before any area or distance is computed"
             ),
+            code="geographic_crs",
         )
     ]
 
@@ -305,6 +313,7 @@ def _check_mercator_crs(state: State) -> list[Finding]:
             stage=STAGE,
             message=f"analysis units are in Web Mercator ({_describe(state.epsg)})",
             remedy="reproject to an equal-area CRS or a local UTM zone before computing area",
+            code="mercator_crs",
         )
     ]
 
@@ -331,6 +340,7 @@ def _check_layer_crs_agreement(state: State) -> list[Finding]:
                     f"layer '{layer.name}' is EPSG:{layer.epsg}, state is EPSG:{state.epsg}"
                 ),
                 remedy=f"reproject '{layer.name}' into the state's CRS before it is used",
+                code=f"layer_crs_mismatch:{layer.name}",
             )
         )
     return findings
@@ -366,6 +376,7 @@ def _check_row_counts(state: State) -> list[Finding]:
                     f"reduce '{layer.name}' onto the analysis units (zonal statistic, join, "
                     "or areal interpolation) before it enters the state"
                 ),
+                code=f"layer_row_count_mismatch:{layer.name}",
             )
         )
     return findings
@@ -412,6 +423,7 @@ def _check_sentinel_values(state: State) -> list[Finding]:
                 stage=STAGE,
                 message=f"column '{column}' has {count} sentinel value(s) ({sentinel_list})",
                 remedy=f"mask or drop the sentinel rows in '{column}' before it is aggregated",
+                code=f"sentinel_values:{column}",
             )
         )
     return findings
@@ -456,6 +468,7 @@ def _check_implausible_ranges(state: State) -> list[Finding]:
                 remedy=(
                     f"check the units of '{column}'; it may need rescaling or a sentinel mask"
                 ),
+                code=f"implausible_range:{column}",
             )
         )
     return findings
@@ -485,6 +498,7 @@ def _check_empty_robust_core(analysis: Analysis) -> list[Finding]:
                 "report the per-definition rankings alongside the empty core rather than "
                 "treating this as an error"
             ),
+            code="empty_robust_core",
         )
     ]
 
@@ -516,6 +530,7 @@ def _check_effects_below_floor(sensitivity: Sensitivity) -> list[Finding]:
                 "report these choices as not distinguishable from resampling noise, rather "
                 "than as findings"
             ),
+            code="effects_below_floor",
         )
     ]
 
@@ -536,6 +551,7 @@ def _check_zero_floor(sensitivity: Sensitivity) -> list[Finding]:
             stage=STAGE,
             message="noise floor is exactly zero",
             remedy="confirm the resampling that measures the noise floor actually ran",
+            code="zero_noise_floor",
         )
     ]
 
@@ -570,6 +586,7 @@ def _check_design_completeness(sensitivity: Sensitivity) -> list[Finding]:
                 "or the analysis is brittle under it. The factors named above are the ones whose "
                 "effects are least trustworthy"
             ),
+            code="incomplete_design",
         )
     ]
 
@@ -589,5 +606,6 @@ def _check_convergence(sensitivity: Sensitivity) -> list[Finding]:
             stage=STAGE,
             message="sensitivity analysis did not converge",
             remedy="increase the sample size or iterations until the decomposition converges",
+            code="not_converged",
         )
     ]

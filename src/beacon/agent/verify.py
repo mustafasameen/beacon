@@ -220,6 +220,7 @@ def inert_choices(
                         "<default>), and use the value. A choice the code does not read cannot "
                         "be varied, so it drops out of the reported uncertainty silently."
                     ),
+                    code=f"choice_never_bound:{name}",
                 )
             )
             continue
@@ -246,6 +247,7 @@ def inert_choices(
                         "together with another one, which a one-at-a-time analysis would report "
                         "as harmless."
                     ),
+                    code=f"choice_inert:{name}",
                 )
             )
     return findings
@@ -323,6 +325,7 @@ def unread_after_binding(analysis_code: str | None) -> list[Finding]:
                     f"measured, and reporting its effect as zero presents an untested assumption "
                     f"as a robust one."
                 ),
+                code=f"choice_unread_after_binding:{choice}",
             )
         )
     return findings
@@ -417,6 +420,7 @@ def identical_branches(analysis_code: str | None) -> list[Finding]:
                         "genuinely does not matter. Either make the branches differ or stop "
                         "recording it as a choice."
                     ),
+                    code=f"identical_branches:{names}",
                 )
             )
     return findings
@@ -477,6 +481,7 @@ def resolution_findings(ranking: Any, k: int, unit_word: str = "units") -> list[
                     "tract. Either say so beside the ranking, or add a discriminator measured on "
                     "the units themselves."
                 ),
+                code="low_score_resolution",
             )
         )
 
@@ -498,6 +503,7 @@ def resolution_findings(ranking: Any, k: int, unit_word: str = "units") -> list[
                         "or rank them on something that actually differs. The robust core and "
                         "every selection frequency inherit this."
                     ),
+                    code="tie_across_top_k_cut",
                 )
             )
     return findings
