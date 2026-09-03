@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-TOOLS = Path(__file__).resolve().parents[2] / "project-notes" / "tools"
+TOOLS = Path(__file__).resolve().parents[1] / "scripts"
 RECORDINGS = Path(__file__).resolve().parents[2] / "runs"
 
 
@@ -48,7 +48,7 @@ def test_a_recorded_run_still_runs_end_to_end(tmp_path):
     if recording is None:
         pytest.skip("no recorded run available; this check runs where one exists")
     if not TOOLS.is_dir():
-        pytest.skip("the replay driver lives outside the repository and is not present here")
+        pytest.skip("scripts/replay_transcript.py is not present here")
 
     # The package under test is imported before the driver. The driver adds a source path of its
     # own, and importing it first let that path win: run from a worktree, this test exercised
