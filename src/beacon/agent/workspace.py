@@ -57,7 +57,8 @@ def path(name):
         raise KeyError(
             "no layer named %r. Staged layers are: %s" % (name, ", ".join(sorted(index)))
         )
-    return index[name]["path"]
+    recorded = index[name]["path"]
+    return recorded if os.path.isabs(recorded) else os.path.join(_HERE, recorded)
 
 
 def load(name):
@@ -76,8 +77,8 @@ def load(name):
             return load_result()
         return load_or_raise(name)
     if entry["format"] == "parquet":
-        return pandas.read_parquet(entry["path"])
-    return geopandas.read_parquet(entry["path"])
+        return pandas.read_parquet(path(name))
+    return geopandas.read_parquet(path(name))
 
 
 def load_or_raise(name):
@@ -1274,6 +1275,13 @@ class Workspace:
 
     def _write_index(self) -> None:
         index = {name: layer.as_index_entry() for name, layer in self._layers.items()}
+        # A file staged inside the workspace is recorded by its name there, so the index
+        # still points at it after the run is copied or shipped somewhere else.
+        for entry in index.values():
+            try:
+                entry["path"] = str(Path(entry["path"]).relative_to(self.directory))
+            except ValueError:
+                pass
         (self.directory / "layers.json").write_text(json.dumps(index, indent=2))
 
     @property

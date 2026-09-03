@@ -1272,7 +1272,7 @@ def test_a_workspace_copied_elsewhere_keeps_its_layers_and_their_records(tmp_pat
     assert layer.path == tmp_path / "elsewhere" / "tracts.parquet"
     assert (layer.role, layer.source) == ("boundary", "tigerweb_census_tracts")
     index = json.loads((tmp_path / "elsewhere" / "layers.json").read_text())
-    assert index["tracts"]["path"] == str(tmp_path / "elsewhere" / "tracts.parquet")
+    assert index["tracts"]["path"] == "tracts.parquet"
 
 
 def test_a_relative_path_in_the_index_is_resolved_beside_it(tmp_path):
@@ -1288,3 +1288,23 @@ def test_a_relative_path_in_the_index_is_resolved_beside_it(tmp_path):
 
     assert reopened.layers["tracts"].path == tmp_path / "run" / "tracts.parquet"
     assert reopened.layers["tracts"].source == "test"
+
+
+def test_the_index_records_staged_files_by_name_and_generated_code_still_loads_them(tmp_path):
+    """Would fail by writing this machine's paths into an index that ships with the run."""
+    import subprocess
+    import sys
+
+    space = Workspace(tmp_path / "run")
+    space.stage("tracts", _tracts(), role="boundary", source="test")
+
+    index = json.loads((tmp_path / "run" / "layers.json").read_text())
+    assert index["tracts"]["path"] == "tracts.parquet"
+    assert space.layers["tracts"].path == tmp_path / "run" / "tracts.parquet"
+
+    probe = "import beacon_ws; print(len(beacon_ws.load('tracts')), beacon_ws.path('tracts'))"
+    out = subprocess.run([sys.executable, "-c", probe], cwd=tmp_path, capture_output=True,
+                         text=True, env={"PYTHONPATH": str(tmp_path / "run"), "PATH": ""})
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split()[0] == str(len(_tracts()))
+    assert out.stdout.split()[1] == str(tmp_path / "run" / "tracts.parquet")
