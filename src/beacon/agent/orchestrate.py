@@ -917,10 +917,23 @@ def state_from_workspace(workspace: Any, ranking: Any) -> Any:
     units = ranking
     try:
         if boundary is not None and ranking is not None and "unit" in getattr(ranking, "columns", []):
-            unit_column = next(
-                (c for c in ("GEOID", "GEOID20", "TRACTFIPS", "FIPS", "STCOFIPS", "unit")
-                 if c in boundary.columns), None,
-            )
+            # The boundary column that identifies the units is the one whose values are the
+            # ranking's own unit identifiers: no column name is assumed, so a facility, a road
+            # segment and a tract all resolve the same way.
+            wanted = set(ranking["unit"].astype(str))
+            unit_column = None
+            best = 0
+            for candidate in boundary.columns:
+                if candidate == "geometry":
+                    continue
+                try:
+                    overlap = len(wanted & set(boundary[candidate].astype(str)))
+                except Exception:  # noqa: BLE001 -- an unhashable column is not the key
+                    continue
+                if overlap > best:
+                    best, unit_column = overlap, candidate
+            if unit_column is not None and best < max(1, len(wanted) // 2):
+                unit_column = None
             if unit_column is not None:
                 geometry = boundary[[unit_column, "geometry"]].rename(columns={unit_column: "unit"})
                 geometry["unit"] = geometry["unit"].astype(str)
