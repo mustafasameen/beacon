@@ -37,6 +37,8 @@ the right person's page without this file ever passing a session handle around b
 
 from __future__ import annotations
 
+from beacon.hitl.model import option_key
+
 import os
 import re
 import tempfile
@@ -692,7 +694,8 @@ def _present_gate_tradeoffs(full_run: Any) -> None:
         consequence = verified.consequences.get(decision.choice)
         if consequence is not None and consequence.per_alternative:
             options = [choice.taken, *[a for a in choice.alternatives if a != choice.taken]]
-            base = set(consequence.per_alternative.get(options[0], []))
+            keyed = {option_key(k): v for k, v in consequence.per_alternative.items()}
+            base = set(keyed.get(option_key(options[0]), []))
             rows = [
                 "",
                 "  | instead | selected | new | dropped |",
@@ -700,8 +703,8 @@ def _present_gate_tradeoffs(full_run: Any) -> None:
             ]
             for index, option in enumerate(options, start=1):
                 label = _button_label(index, option)
-                if option in consequence.per_alternative:
-                    got = set(consequence.per_alternative[option])
+                if option_key(option) in keyed:
+                    got = set(keyed[option_key(option)])
                     rows.append(
                         f"  | {label} | {len(got)} | {len(got - base)} | {len(base - got)} |"
                     )

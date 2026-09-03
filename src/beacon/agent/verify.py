@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from beacon.agent.replay import Sweep
-from beacon.hitl.model import Consequence
+from beacon.hitl.model import Consequence, option_key
 from beacon.manifest import Choice, Manifest
 from beacon.contracts import Finding
 from beacon.check import gate, review
@@ -96,24 +96,8 @@ class VerifiedRun:
 
 
 def _key(value: Any) -> Any:
-    """A hashable stand-in for one level of a choice.
-
-    A choice's value is whatever the analysis bound to it: a float, a string, or a mapping like
-    ``{"VE": 5, "AE": 4, "A": 4}`` for a severity ranking. A mapping is unhashable, so using the
-    level directly as a dict key raises ``TypeError`` and takes the consequence panel down with
-    it. Observed on a live hospital run: the severity ranking was a dict, and the run only
-    survived because the gate routed that choice to ``settle``, so the panel was never built for
-    it. Routed to ``ask`` it would have crashed after the analysis had already succeeded.
-
-    Hashable values pass through unchanged, so the ordinary case is unaffected and existing
-    keys keep comparing equal. Unhashable ones become a canonical JSON string, which is stable
-    across replays and reads correctly in a rendered panel.
-    """
-    try:
-        hash(value)
-    except TypeError:
-        return json.dumps(value, sort_keys=True, default=str)
-    return value
+    """A hashable identity for a sweep level; the same one a question uses to look it up."""
+    return option_key(value)
 
 
 def one_at_a_time_slice(

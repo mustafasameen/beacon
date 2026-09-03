@@ -813,3 +813,31 @@ def test_an_answer_matching_no_option_is_kept_on_the_record_but_not_applied():
 
     assert choice.settled_by is Settlement.DEFAULT
     assert any("neither, weight by exposure" in note for note in manifest.notes)
+
+
+
+def test_a_choice_whose_values_are_lists_can_be_asked_with_its_consequence():
+    """A list-valued option cannot key a dict, and the one choice a live run escalated was
+    exactly that: which loss columns count as flood exposure. The question and its consequence
+    must agree on identity without the raw value ever having to be hashable."""
+    from beacon.hitl.model import build_question, consequence_always_in_count, consequence_impacts, option_key
+
+    choice = _choice(
+        ChoiceKind.VALUE, name="components", taken=["CFLD", "IFLD"], alternatives=[["CFLD"], ["IFLD"]],
+    )
+    consequence = Consequence(
+        per_alternative={
+            option_key(["CFLD", "IFLD"]): ["a", "b", "c"],
+            option_key(["CFLD"]): ["a", "b", "d"],
+            option_key(["IFLD"]): ["a", "e", "f"],
+        },
+    )
+
+    question = build_question(_ask(choice), choice, None, consequence)
+    impacts = consequence_impacts(question)
+
+    assert question.options == [["CFLD", "IFLD"], ["CFLD"], ["IFLD"]]
+    assert [i.alternative for i in impacts] == [["CFLD"], ["IFLD"]]
+    assert impacts[0].entering == ["d"] and impacts[0].leaving == ["c"]
+    assert consequence_always_in_count(question) == 1
+    assert option_key(["a", ["b", 1]]) == ("a", ("b", 1)) and option_key("x") == "x"

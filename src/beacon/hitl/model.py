@@ -59,6 +59,24 @@ class Consequence:
     uncomputable: list[Any] = field(default_factory=list)
 
 
+def option_key(value: Any) -> Any:
+    """The hashable identity of an option, for looking it up in a consequence.
+
+    A choice's value can be a list -- which NRI loss columns count as flood exposure, say --
+    and a list cannot key a dict or sit in a set. The sweep and the consequence it produces
+    key their alternatives by this same function, so a question built from a choice's raw
+    values and a consequence built from the sweep agree on which option is which. The raw
+    value is what gets shown and bound; this is only ever used to look it up.
+    """
+    if isinstance(value, (list, tuple)):
+        return tuple(option_key(v) for v in value)
+    if isinstance(value, dict):
+        return tuple(sorted((str(k), option_key(v)) for k, v in value.items()))
+    if isinstance(value, set):
+        return tuple(sorted(option_key(v) for v in value))
+    return value
+
+
 @dataclass(frozen=True)
 class Question:
     """Everything a person needs to answer one escalated choice.
@@ -105,8 +123,10 @@ def build_question(
         if alternative not in options:
             options.append(alternative)
     if consequence is not None:
-        covered = set(consequence.per_alternative) | set(consequence.uncomputable)
-        missing = [option for option in options if option not in covered]
+        covered = {option_key(k) for k in consequence.per_alternative} | {
+            option_key(u) for u in consequence.uncomputable
+        }
+        missing = [option for option in options if option_key(option) not in covered]
         if missing:
             raise ValueError(
                 f"consequence is missing the priority set for option(s) {missing!r}; every "
@@ -209,15 +229,15 @@ def consequence_impacts(question: Question) -> list[AlternativeImpact] | None:
     consequence = question.consequence
     if consequence is None:
         return None
-    per_alternative = consequence.per_alternative
-    rec_set = per_alternative[question.recommended]
+    per_alternative = {option_key(k): v for k, v in consequence.per_alternative.items()}
+    rec_set = per_alternative[option_key(question.recommended)]
     rec_lookup = set(rec_set)
 
     impacts = []
     for option in question.options[1:]:
-        if option not in per_alternative:
+        if option_key(option) not in per_alternative:
             continue
-        alt_set = per_alternative[option]
+        alt_set = per_alternative[option_key(option)]
         alt_lookup = set(alt_set)
         entering_all = [unit for unit in alt_set if unit not in rec_lookup]
         leaving_all = [unit for unit in rec_set if unit not in alt_lookup]
@@ -243,10 +263,11 @@ def consequence_always_in_count(question: Question) -> int | None:
     consequence = question.consequence
     if consequence is None:
         return None
+    keyed = {option_key(k): v for k, v in consequence.per_alternative.items()}
     sets = [
-        set(consequence.per_alternative[option])
+        set(keyed[option_key(option)])
         for option in question.options
-        if option in consequence.per_alternative
+        if option_key(option) in keyed
     ]
     if not sets:
         return 0
