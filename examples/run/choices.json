@@ -1,7 +1,0 @@
-{
-  "flood_exposure_metric": "Use only CFLD_EALT (coastal flooding only)",
-  "recovery_capacity_metric": "RPL_THEME3 (socioeconomic status theme only)",
-  "combination_method": "Weight them equally (50-50)",
-  "missing_data_treatment": "Replace missing SVI with median vulnerability",
-  "priority_threshold": "90th percentile (top 10%)"
-}

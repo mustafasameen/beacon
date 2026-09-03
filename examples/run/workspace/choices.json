@@ -1,0 +1,11 @@
+{
+  "exposure_metric": "Combine both: expected annual loss weighted by the proportion of tract area in flood zones",
+  "recovery_reading": "inverse_svi_resources_access",
+  "blend_weight": "Emphasize exposure more (0.7 exposure, 0.3 recovery capacity deficit)",
+  "flood_zone_filter": "All mapped flood zones including X-zones (minimal hazard)",
+  "svi_vintage": "CDC SVI 2018 release",
+  "exposure_weight_recovery_weight": {
+    "exposure": 0.7,
+    "recovery": 0.3
+  }
+}

@@ -366,6 +366,18 @@ def cmd_run(args: argparse.Namespace) -> int:
                     f"\nthe agent's proposal matched the person on "
                     f"{rate:.0%} of the {len(summary.answered_by_human)} question(s) answered"
                 )
+                # Into the record, not only onto the terminal: the manifest is what a reader
+                # of the run has, and the questions asked after the analysis are part of it.
+                changed = [
+                    f"{record.choice} -> {record.selected!r}"
+                    for record in summary.answered_by_human
+                    if record.selected != record.recommended
+                ]
+                run.manifest.note(
+                    f"asked after the run: {len(summary.answered_by_human)} question(s) answered "
+                    f"by a person, {rate:.0%} matching the agent's proposal; changed: "
+                    + (", ".join(changed) or "none")
+                )
             overridden = {
                 record.choice: record.selected
                 for record in summary.answered_by_human

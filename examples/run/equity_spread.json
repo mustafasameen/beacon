@@ -1,0 +1,94 @@
+{
+  "labels": {
+    "E_MINRTY": "minority residents",
+    "E_AGE65": "residents 65 and over",
+    "E_AGE17": "residents under 18",
+    "E_DISABL": "residents with a disability",
+    "E_LIMENG": "limited-English households",
+    "E_NOVEH": "households with no vehicle"
+  },
+  "across_choices": {
+    "groups": [
+      {
+        "group": "E_NOVEH",
+        "lowest": 0.9497486990960271,
+        "highest": 0.976548208926066,
+        "delivered": 0.9755536611788943
+      },
+      {
+        "group": "E_DISABL",
+        "lowest": 0.9678377356406324,
+        "highest": 0.9862386295561437,
+        "delivered": 0.9843925920575777
+      },
+      {
+        "group": "E_AGE65",
+        "lowest": 0.9793405936152715,
+        "highest": 0.9895313149979584,
+        "delivered": 0.9880188095105732
+      },
+      {
+        "group": "E_LIMENG",
+        "lowest": 0.9646129438910691,
+        "highest": 0.9738914560706438,
+        "delivered": 0.9725330786290775
+      },
+      {
+        "group": "E_AGE17",
+        "lowest": 0.9769701293659704,
+        "highest": 0.9848899513576204,
+        "delivered": 0.9848157005043409
+      },
+      {
+        "group": "E_MINRTY",
+        "lowest": 0.9756314596385176,
+        "highest": 0.983242662505673,
+        "delivered": 0.9828104603450131
+      }
+    ],
+    "configurations": 324,
+    "undefined": []
+  },
+  "under_noise": {
+    "groups": [
+      {
+        "group": "E_NOVEH",
+        "lowest": 0.9527945015717406,
+        "highest": 0.965563784254178,
+        "delivered": null
+      },
+      {
+        "group": "E_LIMENG",
+        "lowest": 0.9525952748015893,
+        "highest": 0.9624786417040203,
+        "delivered": null
+      },
+      {
+        "group": "E_DISABL",
+        "lowest": 0.9709286269644686,
+        "highest": 0.9796213605020202,
+        "delivered": null
+      },
+      {
+        "group": "E_AGE65",
+        "lowest": 0.9803297607020786,
+        "highest": 0.987620075491085,
+        "delivered": null
+      },
+      {
+        "group": "E_AGE17",
+        "lowest": 0.9750831892032803,
+        "highest": 0.981665688761407,
+        "delivered": null
+      },
+      {
+        "group": "E_MINRTY",
+        "lowest": 0.9739956417178603,
+        "highest": 0.9794382307667114,
+        "delivered": null
+      }
+    ],
+    "configurations": 200,
+    "undefined": []
+  }
+}

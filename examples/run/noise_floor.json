@@ -1,0 +1,29 @@
+{
+  "region_fips": "48201",
+  "k": 20,
+  "draws": 400,
+  "seed": 0,
+  "floor": 0.595168544912427,
+  "floor_statistic": "mean",
+  "mean": 0.595168544912427,
+  "p50": 0.5714285714285714,
+  "p90": 0.6666666666666667,
+  "p95": 0.6666666666666667,
+  "max": 0.75,
+  "identical_share": 0.0,
+  "places_changed": {
+    "mean": 8.52,
+    "median": 8.0,
+    "p90": 10.0,
+    "p95": 10.0,
+    "max": 12
+  },
+  "variables_perturbed": 16,
+  "variables_total": 16,
+  "validity_gate": {
+    "recipe_max_abs_diff": 3.552713678800501e-15,
+    "ordering_spearman": 0.999999853030399
+  },
+  "is_lower_bound": true,
+  "lower_bound_reason": "This floor only propagates the uncertainty published for the CDC SVI vulnerability component (27 matched E_/M_ pairs). Expected annual loss is modelled and ships no margin of error, and the FEMA flood zones and the USGS elevation raster ship none either, so none of their contribution to the priority set is reflected here. The true floor, if every input's uncertainty could be propagated, is at least this large, never smaller."
+}

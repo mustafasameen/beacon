@@ -166,10 +166,12 @@ expected answer, because a priority set has none; the runs are read back with th
 above.
 
 [`examples/run/`](examples/run/) holds one real run end to end, with the figures inline — the
-question, the three things it stopped to ask a person, the four figures it chose to draw, the
-full sweep, and the manifest. Worth opening for what the sweep found: across 72 configurations
-of the agent's own choices, no census tract appears in every one and only twelve appear in at
-least half.
+question, the three things it stopped to ask a person, the three figures it chose to draw, the
+full sweep, the transcript, the staged data and the manifest, so `beacon trace` and
+`beacon reverify` run against it as they would against any run. Worth opening for two things:
+two of the three answers the person gave changed nothing, because the analysis code never
+branched on them, and the run says so in as many words; and across 324 configurations of the
+agent's own choices, no census tract appears in the priority set every time.
 
 ## How it runs
 
