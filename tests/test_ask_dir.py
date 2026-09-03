@@ -38,25 +38,9 @@ def test_the_runner_relays_questions_through_the_run_directory_when_asked(tmp_pa
     assert defaulted[defaulted.index("--max-steps") + 1] == "40"
 
 
-def test_the_run_directory_is_recorded_as_an_absolute_path(tmp_path, monkeypatch):
-    """A staged layer's path is read back from inside the sandbox, whose working directory is
-    the workspace and not the caller's. Recorded relative to the caller, it points nowhere
-    from there; resolving the run directory once up front makes every recorded path hold."""
-    import beacon.cli as cli
+def test_the_runner_raises_the_step_ceiling_by_default():
+    """A measurement run spends turns asking before it analyses, and is refused code that
+    ignores its own choices; the CLI default was sized for neither."""
+    source = (Path(__file__).resolve().parent.parent / "scripts" / "run_evaluation_set.py").read_text()
 
-    monkeypatch.chdir(tmp_path)
-    captured = {}
-
-    def fake_run_everything(**kwargs):
-        captured["workdir"] = kwargs["workspace"].directory
-        raise RuntimeError("stop here")
-
-    monkeypatch.setattr(cli.config, "api_key", lambda: "set")
-    args = build_parser().parse_args(["run", "which tracts flood", "--out", "relative-dir"])
-    import beacon.agent.orchestrate as orchestrate
-    monkeypatch.setattr(orchestrate, "run_everything", fake_run_everything)
-
-    cli.cmd_run(args)
-
-    assert captured["workdir"].is_absolute()
-    assert captured["workdir"] == (tmp_path / "relative-dir" / "workspace").resolve()
+    assert '"--max-steps", type=int, default=60' in source

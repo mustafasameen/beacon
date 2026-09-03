@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repeat", type=int, default=1, metavar="N", help="repetitions per prompt (default 1); repeats feed the coverage comparison")
     parser.add_argument("--top-k", type=int, default=20, dest="top_k")
     parser.add_argument("--ask", action="store_true", help="relay each run's questions to a person through question.json in the run directory, instead of recording the agent's recommendation as a default")
-    parser.add_argument("--max-steps", type=int, default=None, dest="max_steps")
+    parser.add_argument("--max-steps", type=int, default=60, dest="max_steps", help="ceiling on agent loop iterations per run (default 60). A measurement run asks its open questions before any analysis and is refused code that does not read its own choices, so it needs more turns than the CLI default")
     args = parser.parse_args(argv)
 
     rows = [json.loads(line) for line in PROMPTS.read_text().splitlines() if line.strip()]
