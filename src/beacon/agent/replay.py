@@ -24,7 +24,15 @@ the analysis was written in advance and could simply be re-run; this re-runs one
 from __future__ import annotations
 
 import itertools
+import json
+import os
+import shutil
+import tempfile
+import contextlib
+import queue
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Sequence
 
 import pandas as pd
@@ -87,6 +95,11 @@ class Sweep:
     #: multiverse actually executed is narrower than the one recorded, and a report that does
     #: not say so overstates what was examined.
     narrowed: list[str] = field(default_factory=list)
+    #: How many configurations were executed at once. One means the serial path ran, either
+    #: because the design was that small or because building the workers failed and it fell
+    #: back. Recorded so a run that quietly lost its parallelism is visible rather than merely
+    #: slow.
+    workers_used: int = 1
 
     @property
     def failures(self) -> list[ReplayResult]:
@@ -233,6 +246,143 @@ def _screen(
     return kept, screened_out
 
 
+def _default_workers() -> int:
+    """How many configurations to execute at once.
+
+    Each one re-runs the whole analysis in its own process and they never interact, so the
+    only thing that ever serialised them was the single workspace directory they wrote their
+    assignment and read their result through. Left at one core, a 324-configuration design is
+    minutes of a person watching nothing happen.
+
+    Conservative by default: every configuration's process is allowed 2 GB, so the count is
+    held well below the core count rather than at it. ``BEACON_SWEEP_WORKERS`` overrides.
+    """
+    raw = os.environ.get("BEACON_SWEEP_WORKERS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return max(1, min(6, (os.cpu_count() or 1) - 2))
+
+
+@contextlib.contextmanager
+def _worker_slots(workspace: Workspace, sandbox: ExecutionSandbox, workers: int) -> Any:
+    """One workspace directory and sandbox per worker, all reading the same staged layers.
+
+    Threads rather than processes, because every configuration's real work already happens in
+    a subprocess: the pool only has to keep several of those in flight, and a thread waiting on
+    one holds no lock worth having. Processes would also mean re-importing the caller's main
+    module in every worker, which turns any script without a main guard into a fork bomb.
+
+    The staged layers are opened read-only by all of them and are never copied. What each
+    worker needs of its own is the helper module, the assignment it is running, and the result
+    that assignment writes, and those are the only files in its directory.
+    """
+    recorded = json.loads((workspace.directory / "layers.json").read_text())
+    absolute: dict[str, Any] = {}
+    for name, entry in recorded.items():
+        entry = dict(entry)
+        path = Path(entry.get("path", ""))
+        if not path.is_absolute():
+            path = (workspace.directory / path).resolve()
+        if not path.exists():
+            raise ReplayError(f"staged layer {name!r} is not on disk at {path}")
+        entry["path"] = str(path)
+        absolute[name] = entry
+    index_json = json.dumps(absolute, indent=2)
+
+    root = Path(tempfile.mkdtemp(prefix="beacon-sweep-"))
+    with contextlib.ExitStack() as stack:
+        slots = []
+        for index in range(workers):
+            directory = root / f"w{index}"
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "layers.json").write_text(index_json)
+            worker_sandbox = stack.enter_context(ExecutionSandbox(
+                timeout=sandbox.timeout,
+                max_memory_mb=sandbox.max_memory_mb,
+                max_output_bytes=sandbox.max_output_bytes,
+                allow_network=sandbox.allow_network,
+                workdir=directory,
+            ))
+            slots.append((Workspace(directory), worker_sandbox))
+        try:
+            yield slots
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def _execute_design(
+    *,
+    design: list[list[Any]],
+    factor_names: Sequence[str],
+    workspace: Workspace,
+    sandbox: ExecutionSandbox,
+    code: str,
+    on_progress: Any,
+) -> tuple[list[ReplayResult], int]:
+    """Run every configuration, several at a time when there is more than one worker.
+
+    Returns the results in design order, whatever order they finished in, because the
+    decomposition reads them positionally against the design.
+
+    Falls back to running them one at a time if the workers cannot be built or a worker
+    fails outright: a slow sensitivity analysis is worth having and a missing one is not.
+    """
+    total = len(design)
+
+    def _serial() -> list[ReplayResult]:
+        out = []
+        for index, combo in enumerate(design, start=1):
+            out.append(replay_once(
+                sandbox=sandbox, workspace=workspace, code=code,
+                assignment=dict(zip(factor_names, combo)),
+            ))
+            if on_progress is not None:
+                on_progress(index, total)
+        return out
+
+    workers = min(_default_workers(), total)
+    if workers <= 1:
+        return _serial(), 1
+
+    try:
+        with _worker_slots(workspace, sandbox, workers) as slots:
+            free: queue.Queue = queue.Queue()
+            for slot in slots:
+                free.put(slot)
+            results: list[ReplayResult | None] = [None] * total
+
+            def _one(position: int, combo: Sequence[Any]) -> tuple[int, ReplayResult]:
+                worker_workspace, worker_sandbox = free.get()
+                try:
+                    return position, replay_once(
+                        sandbox=worker_sandbox, workspace=worker_workspace, code=code,
+                        assignment=dict(zip(factor_names, combo)),
+                    )
+                finally:
+                    free.put((worker_workspace, worker_sandbox))
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    pool.submit(_one, position, combo)
+                    for position, combo in enumerate(design)
+                ]
+                finished = 0
+                for future in as_completed(futures):
+                    position, result = future.result()
+                    results[position] = result
+                    finished += 1
+                    if on_progress is not None:
+                        on_progress(finished, total)
+        if any(result is None for result in results):
+            raise ReplayError("a worker returned no result")
+        return [r for r in results if r is not None], workers
+    except Exception:  # noqa: BLE001 -- see the docstring: never lose the analysis over this
+        return _serial(), 1
+
+
 def sweep(
     *,
     sandbox: ExecutionSandbox,
@@ -314,17 +464,17 @@ def sweep(
     # shows nothing for its whole duration -- three and a half minutes of a finished-looking
     # screen on one run, ninety on a large design. A person watching cannot tell that from a
     # hang.
-    results = []
-    for index, combo in enumerate(design, start=1):
-        results.append(_run(combo))
-        if on_progress is not None:
-            on_progress(index, len(design))
+    results, workers_used = _execute_design(
+        design=design, factor_names=factor_names, workspace=workspace, sandbox=sandbox,
+        code=code, on_progress=on_progress,
+    )
     return Sweep(
         factor_names=factor_names,
         design=design,
         results=results,
         screened_out=screened_out,
         narrowed=narrowed,
+        workers_used=workers_used,
     )
 
 

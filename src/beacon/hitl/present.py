@@ -53,6 +53,9 @@ def render_question(
     body.append("The agent's reasoning: ", style="bold")
     body.append(f"{choice.rationale}\n\n")
     body.append(question.cost_text)
+    if question.inert_warning:
+        body.append("\n\nBefore you answer: ", style="bold yellow")
+        body.append(question.inert_warning, style="yellow")
     _append_consequence(body, question)
 
     title = f"question {position}/{total}  --  {choice.stage}.{choice.name}"

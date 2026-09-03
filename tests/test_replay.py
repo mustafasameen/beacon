@@ -343,3 +343,85 @@ def test_two_vintages_staged_as_two_layers_are_varied_by_the_replay(tmp_path):
     tops = {r.assignment["acs_vintage"]: r.top_k(1)[0] for r in result.results}
     # The two vintages disagree about which tract is worst, and the sweep shows it.
     assert tops == {"acs_2022": "a", "acs_2021": "b"}
+
+
+def _counting_workspace(tmp_path):
+    """A workspace whose analysis writes a ranking that depends on one choice."""
+    import geopandas as gpd
+    from shapely.geometry import Point
+
+    from beacon.agent.workspace import Workspace
+
+    workspace = Workspace(tmp_path / "ws")
+    workspace.stage("tracts", gpd.GeoDataFrame(
+        {"GEOID": ["a", "b", "c", "d"], "v": [1.0, 2.0, 3.0, 4.0]},
+        geometry=[Point(i, 0) for i in range(4)], crs="EPSG:4326",
+    ), role="boundary", source="test")
+    code = (
+        "import beacon_ws\n"
+        "t = beacon_ws.load('tracts')\n"
+        "w = beacon_ws.choice('w', 1.0)\n"
+        "f = beacon_ws.choice('f', 'up')\n"
+        "t['score'] = t['v'] * float(w) * (1 if f == 'up' else -1)\n"
+        "beacon_ws.save_result(t, 'GEOID', 'score', 'a score', 'tracts', geometry_from=None,\n"
+        "    headline='a headline that says something')\n"
+    )
+    choices = [_choice("w", 1.0, [2.0, 3.0]), _choice("f", "up", ["down"])]
+    return workspace, code, choices
+
+
+def test_the_sweep_runs_configurations_at_once_and_says_how_many(tmp_path, monkeypatch):
+    """Would fail by leaving thirteen cores idle while a person waits on the fourteenth."""
+    monkeypatch.setenv("BEACON_SWEEP_WORKERS", "4")
+    workspace, code, choices = _counting_workspace(tmp_path)
+
+    with ExecutionSandbox(timeout=60, workdir=workspace.directory) as sandbox:
+        swept = sweep(sandbox=sandbox, workspace=workspace, code=code, choices=choices)
+
+    assert swept.workers_used == 4
+    assert len(swept.results) == 6
+    assert all(r.ok for r in swept.results)
+
+
+def test_running_them_at_once_gives_exactly_what_running_them_in_turn_gives(tmp_path, monkeypatch):
+    """The measurement must not depend on how many workers happened to be free.
+
+    Each configuration writes its assignment and reads its result through files, so sharing
+    one directory between workers would cross them silently: the run would still finish, and
+    the effects would be wrong.
+    """
+    outcomes = {}
+    for workers in ("1", "4"):
+        monkeypatch.setenv("BEACON_SWEEP_WORKERS", workers)
+        workspace, code, choices = _counting_workspace(tmp_path / workers)
+        with ExecutionSandbox(timeout=60, workdir=workspace.directory) as sandbox:
+            swept = sweep(sandbox=sandbox, workspace=workspace, code=code, choices=choices)
+        outcomes[workers] = [
+            (tuple(sorted((str(k), str(v)) for k, v in r.assignment.items())), r.ok, tuple(r.top_k(4)))
+            for r in swept.results
+        ]
+
+    assert outcomes["1"] == outcomes["4"]
+
+
+def test_a_sweep_that_cannot_build_its_workers_still_runs(tmp_path, monkeypatch):
+    """Would fail by losing the whole sensitivity analysis to a problem with parallelism.
+
+    Parallelism is an optimisation. If the per-worker directories cannot be built, the right
+    outcome is a slow sweep, not a run that delivers an answer with no effects behind it.
+    """
+    from beacon.agent import replay as replay_module
+
+    monkeypatch.setenv("BEACON_SWEEP_WORKERS", "4")
+
+    def _no_workers(*_args, **_kwargs):
+        raise OSError("no room for worker directories")
+
+    monkeypatch.setattr(replay_module, "_worker_slots", _no_workers)
+    workspace, code, choices = _counting_workspace(tmp_path)
+
+    with ExecutionSandbox(timeout=60, workdir=workspace.directory) as sandbox:
+        swept = sweep(sandbox=sandbox, workspace=workspace, code=code, choices=choices)
+
+    assert swept.workers_used == 1
+    assert len(swept.results) == 6 and all(r.ok for r in swept.results)

@@ -841,3 +841,57 @@ def test_a_choice_whose_values_are_lists_can_be_asked_with_its_consequence():
     assert impacts[0].entering == ["d"] and impacts[0].leaving == ["c"]
     assert consequence_always_in_count(question) == 1
     assert option_key(["a", ["b", 1]]) == ("a", ("b", 1)) and option_key("x") == "x"
+
+
+def test_a_question_the_analysis_cannot_act_on_says_so_before_it_is_answered(tmp_path):
+    """Would fail by letting a person pick a threshold and believe they changed the answer.
+
+    Observed on two live runs: a choice escalated after the analysis had finished, answered,
+    recomputed under the answer, and the delivered number was the agent's own to the last
+    digit, because the code never read that choice. The run said so afterwards; a person
+    deserves to know before they spend a decision on it.
+    """
+    from beacon.agent.verify import Decision
+    from beacon.hitl.model import build_question
+    from beacon.manifest import Choice, ChoiceKind, Settlement
+
+    choice = Choice(stage="analyst", name="cut", taken=0.8, alternatives=[0.5],
+                    kind=ChoiceKind.VALUE, settled_by=Settlement.HUMAN, rationale="where to cut")
+    decision = Decision(choice="cut", route="ask", basis="value-laden")
+
+    acts = build_question(decision, choice, None, acts_on_answer=True)
+    inert = build_question(decision, choice, None, acts_on_answer=False)
+
+    assert acts.inert_warning == ""
+    assert "never reads this choice" in inert.inert_warning
+    assert "still worth answering" in inert.inert_warning
+
+
+def test_run_hitl_marks_a_question_whose_choice_the_code_never_binds(tmp_path):
+    """Would fail by warning on every question, or on none, instead of the unbound ones."""
+    from beacon.agent.verify import Decision
+    from beacon.hitl.session import run_hitl
+    from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+
+    manifest = Manifest(prompt="which tracts")
+    for name in ("bound_one", "loose_one"):
+        manifest.record_choice(Choice(
+            stage="analyst", name=name, taken="a", alternatives=["b"], kind=ChoiceKind.VALUE,
+            settled_by=Settlement.DEFAULT, rationale="r", question=f"settle {name}?",
+        ))
+    decisions = [Decision(choice="bound_one", route="ask", basis="value-laden"),
+                 Decision(choice="loose_one", route="ask", basis="value-laden")]
+    seen: list[dict] = []
+
+    def answerer(payload):
+        seen.append(payload)
+        return payload["recommended"]
+
+    run_hitl(manifest, decisions, answerer=answerer,
+             analysis_code="x = beacon_ws.choice('bound_one', 'a')")
+
+    by_choice = {p["choice"]: p for p in seen}
+    assert by_choice["bound_one"]["acts_on_answer"] is True
+    assert by_choice["bound_one"]["note"] is None
+    assert by_choice["loose_one"]["acts_on_answer"] is False
+    assert "never reads this choice" in by_choice["loose_one"]["note"]

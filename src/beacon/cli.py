@@ -358,6 +358,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 consequences=run.verified.consequences,
                 defaults=args.defaults,
                 answerer=answerer,
+                analysis_code=run.analysis_code,
                 commit_first=True,
             )
             if summary.answered_by_human:
@@ -541,6 +542,27 @@ def cmd_reverify(args: argparse.Namespace) -> int:
         for path in written.values():
             print(f"wrote      {path}")
     return 0
+
+
+def cmd_expert(args: argparse.Namespace) -> int:
+    """Collect an expert's verdict on the checks a set of finished runs raised, or report them.
+
+    The review already carries a slot per check for this; what was missing was any way for a
+    person who is not going to edit JSON to fill it. One file per reviewer, so two people
+    marking the same runs neither collide nor see each other's answers before they answer.
+    """
+    from beacon.check import expert
+
+    if args.report:
+        return expert.report(args.runs)
+    if not args.reviewer:
+        print("say who is marking: beacon expert RUNS --as 'Your Name'", file=sys.stderr)
+        print("or read what has been marked already: beacon expert RUNS --report",
+              file=sys.stderr)
+        return 2
+    return expert.mark(
+        args.runs, args.reviewer, everything=args.all, limit=args.limit,
+    )
 
 
 def cmd_coverage(args: argparse.Namespace) -> int:
@@ -820,6 +842,34 @@ def build_parser() -> argparse.ArgumentParser:
              "this pass; the rest of the run's files are left as written",
     )
     p_reverify.set_defaults(func=cmd_reverify)
+
+    p_expert = subparsers.add_parser(
+        "expert", help="record an expert's verdict on the checks a run raised, or report them"
+    )
+    p_expert.add_argument(
+        "runs", type=Path, metavar="RUNS_DIR",
+        help="a directory of finished runs, each holding a review.json",
+    )
+    p_expert.add_argument(
+        "--as", dest="reviewer", default="", metavar="NAME",
+        help="who is marking; their answers are written to RUNS_DIR/expert/<name>.json",
+    )
+    p_expert.add_argument(
+        "--report", action="store_true",
+        help="read every reviewer's file back and report agreement by failure type",
+    )
+    p_expert.add_argument(
+        "--all", action="store_true",
+        help=(
+            "offer every check, not only the ones the review says a person has to decide. "
+            "About thirty per run rather than five"
+        ),
+    )
+    p_expert.add_argument(
+        "--limit", type=int, default=None, metavar="N",
+        help="stop after N unmarked checks this sitting; the rest keep for next time",
+    )
+    p_expert.set_defaults(func=cmd_expert)
 
     p_coverage = subparsers.add_parser(
         "coverage",

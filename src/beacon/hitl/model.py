@@ -97,6 +97,11 @@ class Question:
     kind_explanation: str
     cost_text: str
     consequence: Consequence | None = None
+    #: Set when the analysis code never reads this choice, so whatever the person picks, the
+    #: delivered answer is the one the agent already computed. Said before they answer rather
+    #: than discovered afterwards: a question that cannot change anything is still worth
+    #: recording, and is not worth anyone believing they have just changed something.
+    inert_warning: str = ""
 
     @property
     def recommended(self) -> Any:
@@ -108,6 +113,8 @@ def build_question(
     choice: Choice,
     sensitivity: Sensitivity | None,
     consequence: Consequence | None = None,
+    *,
+    acts_on_answer: bool = True,
 ) -> Question:
     """Assemble a Question from a routed decision and the Choice it refers to.
 
@@ -140,6 +147,12 @@ def build_question(
         kind_explanation=_KIND_EXPLANATION.get(choice.kind, ""),
         cost_text=describe_cost(choice, sensitivity),
         consequence=consequence,
+        inert_warning=(
+            "" if acts_on_answer else
+            "The analysis code never reads this choice, so your answer will be recorded and "
+            "the delivered answer will not change. It is still worth answering: the record is "
+            "what says the question was put to a person and what they said."
+        ),
     )
 
 

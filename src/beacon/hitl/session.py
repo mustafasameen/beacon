@@ -48,6 +48,7 @@ def run_hitl(
     answers: Mapping[str, Any] | None = None,
     defaults: bool = False,
     answerer: Any = None,
+    analysis_code: str | None = None,
     commit_first: bool = False,
     interactive: bool | None = None,
     console: Console | None = None,
@@ -107,12 +108,22 @@ def run_hitl(
     records: list[HitlRecord] = []
     used_choices: set[int] = set()
     defaulted_count = 0
+    # Which choices the analysis can actually act on. A question asked after the analysis has
+    # run may name a choice the code never bound, and answering it then changes nothing --
+    # observed on two live runs, where a person picked a threshold and the delivered number
+    # was the agent's own to the last digit. Said in the question rather than found later.
+    bound_names: set[str] = set()
+    if analysis_code is not None:
+        from beacon.agent.verify import _BOUND_CHOICE
+
+        bound_names = set(_BOUND_CHOICE.findall(analysis_code))
 
     for position, decision in enumerate(ask_decisions, start=1):
         choice = _match_choice(manifest, decision, used_choices)
         used_choices.add(id(choice))
         question = build_question(
-            decision, choice, sensitivity, consequences.get(choice.name) if consequences else None
+            decision, choice, sensitivity, consequences.get(choice.name) if consequences else None,
+            acts_on_answer=choice.name in bound_names if analysis_code is not None else True,
         )
         # Under commit_first the panel is drawn twice: once without the agent's pick, and again
         # with it after the person has answered, so they can see whether they agreed. What is
@@ -275,6 +286,8 @@ def _ask_through(
         "kind": question.kind_label,
         "rationale": getattr(choice, "rationale", ""),
         "cost": question.cost_text,
+        "acts_on_answer": not question.inert_warning,
+        "note": question.inert_warning or None,
         "consequences": [
             {"alternative": i.alternative, "enters": i.entering_total, "leaves": i.leaving_total}
             for i in impacts
