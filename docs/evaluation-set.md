@@ -40,7 +40,7 @@ is how twelve requests cover ten shapes.
 | W1 | Published correlation between the two candidate vulnerability indices, 0.46 county and 0.64 tract | Motivating magnitude |
 | W2 | The published quantities behind each weighting, carried with the frontier | Internal consistency of the frontier and curve |
 | L1 | Published reproduction of the founding tables, four weights specifications by two variance assumptions | Exact match on standard deviates |
-| L2 | Two national per-tract distance datasets, one straight-line and one road-network | Agreement against the declared convention |
+| L2 | Two national per-tract distance datasets: straight-line from the tract centroid to the nearest hospital, and straight-line from the population-weighted ZIP centroid to the nearest emergency department | Agreement against the declared convention |
 | D1 | Two federal screening tools with published recipes and per-tract designations | Exact match on designation |
 | C2 | The loss and population totals it is a share of, recomputed from the same staged inputs | Arithmetic reproduction |
 
@@ -62,8 +62,10 @@ riverine while most road flooding is pluvial, so even a matched reference would 
 rather than impassability. The run is reported; it is not reference-compared.
 
 **L2** has two references that disagree with each other by construction: one measures
-straight-line distance from population-weighted centroids, the other road-network time from
-geometric centroids. A run declares which convention it is scored against.
+straight-line distance from the geometric tract centroid to the nearest hospital, the other
+straight-line distance from the population-weighted ZIP centroid to the nearest emergency
+department, which excludes hospitals without one. A run declares which convention it is scored
+against.
 
 **R2** is two requests with one reference. For flood, the released flags are binary across twelve
 storm-surge scenarios: summed, they give thirteen exposure levels, but 352 of 682 facilities never
