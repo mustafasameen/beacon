@@ -437,13 +437,16 @@ def _check_sentinel_values(state: State) -> list[Finding]:
             )
     # A staged input carrying sentinels is not wrong in itself -- CDC ships them -- but it is
     # the thing the analysis has to mask, and a run that did not shows it downstream as a score
-    # no index could produce. Named per layer so a reader can go straight to the column.
+    # no index could produce. One finding per layer: the SVI table carries the same -999 rows
+    # through ninety columns, and ninety findings say less than one that names the layer, the
+    # rows and a few of the columns.
     for name, layer in (state.layers or {}).items():
         frame = getattr(layer, "data", None)
         columns = getattr(frame, "columns", None)
         if columns is None:
             continue
         geometry_columns = _geometry_column_names(frame)
+        hit: dict[str, int] = {}
         for column in columns:
             if column in geometry_columns:
                 continue
@@ -454,21 +457,26 @@ def _check_sentinel_values(state: State) -> list[Finding]:
                 count = int(series.isin(_SENTINELS).sum())
             except Exception:  # noqa: BLE001 -- an unreadable column is not a finding
                 continue
-            if not count:
-                continue
-            findings.append(
-                Finding(
-                    severity="warning",
-                    stage=STAGE,
-                    message=(
-                        f"staged layer '{name}' column '{column}' carries {count} sentinel "
-                        f"value(s) ({sentinel_list}); the analysis must mask them before "
-                        "reading the column"
-                    ),
-                    remedy=f"mask the sentinel rows of '{name}.{column}' wherever it is read",
-                    code=f"sentinel_values:{name}.{column}",
-                )
+            if count:
+                hit[str(column)] = count
+        if not hit:
+            continue
+        worst = max(hit.values())
+        shown = ", ".join(f"{col} ({n})" for col, n in list(hit.items())[:4])
+        more = f" and {len(hit) - 4} more" if len(hit) > 4 else ""
+        findings.append(
+            Finding(
+                severity="warning",
+                stage=STAGE,
+                message=(
+                    f"staged layer '{name}' carries sentinel values ({sentinel_list}) in "
+                    f"{len(hit)} column(s), up to {worst} row(s) each: {shown}{more}; the "
+                    "analysis must mask them wherever these columns are read"
+                ),
+                remedy=f"mask the sentinel rows of '{name}' before any of its columns is read",
+                code=f"sentinel_values:{name}",
             )
+        )
     return findings
 
 

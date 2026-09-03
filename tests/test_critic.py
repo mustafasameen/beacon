@@ -609,9 +609,9 @@ def test_sentinels_in_a_staged_layer_are_named_by_layer_and_column():
 
     findings = _critic.run(Manifest(prompt="p"), state)
 
-    hits = [f for f in findings if f.code == "sentinel_values:svi.RPL_THEMES"]
+    hits = [f for f in findings if f.code == "sentinel_values:svi"]
     assert len(hits) == 1 and hits[0].severity == "warning"
-    assert "1 sentinel" in hits[0].message
+    assert "RPL_THEMES (1)" in hits[0].message and "1 column(s)" in hits[0].message
 
 
 

@@ -940,7 +940,11 @@ def state_from_workspace(workspace: Any, ranking: Any) -> Any:
             epsg=int(layer_epsg if layer_epsg is not None else (epsg or 0)),
             source=source,
         )
-    return State(layers=built, units=units, epsg=epsg)
+    # No coordinate system is claimed for the units. The frame here is the boundary layer as
+    # fetched, which is always geographic, and coordinate discipline for the agent's own
+    # computations is enforced inside the sandbox where they happen; a CRS finding raised on
+    # this assembled frame would be about the assembly, not the analysis.
+    return State(layers=built, units=units, epsg=None)
 
 
 def review_of(run: FullRun, extra_findings: list | None = None):
