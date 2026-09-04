@@ -6,7 +6,7 @@ its own and the file can be extended without rewriting it.
 
 ## Why these twelve
 
-There is no accuracy leaderboard for this task and no ground truth to score against — a priority
+There is no accuracy leaderboard for this task and no ground truth to score against. A priority
 set is not right or wrong, it is defensible or not. So the set is not built to be scored. It
 is built to **cover**: every question shape the system answers, against every hazard and every
 unit type it handles, across five counties in three states.

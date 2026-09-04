@@ -85,6 +85,17 @@ Model names are passed through unchanged, never rewritten. `ANTHROPIC_API_KEY` a
 `BEACON_MODEL` exists so a gateway with its own model names can be used without editing source.
 Left unset, the default is a current Anthropic model id.
 
+A gateway that translates `/v1/messages` for a non-Anthropic model does not always translate its
+streaming form. The stream opens, carries no content, and closes, which reads as a model that
+declined to answer rather than as a transport that failed. BEACON treats a stream that ends with
+no stop reason as a failed transport, not an answer: it records the model, reissues the same
+request unstreamed, and skips the streaming attempt for the rest of the run. That costs one round
+trip, once. Naming the model skips even that:
+
+```bash
+BEACON_NO_STREAM=gpt-5.1                         # comma-separated
+```
+
 A free [Census API key](https://api.census.gov/data/key_signup.html) in `CENSUS_API_KEY` unlocks
 demographic sources; without it the run proceeds and says what it could not fetch. Only `beacon
 run` and the two UIs need a model key -- `beacon sources` and `beacon check` do not.

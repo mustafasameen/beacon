@@ -76,6 +76,37 @@ _REJECTS_THINKING: set[str] = set()
 #: price for every turn, which is what happened before caching was requested at all.
 _REJECTS_CACHE: set[str] = set()
 
+def _known_not_to_stream() -> set[str]:
+    """Models this deployment already knows cannot stream, from ``BEACON_NO_STREAM``.
+
+    Discovery costs one opened stream per process, and a stream that is never terminated is not
+    free at the other end: a gateway counts it against a parallel-request allowance until it
+    times out, so a series of short runs against such a model can exhaust that allowance and
+    the runs that follow fail with a 429 that has nothing to do with them. Naming the model here
+    skips the discovery attempt, and with it the abandoned connection.
+
+    Discovery still works when this is unset. This only lets an operator who has already paid
+    for the answer avoid paying again.
+    """
+    raw = os.environ.get("BEACON_NO_STREAM", "")
+    return {name.strip() for name in raw.split(",") if name.strip()}
+
+
+#: Endpoints whose streaming translation does not work, discovered the same way as the other
+#: two: by asking, and reading what came back. A gateway that fronts several model families
+#: can serve one of them a stream that opens and is never filled, which is not an error the
+#: transport reports. Recorded per model so the fallback is paid once, not every turn.
+_REJECTS_STREAMING: set[str] = _known_not_to_stream()
+
+#: How long the fallback allows one non-streamed response to take. The SDK refuses a
+#: non-streamed request whose response it estimates could outlast the client timeout, and it
+#: refuses before sending, so the default timeout is what makes a large ``max_tokens`` look
+#: impossible rather than any limit at the endpoint. Raising the timeout for this one request
+#: lifts the refusal, which is what lets a model on the list above keep the same output budget
+#: as a model that streams. Equal budgets matter: a smaller one is a different condition, and
+#: comparing runs across models is the whole reason for reaching a second model family at all.
+_NON_STREAM_TIMEOUT_S = 900.0
+
 
 def _usage_of(response: Any) -> dict[str, int]:
     """The token counts one response reports, as plain ints, or an empty dict if it has none.
@@ -171,6 +202,32 @@ def _model_extras(model: str, effort: str) -> dict[str, object]:
     if model in _REJECTS_THINKING:
         return {}
     return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
+
+
+def _is_truncated_stream(response: Any) -> bool:
+    """Whether this accumulated message is the shape a stream leaves when it never finished.
+
+    A completed message always carries a ``stop_reason``; the field is populated from the
+    ``message_delta`` event, which is also what carries the token counts. A response with no
+    ``stop_reason`` at all therefore did not merely come back empty, it came back from a stream
+    that stopped before its terminal events, and the accumulated content is whatever had
+    arrived by then. Observed through the gateway as ``message_start`` and
+    ``content_block_start`` and then nothing: no deltas, no ``message_stop``, no usage, and no
+    exception anywhere in the transport.
+
+    Checked rather than assumed because the failure is silent. Without this the run reports
+    that the model declined to act, which is a claim about the model, from evidence that is
+    only about the connection.
+    """
+    if getattr(response, "stop_reason", None) is not None:
+        return False
+    text = "".join(
+        getattr(block, "text", "") for block in (getattr(response, "content", None) or [])
+    )
+    return not text.strip() and not any(
+        getattr(block, "type", None) == "tool_use"
+        for block in (getattr(response, "content", None) or [])
+    )
 
 
 def _is_thinking_refusal(exc: Exception) -> bool:
@@ -598,8 +655,17 @@ class AgentRuntime:
             return kwargs
 
         def send_once() -> Any:
-            with self.client.messages.stream(**build()) as stream:
-                response = stream.get_final_message()
+            if self.model in _REJECTS_STREAMING:
+                response = self._send_unstreamed(build())
+            else:
+                with self.client.messages.stream(**build()) as stream:
+                    response = stream.get_final_message()
+                # A stream that stopped before its terminal events has told us nothing about
+                # what the model would have done. Record the endpoint, and ask the same
+                # question again over a transport it answers on.
+                if _is_truncated_stream(response):
+                    _REJECTS_STREAMING.add(self.model)
+                    response = self._send_unstreamed(build())
             counts = _usage_of(response)
             if counts:
                 getattr(self, "_usage", []).append(counts)
@@ -634,6 +700,18 @@ class AgentRuntime:
             ) from exc
         except anthropic.APIConnectionError as exc:
             raise AgentRuntimeError(f"could not reach the API: {exc}") from exc
+
+    def _send_unstreamed(self, kwargs: dict[str, Any]) -> Any:
+        """Issue the same request without streaming, for an endpoint that cannot stream.
+
+        ``max_tokens`` is passed through untouched. The only thing this changes is the client
+        timeout, which is what the SDK's refusal is actually about: it will not send a
+        non-streamed request whose response it estimates could outlast that timeout. Lifting the
+        timeout for this request keeps the output budget identical to the streamed path, so a
+        model reached through the fallback is not quietly given less room to write than its
+        peers.
+        """
+        return self.client.with_options(timeout=_NON_STREAM_TIMEOUT_S).messages.create(**kwargs)
 
 
 def _to_api_tool(tool: ToolSpec) -> dict[str, Any]:
