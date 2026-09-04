@@ -65,7 +65,7 @@ cp .env.example .env
 
 BEACON talks to any endpoint serving the **Anthropic Messages API**. That is a protocol, not a
 vendor: Anthropic's own API, a LiteLLM proxy, a university or company gateway such as UF
-Navigator, or a local server all qualify — and a gateway fronting OpenAI or other vendors'
+Navigator, or a local server all qualify, and a gateway fronting OpenAI or other vendors'
 models works too, because what matters is that `/v1/messages` answers, not who made the model
 behind it.
 
@@ -146,7 +146,7 @@ three states, each annotated with the capability it reaches. Nothing scores them
 expected answer, because a priority set has none; the runs are read back with the two commands
 above.
 
-[`examples/run/`](examples/run/) holds one real run end to end, with the figures inline — the
+[`examples/run/`](examples/run/) holds one real run end to end, with the figures inline; the
 question, the three things it stopped to ask a person, the three figures it chose to draw, the
 full sweep, the transcript, the staged data and the manifest, so `beacon trace` and
 `beacon reverify` run against it as they would against any run. Worth opening for two things:
@@ -180,7 +180,7 @@ it ranks follows from what was asked: census tracts, hospitals, schools, shelter
 | **Grade against measured noise** | Effects are compared against the movement produced by resampling the input data inside its own published margins. An effect smaller than that has not been shown to be an effect |
 | **Show what the weighting decides** | When a result declares the competing quantities behind its score, the frontier and the full weight curve are computed from them. A ranking reports one position in a disagreement; the curve says which units no weighting can dismiss, and where the answer actually changes |
 | **Compute the geography, never describe it** | Size, true edge-to-edge distance, the topological predicates, and which candidates are nearest to each target are operators the analysis calls, not statements it writes. Asked to describe a spatial pattern without computing one, a language model produces a fluent and invented answer; these return numbers instead |
-| **Check independently** | A critic reads the run record and the outputs rather than the reasoning that produced them, and reports what it finds — including choices the analysis never read, and ties that the priority-set cutoff split arbitrarily. A reliability review, by Yuran Sun, then says whether the run can be released, released with caveats, or must wait for an expert: only a check that measured something can hold a run, and every check carries a stable identifier and a slot for the expert's verdict |
+| **Check independently** | A critic reads the run record and the outputs rather than the reasoning that produced them, and reports what it finds, including choices the analysis never read, and ties that the priority-set cutoff split arbitrarily. A reliability review, by Yuran Sun, then says whether the run can be released, released with caveats, or must wait for an expert: only a check that measured something can hold a run, and every check carries a stable identifier and a slot for the expert's verdict |
 
 ## Data
 
@@ -247,7 +247,7 @@ asks for readings by term and picks from what it finds.
 A data source is one module under `src/beacon/sources/`, subclassing `Source` or
 `ArcGISFeatureSource` and registered by name with `@register`. Alongside the endpoint it carries a
 **handbook**: a `PARAMETERS` mapping naming exactly the arguments the source reads, and a docstring
-saying what comes back and — as importantly — what does not. The agent reads that handbook before
+saying what comes back and, as importantly, what does not. The agent reads that handbook before
 it fetches, so anything the handbook omits it has to rediscover from the data. Two examples of why
 that matters:
 
