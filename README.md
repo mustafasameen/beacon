@@ -65,13 +65,12 @@ cp .env.example .env
 ```
 
 BEACON talks to any endpoint serving the **Anthropic Messages API**. That is a protocol, not a
-vendor: Anthropic's own API, a LiteLLM proxy, a university or company gateway such as UF
-Navigator, or a local server all qualify, and a gateway fronting OpenAI or other vendors'
-models works too, because what matters is that `/v1/messages` answers, not who made the model
-behind it.
+vendor: Anthropic's own API, a proxy, a university gateway, or a local server all qualify, and a
+gateway fronting another vendor's models works too. The evaluation runs here used
+`claude-4.5-sonnet`; two further model families are reported in the paper.
 
-Set the key your provider issued, the endpoint if it is not Anthropic's own, and the model
-named the way your endpoint names it:
+Set the key your provider issued, the endpoint if it is not Anthropic's own, and the model named
+the way your endpoint names it:
 
 ```bash
 BEACON_API_KEY=...                              # no expected prefix
@@ -79,26 +78,13 @@ BEACON_BASE_URL=https://your-gateway.example.edu  # omit for Anthropic directly
 BEACON_MODEL=claude-4.5-sonnet                   # whatever YOUR endpoint calls it
 ```
 
-Model names are passed through unchanged, never rewritten. `ANTHROPIC_API_KEY` and
-`ANTHROPIC_BASE_URL` also work, so an environment that already exports them needs no change.
+Model names pass through unchanged. A free
+[Census API key](https://api.census.gov/data/key_signup.html) in `CENSUS_API_KEY` unlocks the
+demographic sources; without it a run proceeds and reports what it could not fetch.
+[`.env.example`](.env.example) documents every setting, including the sweep cap, the cache window,
+and the gateways that need their streaming form disabled.
 
-`BEACON_MODEL` exists so a gateway with its own model names can be used without editing source.
-Left unset, the default is a current Anthropic model id.
-
-A gateway that translates `/v1/messages` for a non-Anthropic model does not always translate its
-streaming form. The stream opens, carries no content, and closes, which reads as a model that
-declined to answer rather than as a transport that failed. BEACON treats a stream that ends with
-no stop reason as a failed transport, not an answer: it records the model, reissues the same
-request unstreamed, and skips the streaming attempt for the rest of the run. That costs one round
-trip, once. Naming the model skips even that:
-
-```bash
-BEACON_NO_STREAM=gpt-5.1                         # comma-separated
-```
-
-A free [Census API key](https://api.census.gov/data/key_signup.html) in `CENSUS_API_KEY` unlocks
-demographic sources; without it the run proceeds and says what it could not fetch. Only `beacon
-run` and the two UIs need a model key -- `beacon sources` and `beacon check` do not.
+## Running it
 
 ```bash
 beacon sources          # what data sources are registered
@@ -113,9 +99,7 @@ beacon reverify RUN     # re-run a finished run's measurement half with no model
 
 A run with no terminal can still put its questions to a person: with `--ask-dir` every question
 is written to a file and the run waits for the answer beside it, recorded as that person's
-decision. Without it, or with `--defaults`, the agent's own recommendation stands and is
-recorded as a default. `scripts/run_evaluation_set.py` drives one such run per request and
-continues an interrupted one from its checkpoint under `--resume`.
+decision. Without it the agent's own recommendation stands and is recorded as a default.
 
 The hazard and the county come from the request. Any US county resolves live against the Census
 Bureau's own boundary tables. There is no hazard-to-source routing table: the agent lists the
@@ -134,21 +118,10 @@ PYTHONPATH=src chainlit run src/beacon/ui/chat.py --port 8000
 ```
 
 Then open http://localhost:8000. Four starter questions are offered on the greeting; clicking one
-is the shortest path to a full run. A run takes a few minutes -- most of it is the sweep, which
-re-executes the analysis once per combination of the agent's own choices and reports its progress
-as it goes.
-
-Add `-w` to reload on save while developing, and `--headless` to stop it opening a browser tab
-by itself. Each browser session gets its own working directory under the system temp directory
-(`beacon-chat-*`) holding every layer, the ranking, the maps, the sweep, the manifest and a
-machine-readable record of the run; nothing is written into the repository. See
-[docs/ui.md](docs/ui.md) for more.
-
-There is also a Streamlit viewer that renders a finished run's output directory as a page:
-
-```bash
-PYTHONPATH=src streamlit run src/beacon/ui/app.py
-```
+is the shortest path to a full run. A run takes a few minutes, most of it the sweep, which
+re-executes the analysis once per combination of the agent's own choices. Each session writes its
+layers, ranking, maps, sweep and manifest to its own directory outside the repository.
+[docs/ui.md](docs/ui.md) covers the viewer for a finished run and the development flags.
 
 ## A worked example
 
@@ -249,28 +222,14 @@ src/beacon/
 
 ## Extending it
 
-A contested word is one file under `src/beacon/definitions/`, named for the term, holding two or
-more readings. Each reading carries an id the run records, one sentence saying what the word is
-taken to mean under it, and either the columns it is computed from or the operation it applies. A
-term with a single reading is refused: that is a definition handed down rather than a choice, and
-it would reach the record with no alternatives to replay against. Nothing else changes; the agent
-asks for readings by term and picks from what it finds.
+A contested word is one file under `src/beacon/definitions/` holding two or more readings. A term
+with a single reading is refused: that is a definition handed down rather than a choice, and it
+would reach the record with no alternatives to replay against.
 
-A data source is one module under `src/beacon/sources/`, subclassing `Source` or
-`ArcGISFeatureSource` and registered by name with `@register`. Alongside the endpoint it carries a
-**handbook**: a `PARAMETERS` mapping naming exactly the arguments the source reads, and a docstring
-saying what comes back and, as importantly, what does not. The agent reads that handbook before
-it fetches, so anything the handbook omits it has to rediscover from the data. Two examples of why
-that matters:
-
-- `cms_hospitals` publishes facility records with **no coordinates**, and its docstring says so.
-  An agent that cannot read that spends tool calls discovering it from the payload instead.
-- FEMA's facility layers use `-1` and `-2` for an unknown count. Multiplying a hazard score by one
-  produces negative risk, which sorts to the bottom of a ranking. The handbook says to treat a
-  negative count as missing.
-
-`tests/test_sources.py` enforces the contract: every registered source must declare exactly the
-parameters its `build_request` reads, checked against the source text rather than trusted.
+A data source is one module under `src/beacon/sources/`, registered by name, carrying a
+**handbook**: the arguments it reads, what comes back, and what does not. The agent reads the
+handbook before it fetches, so anything omitted there it has to rediscover from the data.
+`tests/test_sources.py` checks each source's declared parameters against its own source text.
 
 ## License
 
