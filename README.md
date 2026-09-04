@@ -2,11 +2,9 @@
 
 A geospatial agent for natural-hazard risk analysis.
 
-BEACON takes a plain-language question about disaster risk, finds and fetches the open
-government data it needs, and writes and runs the analysis itself — the maps and figures it
-returns are the ones it decided the question called for, not a fixed set chosen in advance.
-Alongside the answer it reports something most analyses leave implicit: **how much of it was
-decided by the evidence and how much by a judgement the system made.**
+BEACON takes a plain-language question about disaster risk, fetches the open data it needs,
+writes and runs the analysis itself, and reports beside the answer **how much of it was decided
+by the evidence and how much by a judgement the system made.**
 
 Ask it *"which neighbourhoods in Miami-Dade are most exposed to hurricane flooding, and which
 of those have the least capacity to recover?"* and it will stop to ask you what "capacity to
@@ -16,54 +14,36 @@ recover" should mean before it computes anything, because no measurement settles
 
 ## The idea
 
-Building a risk assessment involves dozens of small decisions that nobody writes down. Which flood
-depth counts as inundation. Whether a hazard raster is reduced to a mean or a maximum over each
-neighbourhood. Which facilities count as critical. What "vulnerable" means. Each of these is
-defensible, each one moves the answer, and a system that silently picks one presents a contestable
+A risk assessment rests on analytic choices that are rarely written down: which flood zones
+count, how a hazard raster is reduced onto a neighbourhood, what "vulnerable" means. Each is
+defensible, each moves the answer, and a system that silently picks one presents a contestable
 result as a settled one.
 
-BEACON records every such decision along with the alternatives it did not take, then measures how
-far the priority set moves when they are varied. Three things follow from that measurement.
+BEACON records every such choice with the alternatives it declined, then re-executes its own
+code once per combination of those alternatives and measures how far the priority set moves.
+That measurement does three things no single ranking can.
 
-**The threshold is measured, not assumed.** Before any effect can be called an effect, the system
-establishes a noise floor by resampling the input data within its own published margins of error
-and recording how much the answer moves with no analytic choice changed. American Community Survey
-estimates carry large margins at tract level, so this floor is usually not small. An effect that
-does not clear it has not been shown to be an effect.
+**It calibrates against a measured floor.** The system resamples the input data within its
+published margins of error, with no analytic choice changed, and records how far the answer
+moves on noise alone. An effect that does not clear that floor is not reported as an effect.
 
-**Choices are varied together, not one at a time.** Varying one input at a time recovers only the
-first-order term, so a choice that looks harmless alone and matters in combination is reported as
-harmless. BEACON reports both a first-order and a total-effect index per choice, and the gap
-between them is the interaction that one-at-a-time analysis cannot see.
+**It attributes movement to choices, including their interactions.** Because the recorded
+alternatives are enumerated completely, the variance decomposition is exact, with a
+first-order and a total-effect index per choice; the gap between them is the interaction a
+one-at-a-time analysis cannot see.
 
-**What no measurement can settle is escalated.** Some choices are technical disagreements that
-evidence can in principle resolve. Others encode a position about what matters, such as weighting
-immediate life safety against long-term recovery, and no amount of measurement resolves those. The
-system routes each choice accordingly: settle it, report a range across the alternatives, or put it
-to a person.
+**It routes what no measurement settles.** A choice a published standard fixes is settled. A
+technical choice is settled or reported as a range by whether its movement clears the floor. A
+choice about priorities, such as weighting immediate life safety against long-term recovery,
+goes to a person with its measured consequences attached, whatever its size.
 
-**A measurement over recorded choices is worth what the record is worth.** A decision the
-analysis made without recording it is fixed for the whole sweep, so the sweep cannot see it and
-reports a stability the run does not have. Running one request several times and comparing the
-spread between answers against the spread the record reproduces says what share of the system's
-own variability its record accounts for.
+Two checks bound what the record is worth. Running one request several times and comparing the
+spread between answers against the spread the record reproduces gives the share of the system's
+own variability its record explains. And an audit traces every number in a write-up to the code
+that ran, separating a quantity that was computed from one that was typed.
 
-Two readers run over finished runs. One ranks the walls runs hit by how many separate runs hit
-each, since a failure in six runs is a defect and a failure in one is an incident. The other
-checks every number in a write-up against the code that ran: a quantity is computed when it
-appears in a cell's output and nowhere in that cell's source, and typed when it appears in both.
-A measurement that was typed was not measured, and that difference is invisible in the output
-alone.
-
-The deliverable is therefore not a single map. It is a result under each competing definition,
-the core that survives all of them, and a plain statement of what was decided by whom.
-
-Most answers are an ordered set of places or assets — tracts, hospitals, road segments. A
-question that asks for a quantity gets one instead, recomputed under the same alternatives as any
-ranking. When the question weighs two goods against each other, the result also carries the raw
-quantities behind the score, and the system computes the units no weighting can dismiss and the
-curve showing where the answer changes as the balance moves. A route, a boundary and a per-phase
-table are not among the answer shapes it returns.
+The deliverable is a result under each competing definition, the set that survives all of them,
+and a plain statement of what was decided by whom.
 
 ## Install
 
