@@ -3,8 +3,8 @@
 A geospatial agent for natural-hazard risk analysis.
 
 BEACON takes a plain-language question about disaster risk, fetches the open data it needs,
-writes and runs the analysis itself, and reports beside the answer **how much of it was decided
-by the evidence and how much by a judgement the system made.**
+writes and runs the analysis itself, and reports beside the answer **how far its own judgement
+calls moved it, measured against the uncertainty already in the data.**
 
 Ask it *"which neighbourhoods in Miami-Dade are most exposed to hurricane flooding, and which
 of those have the least capacity to recover?"* and it will stop to ask you what "capacity to
@@ -28,10 +28,10 @@ published margins of error, with no analytic choice changed, and records how far
 moves on noise alone. An effect that does not clear that floor is not reported as an effect.
 
 **It attributes movement to choices, including their interactions.** Because the recorded
-alternatives are enumerated completely, the variance decomposition is exact when every
-configuration runs, with a first-order and a total-effect index per choice; the gap between
-them is the interaction a one-at-a-time analysis cannot see. Where some configurations fail,
-the run reports unbalanced indices instead and says how many were lost.
+alternatives are enumerated completely, the decomposition is exact over those choices when every
+configuration runs, with a first-order and a total-effect index for each; the gap between them
+is the interaction a one-at-a-time analysis cannot see. Where some configurations fail, the run
+reports unbalanced indices instead and says how many were lost.
 
 **It routes what no measurement settles.** A choice a published standard fixes is settled. A
 technical choice is settled or reported as a range by whether its movement clears the floor. A
@@ -197,7 +197,7 @@ src/beacon/
   spatial/         coordinate-system discipline, region alignment and the
                    spatial operators, all reached from generated code so the
                    guards apply to the agent's own work
-  measure/         the measured noise floor, the exact variance decomposition,
+  measure/         the measured noise floor, the variance decomposition,
                    how far a group's exclusion moves across the alternatives,
                    and what share of a run's variability its record explains
   check/           the critic, the reliability review, the routing gate and
