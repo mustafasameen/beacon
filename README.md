@@ -28,9 +28,10 @@ published margins of error, with no analytic choice changed, and records how far
 moves on noise alone. An effect that does not clear that floor is not reported as an effect.
 
 **It attributes movement to choices, including their interactions.** Because the recorded
-alternatives are enumerated completely, the variance decomposition is exact, with a
-first-order and a total-effect index per choice; the gap between them is the interaction a
-one-at-a-time analysis cannot see.
+alternatives are enumerated completely, the variance decomposition is exact when every
+configuration runs, with a first-order and a total-effect index per choice; the gap between
+them is the interaction a one-at-a-time analysis cannot see. Where some configurations fail,
+the run reports unbalanced indices instead and says how many were lost.
 
 **It routes what no measurement settles.** A choice a published standard fixes is settled. A
 technical choice is settled or reported as a range by whether its movement clears the floor. A
@@ -174,8 +175,8 @@ it ranks follows from what was asked: census tracts, hospitals, schools, shelter
 
 | | |
 |---|---|
-| **Ask before computing** | The agent declares its open questions and cannot run analysis code until they have been put to a person. A question is asked in plain words, with the alternatives, before the agent reveals which it would pick |
-| **Bind every judgement call** | A decision recorded with alternatives must be read by the analysis through `beacon_ws.choice`. Code that hard-codes an answer is refused, because an answer that cannot be varied drops silently out of the uncertainty that gets reported |
+| **Ask before computing** | The agent must declare the judgement calls a request leaves open before it can run any analysis code. A question is asked in plain words, with the alternatives, before the agent reveals which it would pick |
+| **Bind every judgement call** | A decision recorded with alternatives must be read by the analysis through `beacon_ws.choice`. Code that hard-codes an answer raises a blocking finding, because an answer that cannot be varied drops silently out of the uncertainty that gets reported |
 | **Replay under every alternative** | The same code is re-executed across the combinations of those choices. Where the full product is too large, choices are screened one at a time first and the complete product is taken over the ones that move the answer |
 | **Grade against measured noise** | Effects are compared against the movement produced by resampling the input data inside its own published margins. An effect smaller than that has not been shown to be an effect |
 | **Show what the weighting decides** | When a result declares the competing quantities behind its score, the frontier and the full weight curve are computed from them. A ranking reports one position in a disagreement; the curve says which units no weighting can dismiss, and where the answer actually changes |
