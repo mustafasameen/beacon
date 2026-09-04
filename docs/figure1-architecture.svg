@@ -45,7 +45,7 @@
 <rect x="222" y="64" width="454" height="420" rx="16" fill="url(#gen)" stroke="#bcd6d1" stroke-width="1.2"/>
 <circle cx="250" cy="92" r="5" fill="#2f7d6d"/>
 <text x="266" y="97" class="zt" fill="#1d5a4e">The agent</text>
-<text x="246" y="118" class="zs" fill="#5f7a72">one loop over a tool belt — it picks the tool, and the order</text>
+<text x="246" y="118" class="zs" fill="#5f7a72">one loop over a tool belt, it picks the tool, and the order</text>
 
 <!-- primary flow chain: the tool loop -->
 <g>
@@ -53,7 +53,7 @@
   <!-- loop-back arc: no fixed order -->
   <path d="M628,178 C 500,206 396,206 268,178" stroke="#aecdc4" stroke-width="1.3" fill="none"
         stroke-dasharray="1 4" stroke-linecap="round" marker-end="url(#ag)"/>
-  <text x="448" y="216" text-anchor="middle" font-style="italic" class="s" fill="#5f7a72">no fixed order — the agent decides</text>
+  <text x="448" y="216" text-anchor="middle" font-style="italic" class="s" fill="#5f7a72">no fixed order, the agent decides</text>
 
   <!-- node 1: locate -->
   <circle cx="268" cy="160" r="16" fill="#ffffff" stroke="#8fbcae" stroke-width="1.3"/>
@@ -108,7 +108,7 @@
     <path d="M5 1L1 8l4 7"/><path d="M11 1l4 7-4 7"/></g>
   <text x="42" y="24" class="hero-t" fill="#16211c">Choice record</text>
   <text x="14" y="50" class="hero-s" fill="#4d5d57">Each call with the alternatives it</text>
-  <text x="14" y="64" class="hero-s" fill="#4d5d57">named — the axes of the replay.</text>
+  <text x="14" y="64" class="hero-s" fill="#4d5d57">named, the axes of the replay.</text>
 </g>
 
 <!-- support cards -->
@@ -122,7 +122,7 @@
   </g>
   <text x="40" y="21" class="sup-t" fill="#16211c">13 sources → layers</text>
   <text x="14" y="41" class="sup-s" fill="#57685f">FEMA NRI, CDC SVI, TIGER, NFHL,</text>
-  <text x="14" y="53" class="sup-s" fill="#57685f">3DEP — staged for the code.</text>
+  <text x="14" y="53" class="sup-s" fill="#57685f">3DEP, staged for the code.</text>
 </g>
 
 <g transform="translate(453,318)">
@@ -139,7 +139,7 @@
 <g class="ico" stroke="#1d5a4e" transform="translate(264,406)">
   <path d="M10 1.5l7.5 3.6v5.5c0 4.5-3.5 7.3-7.5 8.2-4-.9-7.5-3.7-7.5-8.2V5.1z"/></g>
 <text x="298" y="418" font-size="12.5" font-weight="700" fill="#1d5a4e">Sandboxed</text>
-<text x="298" y="435" class="s" fill="#3f5951">isolated process, no network — the data never</text>
+<text x="298" y="435" class="s" fill="#3f5951">isolated process, no network, the data never</text>
 <text x="298" y="449" class="s" fill="#3f5951">enters the model's context</text>
 
 <!-- ============ ARROW: agent -> check, with boundary glyph ============ -->
@@ -157,7 +157,7 @@
 <rect x="742" y="64" width="366" height="336" rx="16" fill="url(#ev)" stroke="#e8cdb0" stroke-width="1.2"/>
 <circle cx="770" cy="92" r="5" fill="#b4703a"/>
 <text x="786" y="97" class="zt" fill="#8a5326">The check</text>
-<text x="764" y="118" font-size="11.5" font-weight="600" fill="#8a5326">deterministic — no tool reaches any of this</text>
+<text x="764" y="118" font-size="11.5" font-weight="600" fill="#8a5326">deterministic, no tool reaches any of this</text>
 
 <g transform="translate(764,140)">
   <rect width="322" height="56" rx="9" fill="#ffffff" stroke="#f0ddc4" stroke-width="1" filter="url(#sh)"/>
@@ -205,9 +205,9 @@
 <text x="800" y="443" font-size="13" font-weight="700" fill="#ffffff">A person</text>
 <!-- Sized by .s (11px). A font-size attribute here would be overridden by that rule, so the
      lines are written to fit at 11px rather than relying on a shrink that never applies. -->
-<text x="800" y="457" class="s" fill="#aebbc7"><tspan class="mono">declare_open_questions</tspan> — before any code runs</text>
-<text x="800" y="470" class="s" fill="#aebbc7"><tspan class="mono">ask_person</tspan> — mid-run, when the request is unclear</text>
-<text x="800" y="483" class="s" fill="#aebbc7">the gate — at the end, for what only values settle</text>
+<text x="800" y="457" class="s" fill="#aebbc7"><tspan class="mono">declare_open_questions</tspan>, before any code runs</text>
+<text x="800" y="470" class="s" fill="#aebbc7"><tspan class="mono">ask_person</tspan>, mid-run, when the request is unclear</text>
+<text x="800" y="483" class="s" fill="#aebbc7">the gate, at the end, for what only values settle</text>
 
 <!-- ============ ARROWS: check -> outputs ============ -->
 <path d="M1108,296 L1160,296" stroke="#2b3440" stroke-width="1.6" marker-end="url(#a)" fill="none"/>
@@ -216,7 +216,7 @@
 
 <!-- ============ OUTPUTS ============ -->
 <circle cx="1170" cy="92" r="5" fill="#2b3440"/>
-<text x="1184" y="97" font-size="13" font-weight="700" letter-spacing=".04em" fill="#2b3440">OUTPUTS</text>
+<text x="1184" y="97" font-size="13" font-weight="700" letter-spacing=".04em" fill="#2b3440">OUTPUTS</text><text x="1258" y="97" font-size="10.5" font-weight="500" fill="#6b7684">set by the request</text>
 
 <g transform="translate(1168,104)">
   <rect width="204" height="120" rx="10" fill="#ffffff" stroke="#dde4ea" stroke-width="1.1" filter="url(#sh2)"/>
