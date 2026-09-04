@@ -203,9 +203,11 @@
 <g class="ico" stroke="#ffffff" transform="translate(764,436)">
   <circle cx="8" cy="6" r="4"/><path d="M1 20c0-4 3-7 7-7s7 3 7 7"/></g>
 <text x="800" y="443" font-size="13" font-weight="700" fill="#ffffff">A person</text>
-<text x="800" y="457" class="s" font-size="10" fill="#aebbc7"><tspan class="mono">declare_open_questions</tspan> — before any analysis code runs</text>
-<text x="800" y="470" class="s" font-size="10" fill="#aebbc7"><tspan class="mono">ask_person</tspan> — mid-run, when the request is unclear</text>
-<text x="800" y="483" class="s" font-size="10" fill="#aebbc7">the gate — at the end, for what only values settle</text>
+<!-- Sized by .s (11px). A font-size attribute here would be overridden by that rule, so the
+     lines are written to fit at 11px rather than relying on a shrink that never applies. -->
+<text x="800" y="457" class="s" fill="#aebbc7"><tspan class="mono">declare_open_questions</tspan> — before any code runs</text>
+<text x="800" y="470" class="s" fill="#aebbc7"><tspan class="mono">ask_person</tspan> — mid-run, when the request is unclear</text>
+<text x="800" y="483" class="s" fill="#aebbc7">the gate — at the end, for what only values settle</text>
 
 <!-- ============ ARROWS: check -> outputs ============ -->
 <path d="M1108,296 L1160,296" stroke="#2b3440" stroke-width="1.6" marker-end="url(#a)" fill="none"/>
