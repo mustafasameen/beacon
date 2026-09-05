@@ -138,7 +138,7 @@ def summarise(trade: TradeOff, unit_word: str = "units") -> list[str]:
         where = ", ".join(f"{float(s.get('to_weight', 0)):.2f}" for s in switches[:6])
         more = "" if len(switches) <= 6 else f", and {len(switches) - 6} more"
         lines.append(
-            f"The selection changes at {len(switches)} point(s) on the curve — crossing weight "
+            f"The selection changes at {len(switches)} point(s) on the curve, crossing weight "
             f"{where}{more} on {names[0]}. Between those points the answer is the same however "
             "the slider is set."
         )

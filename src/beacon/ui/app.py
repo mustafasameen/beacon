@@ -417,9 +417,9 @@ def _live(run_dir: Path) -> bool:
             continue
         line = f"&nbsp;&nbsp;&nbsp;&nbsp;`{step.seconds:>5.1f}s` &nbsp; {step.headline}"
         if step.detail:
-            line += f" — *{step.detail}*"
+            line += f": *{step.detail}*"
         if not step.ok:
-            line += " &nbsp; **that failed — reading the error and trying again**"
+            line += " &nbsp; **that failed, reading the error and trying again**"
         st.markdown(line, unsafe_allow_html=True)
 
     spoken = sum(1 for s in steps if s.is_speech)

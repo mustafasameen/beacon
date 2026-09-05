@@ -103,13 +103,13 @@ decision. Without it the agent's own recommendation stands and is recorded as a 
 
 The hazard and the county come from the request. Any US county resolves live against the Census
 Bureau's own boundary tables. There is no hazard-to-source routing table: the agent lists the
-registered sources, reads what each one covers, and decides which to fetch -- so a hazard is
-supported when a source for it is registered, not when a branch is added for it.
+registered sources, reads what each one covers, and decides which to fetch. A hazard is supported when a source for
+it is registered, not when a branch is added for it.
 
 ## Running the chat UI
 
 This is the one to start with, and the one to demo. It is a conversation: the agent narrates
-while it works, stops to ask when the request leaves something genuinely open, delivers the
+while it works, stops to ask when the request leaves something open, delivers the
 answer with the figures it drew for it, and then stays available for follow-up questions
 against the data it already has.
 
@@ -163,9 +163,9 @@ it ranks follows from what was asked: census tracts, hospitals, schools, shelter
 | **Bind every judgement call** | A decision recorded with alternatives must be read by the analysis through `beacon_ws.choice`. Code that hard-codes an answer raises a blocking finding, because an answer that cannot be varied drops silently out of the uncertainty that gets reported |
 | **Replay under every alternative** | The same code is re-executed across the combinations of those choices. Where the full product is too large, choices are screened one at a time first and the complete product is taken over the ones that move the answer |
 | **Grade against measured noise** | Effects are compared against the movement produced by resampling the input data inside its own published margins. An effect smaller than that has not been shown to be an effect |
-| **Show what the weighting decides** | When a result declares the competing quantities behind its score, the frontier and the full weight curve are computed from them. A ranking reports one position in a disagreement; the curve says which units no weighting can dismiss, and where the answer actually changes |
-| **Compute the geography, never describe it** | Size, true edge-to-edge distance, the topological predicates, and which candidates are nearest to each target are operators the analysis calls, not statements it writes. Asked to describe a spatial pattern without computing one, a language model produces a fluent and invented answer; these return numbers instead |
-| **Check independently** | A critic reads the run record and the outputs rather than the reasoning that produced them, and reports what it finds, including choices the analysis never read, and ties that the priority-set cutoff split arbitrarily. A reliability review, by Yuran Sun, then says whether the run can be released, released with caveats, or must wait for an expert: only a check that measured something can hold a run, and every check carries a stable identifier and a slot for the expert's verdict |
+| **Show what the weighting decides** | When a result declares the competing quantities behind its score, the frontier and the full weight curve are computed from them. A ranking reports one position in a disagreement; the curve says which units no weighting can dismiss, and where the answer changes |
+| **Compute the geography rather than describe it** | Size, true edge-to-edge distance, the topological predicates, and which candidates are nearest to each target are operators the analysis calls, not statements it writes. Asked to describe a spatial pattern without computing one, a language model produces a fluent and invented answer; these return numbers instead |
+| **Check independently** | A critic reads the run record and the outputs rather than the reasoning that produced them, and reports what it finds, including choices the analysis never read, and ties that the priority-set cutoff split arbitrarily. A reliability review then says whether the run can be released, released with caveats, or must wait for an expert: only a check that measured something can hold a run, and every check carries a stable identifier and a slot for the expert's verdict |
 
 ## Data
 

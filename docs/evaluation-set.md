@@ -23,8 +23,7 @@ output is compared against the published one.
 | D1 | Who does this answer serve, and who does it miss? | Demographic group | Flood | Shares inside and outside the selected set |
 | C2 | What share of expected annual loss falls on the most vulnerable? | Census tract | Flood | A share, recomputed under alternatives |
 
-Requests are run across five counties in three states. Two shapes appear twice -- the tract
-ranking across flood and wildfire, and the facility ranking across flood and earthquake -- which
+Requests are run across five counties in three states. Two shapes appear twice (the tract ranking across flood and wildfire, and the facility ranking across flood and earthquake), which
 is how twelve requests cover ten shapes.
 
 ## Reference comparisons
@@ -48,7 +47,7 @@ The scripts under `scripts/validation/` run these comparisons; each names the re
 reads and writes its result beside the run it checked.
 
 **The rows are not all checked the same way, because the references that exist do not support
-the same check.** Where a body publishes a recipe and its output -- R1, L1 -- the comparison
+the same check.** Where a body publishes a recipe and its output (R1, L1) the comparison
 establishes that the agent executes a specified method faithfully, on the reference's own inputs.
 D1 asks whether a selected set is skewed relative to a published designation, which is a
 comparison of shares rather than a reproduction.
@@ -76,7 +75,7 @@ against.
 storm-surge scenarios: summed, they give thirteen exposure levels, but 352 of 682 facilities never
 flood and 147 flood in every scenario, so 73% of the file sits in two blocks that cannot be ordered
 within themselves. The comparison is therefore membership, not ranking. The same file carries a
-continuous measure -- the share of surrounding roadway flooded -- which would order facilities, but
+continuous measure (the share of surrounding roadway flooded) which would order facilities, but
 it measures access disruption rather than facility exposure, and substituting it would answer a
 different question than the request asks. For earthquake there is no independent reference at all:
 the National Risk Index publishes earthquake loss per census tract with no facility identifier, and

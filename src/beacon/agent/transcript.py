@@ -171,7 +171,7 @@ def render(run: Any, *, top_n: int = 10) -> str:
             asked = getattr(choice, "question", "") if choice else ""
             add(f"- **{asked or decision.choice}**")
             add(f"  - {decision.basis}")
-            add(f"  - answer: `{_fmt(choice.taken if choice else '?', 50)}` — {who}")
+            add(f"  - answer: `{_fmt(choice.taken if choice else '?', 50)}`, {who}")
             consequence = v.consequences.get(decision.choice)
             if consequence:
                 for level, units in consequence.per_alternative.items():

@@ -8,7 +8,7 @@
 
 ## Where flood risk meets social vulnerability
 
-The highest-ranked tracts sit where FEMA Special Flood Hazard Areas (the 1% annual chance floodplain) overlap with communities scoring in the top tier of social vulnerability. 80 tracts fall into both the top quartile for flood exposure and the top quartile for vulnerability. These are neighborhoods where flooding is both physically likely and socially consequential—where households face barriers including poverty, limited English proficiency, elderly or disabled members, unstable housing, and limited vehicle access.
+The highest-ranked tracts sit where FEMA Special Flood Hazard Areas (the 1% annual chance floodplain) overlap with communities scoring in the top tier of social vulnerability. 80 tracts fall into both the top quartile for flood exposure and the top quartile for vulnerability. These are neighborhoods where flooding is both physically likely and socially consequential, where households face barriers including poverty, limited English proficiency, elderly or disabled members, unstable housing, and limited vehicle access.
 
 ## The range across Harris County
 
@@ -52,7 +52,7 @@ within its own published margins does.
 
 The analysis balances flood_fraction against recovery_deficit. Of 1110 census tracts with values on both, **10** sit on the non-dominated frontier: no weighting of these objectives can dismiss them in favour of another unit that is better on everything.
 Across every weighting tried, **0** census tracts are selected at all of them and **63** move in or out depending on the balance. The first group is not worth arguing about; the second is what the weighting actually decides.
-The selection changes at 15 point(s) on the curve — crossing weight 0.05, 0.10, 0.15, 0.20, 0.30, 0.40, and 9 more on flood_fraction. Between those points the answer is the same however the slider is set.
+The selection changes at 15 point(s) on the curve, crossing weight 0.05, 0.10, 0.15, 0.20, 0.30, 0.40, and 9 more on flood_fraction. Between those points the answer is the same however the slider is set.
 
 ## Who the answer serves
 

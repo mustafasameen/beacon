@@ -46,7 +46,7 @@ recover, with FEMA's technical documentation and Cutter's baseline-resilience li
 (doi:10.1016/j.gloenvcha.2014.08.005). It is not in `recovery.toml`, for a mechanical reason:
 FEMA computes it at county level and assigns the parent county's value to every tract, so within
 one county it is a constant. Every request in the evaluation set is a single-county request, and
-whichever reading a run takes, the others are recorded and replayed as alternatives -- a
+whichever reading a run takes, the others are recorded and replayed as alternatives, a
 constant-valued alternative produces an arbitrarily tie-broken ranking, and its measured movement
 would be an artifact of undefined ordering rather than a real disagreement between readings.
 Offer it again when a request spans counties, where it is the right reading.
