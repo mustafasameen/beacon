@@ -52,6 +52,37 @@ from beacon.sandbox import ExecutionSandbox
 #: loudly beats discovering the cost after an hour of sandbox time.
 MAX_CONFIGURATIONS = 1_000
 
+#: The workspace files that describe the answer an analysis delivered: its result files, and the
+#: choices file that selected the configuration it ran under. Every configuration a sweep runs
+#: rewrites them, so :func:`sweep` puts them back when it ends.
+DELIVERED_STATE_FILES = ("result.csv", "result_meta.json", "objectives.csv", "choices.json")
+
+
+def snapshot_delivered_state(workspace: Workspace) -> dict[str, bytes | None]:
+    """The delivered answer's own files, held in memory across a sweep.
+
+    Kept as bytes rather than re-derived: the point is to put back exactly what the analysis
+    wrote, not a reconstruction that could differ in a column order or a float's last digit.
+    """
+    snapshot: dict[str, bytes | None] = {}
+    for name in DELIVERED_STATE_FILES:
+        path = workspace.directory / name
+        snapshot[name] = path.read_bytes() if path.is_file() else None
+    return snapshot
+
+
+def restore_delivered_state(workspace: Workspace, snapshot: dict[str, bytes | None]) -> None:
+    """Put the delivered answer back, including deleting what it had not written.
+
+    A file absent before the sweep and present after is the sweep's, not the answer's.
+    """
+    for name, blob in snapshot.items():
+        path = workspace.directory / name
+        if blob is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(blob)
+
 
 class ReplayError(BeaconError):
     """A replay could not be executed, or produced no ranking."""
@@ -429,74 +460,81 @@ def sweep(
             "on the ranking can be reported."
         )
 
-    factor_names = [c.name for c in varying]
-    level_sets = [levels_for(c) for c in varying]
-    total = 1
-    for levels in level_sets:
-        total *= len(levels)
-    def _run(combo: Sequence[Any]) -> ReplayResult:
-        return replay_once(
-            sandbox=sandbox,
-            workspace=workspace,
-            code=code,
-            assignment=dict(zip(factor_names, combo)),
-        )
-
-    screened_out: list[str] = []
-    narrowed: list[str] = []
-    if total > max_configurations:
-        level_sets, screened_out = _screen(
-            factor_names=factor_names, level_sets=level_sets, run=_run
-        )
+    # Every configuration rewrites the workspace's result and choices files, so without this the
+    # workspace would end the sweep describing whichever configuration ran last, not the delivered
+    # answer. Doing it here covers every caller: the run, the chat follow-up, and ``reverify``.
+    delivered_state = snapshot_delivered_state(workspace)
+    try:
+        factor_names = [c.name for c in varying]
+        level_sets = [levels_for(c) for c in varying]
         total = 1
         for levels in level_sets:
             total *= len(levels)
-        # Still too large: narrow the widest factors rather than refuse. Refusing produced no
-        # sensitivity analysis at all, which is worse than one that says what it left out --
-        # and the choices reaching this point are exactly the ones the screen showed DO move
-        # the ranking, so throwing the whole design away discards the finding. Alternatives
-        # are dropped from the end, never the value the analysis actually took, and every drop
-        # is recorded so the report can say the multiverse was narrowed and by how much.
-        while total > max_configurations:
-            widest = max(range(len(level_sets)), key=lambda i: len(level_sets[i]))
-            if len(level_sets[widest]) <= 2:
-                break
-            dropped = level_sets[widest][-1]
-            level_sets[widest] = level_sets[widest][:-1]
-            narrowed.append(f"{factor_names[widest]} (dropped {dropped!r})")
+        def _run(combo: Sequence[Any]) -> ReplayResult:
+            return replay_once(
+                sandbox=sandbox,
+                workspace=workspace,
+                code=code,
+                assignment=dict(zip(factor_names, combo)),
+            )
+
+        screened_out: list[str] = []
+        narrowed: list[str] = []
+        if total > max_configurations:
+            level_sets, screened_out = _screen(
+                factor_names=factor_names, level_sets=level_sets, run=_run
+            )
             total = 1
             for levels in level_sets:
                 total *= len(levels)
+            # Still too large: narrow the widest factors rather than refuse. Refusing produced no
+            # sensitivity analysis at all, which is worse than one that says what it left out --
+            # and the choices reaching this point are exactly the ones the screen showed DO move
+            # the ranking, so throwing the whole design away discards the finding. Alternatives
+            # are dropped from the end, never the value the analysis actually took, and every drop
+            # is recorded so the report can say the multiverse was narrowed and by how much.
+            while total > max_configurations:
+                widest = max(range(len(level_sets)), key=lambda i: len(level_sets[i]))
+                if len(level_sets[widest]) <= 2:
+                    break
+                dropped = level_sets[widest][-1]
+                level_sets[widest] = level_sets[widest][:-1]
+                narrowed.append(f"{factor_names[widest]} (dropped {dropped!r})")
+                total = 1
+                for levels in level_sets:
+                    total *= len(levels)
 
-        if total > max_configurations:
-            sizes = ", ".join(
-                f"{n} x{len(v)}" for n, v in zip(factor_names, level_sets) if len(v) > 1
-            )
-            raise ReplayError(
-                f"even after screening and narrowing every choice to two alternatives, the "
-                f"design is {total:,} configurations ({sizes}), above the "
-                f"{max_configurations:,} this sweep will execute. Each configuration re-runs "
-                "the whole analysis, so the cost is real rather than notional. Raise "
-                "max_configurations deliberately, or record fewer choices."
-            )
+            if total > max_configurations:
+                sizes = ", ".join(
+                    f"{n} x{len(v)}" for n, v in zip(factor_names, level_sets) if len(v) > 1
+                )
+                raise ReplayError(
+                    f"even after screening and narrowing every choice to two alternatives, the "
+                    f"design is {total:,} configurations ({sizes}), above the "
+                    f"{max_configurations:,} this sweep will execute. Each configuration re-runs "
+                    "the whole analysis, so the cost is real rather than notional. Raise "
+                    "max_configurations deliberately, or record fewer choices."
+                )
 
-    design = [list(combo) for combo in itertools.product(*level_sets)]
-    # Report as it goes. The sweep makes no tool calls, so a progress feed that hooks tool calls
-    # shows nothing for its whole duration -- three and a half minutes of a finished-looking
-    # screen on one run, ninety on a large design. A person watching cannot tell that from a
-    # hang.
-    results, workers_used = _execute_design(
-        design=design, factor_names=factor_names, workspace=workspace, sandbox=sandbox,
-        code=code, on_progress=on_progress,
-    )
-    return Sweep(
-        factor_names=factor_names,
-        design=design,
-        results=results,
-        screened_out=screened_out,
-        narrowed=narrowed,
-        workers_used=workers_used,
-    )
+        design = [list(combo) for combo in itertools.product(*level_sets)]
+        # Report as it goes. The sweep makes no tool calls, so a progress feed that hooks tool calls
+        # shows nothing for its whole duration -- three and a half minutes of a finished-looking
+        # screen on one run, ninety on a large design. A person watching cannot tell that from a
+        # hang.
+        results, workers_used = _execute_design(
+            design=design, factor_names=factor_names, workspace=workspace, sandbox=sandbox,
+            code=code, on_progress=on_progress,
+        )
+        return Sweep(
+            factor_names=factor_names,
+            design=design,
+            results=results,
+            screened_out=screened_out,
+            narrowed=narrowed,
+            workers_used=workers_used,
+        )
+    finally:
+        restore_delivered_state(workspace, delivered_state)
 
 
 def choices_from(manifest: Manifest, *, stage: str | None = None) -> list[Choice]:

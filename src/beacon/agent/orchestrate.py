@@ -26,7 +26,14 @@ from pathlib import Path
 from typing import Any
 
 from beacon.agent.analyst import ANSWER_CALLS, result_meta_of, AnalystRun, run_analyst
-from beacon.agent.replay import Sweep, choices_from, sweep as run_sweep
+from beacon.agent.replay import (
+    DELIVERED_STATE_FILES,
+    Sweep,
+    choices_from,
+    restore_delivered_state,
+    snapshot_delivered_state,
+    sweep as run_sweep,
+)
 from beacon.agent.runtime import AgentRuntime
 from beacon.agent.verify import VerifiedRun, verify
 from beacon.agent.workspace import Workspace
@@ -102,37 +109,11 @@ def region_fips_from(manifest: Manifest) -> str:
     )
 
 
-#: The workspace files an analysis writes when it saves a result. Restored after the sweep so the
-#: workspace describes the delivered answer rather than the last configuration tried.
-RESULT_FILES = ("result.csv", "result_meta.json", "objectives.csv")
-
-
-def snapshot_results(workspace: Workspace) -> dict[str, bytes | None]:
-    """The delivered answer's own result files, held in memory across the sweep.
-
-    Kept as bytes rather than re-derived from the analyst's frame: the point is to put back
-    exactly what the analysis wrote, not a reconstruction of it that could differ in a column
-    order or a float's last digit.
-    """
-    snapshot: dict[str, bytes | None] = {}
-    for name in RESULT_FILES:
-        path = workspace.directory / name
-        snapshot[name] = path.read_bytes() if path.is_file() else None
-    return snapshot
-
-
-def restore_results(workspace: Workspace, snapshot: dict[str, bytes | None]) -> None:
-    """Put the delivered answer back, including deleting what it had not written.
-
-    A file absent before the sweep and present after is the sweep's, not the answer's, and
-    leaving it behind would be the same lie in the other direction.
-    """
-    for name, blob in snapshot.items():
-        path = workspace.directory / name
-        if blob is None:
-            path.unlink(missing_ok=True)
-        else:
-            path.write_bytes(blob)
+# Kept for callers that import these names from here; the snapshot and restore now live with the
+# sweep that needs them (:mod:`beacon.agent.replay`), and cover the choices file as well.
+RESULT_FILES = DELIVERED_STATE_FILES
+snapshot_results = snapshot_delivered_state
+restore_results = restore_delivered_state
 
 
 def measure_floor_for(

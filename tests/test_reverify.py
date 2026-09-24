@@ -127,6 +127,27 @@ def test_a_replay_reproduces_the_answer_it_was_given(tmp_path):
     assert taken.ranking is not None and not taken.ranking.empty
 
 
+def test_a_replay_leaves_the_workspace_describing_the_delivered_answer(tmp_path, monkeypatch):
+    """A reverify replays every alternative in the run's own workspace. Afterwards the workspace
+    must still describe the answer the run delivered, not whichever configuration ran last: the
+    choices file and the result file come back byte for byte.
+
+    Serial on purpose: parallel workers write into directories of their own and never touch the
+    run's workspace, so only the one-worker path, the one the stale runs took, can show the bug.
+    """
+    monkeypatch.setenv("BEACON_SWEEP_WORKERS", "1")
+    directory = _run_dir(tmp_path)
+    space = directory / "workspace"
+    (space / "choices.json").write_text(json.dumps({"weighting": 0.5}))
+    (space / "result.csv").write_text("unit,score\ndelivered,1\n")
+    before = {name: (space / name).read_bytes() for name in ("choices.json", "result.csv")}
+
+    swept = replay(rebuild(directory), timeout=120)
+
+    assert len(swept.results) == 3, "a sweep must actually have run, or this proves nothing"
+    assert {name: (space / name).read_bytes() for name in before} == before
+
+
 def test_a_run_without_a_transcript_says_the_code_is_unknown(tmp_path):
     with pytest.raises(CannotRebuild, match="no transcript"):
         rebuild(_run_dir(tmp_path, transcript=False))

@@ -213,6 +213,23 @@ def test_a_file_the_sweep_created_does_not_survive_the_restore(tmp_path):
     assert not (tmp_path / "objectives.csv").exists()
 
 
+def test_the_choices_file_is_put_back_with_the_results(tmp_path):
+    """The choices file selects the configuration the workspace's code runs under. Left at the
+    sweep's last configuration, the next run of the delivered code would compute a different
+    analysis, with nothing saying so."""
+    from beacon.agent.orchestrate import restore_results, snapshot_results
+    from beacon.agent.workspace import Workspace
+
+    workspace = Workspace(tmp_path)
+    (tmp_path / "choices.json").write_text('{"weighting": 0.5}')
+    snapshot = snapshot_results(workspace)
+    (tmp_path / "choices.json").write_text('{"weighting": 0.8}')   # the sweep's last configuration
+
+    restore_results(workspace, snapshot)
+
+    assert (tmp_path / "choices.json").read_text() == '{"weighting": 0.5}'
+
+
 # ---------------------------------------------------------------------------
 # The follow-up path, driven by a scripted model rather than a live one. This is the surface a
 # demo actually exercises and the one the run itself never touches: the agent comes back to a
