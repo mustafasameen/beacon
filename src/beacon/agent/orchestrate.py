@@ -42,6 +42,7 @@ from beacon.agent.verify import VerifiedRun, verify
 from beacon.agent.workspace import Workspace
 from beacon.errors import BeaconError
 from beacon.manifest import Manifest, Settlement
+from beacon.sources.cdc_svi import SocialVulnerabilityIndex
 from beacon.measure.noise_floor import _LOWER_BOUND_REASON, floor_from_replays
 from beacon.sandbox import ExecutionSandbox
 
@@ -87,6 +88,24 @@ snapshot_results = snapshot_delivered_state
 restore_results = restore_delivered_state
 
 
+def _staged_layer_of(workspace: Workspace, source: str) -> Path | None:
+    """The staged file of the first layer that came from ``source``, whatever the analysis named it.
+
+    Found through the workspace's own index rather than by file name: an analysis names its layers
+    as it likes, and the same CDC SVI layer has been staged as svi, svi_harris and cdc_svi_tract.
+    """
+    index_path = Path(workspace.directory) / "layers.json"
+    if not index_path.exists():
+        return None
+    for _name, entry in sorted(json.loads(index_path.read_text()).items()):
+        if entry.get("source") == source:
+            path = Path(entry.get("path", ""))
+            path = path if path.is_absolute() else Path(workspace.directory) / path
+            if path.exists():
+                return path
+    return None
+
+
 def measure_run_floor(
     manifest: Manifest,
     *,
@@ -96,6 +115,7 @@ def measure_run_floor(
     delivered: list[str],
     k: int,
     draws: int,
+    answer_is_number: bool = False,
 ) -> tuple[float | None, dict[str, Any] | None, Any, Any]:
     """Measure this run's own noise floor, or report why it could not be.
 
@@ -108,8 +128,13 @@ def measure_run_floor(
     that silently substituted a default is not. A run that staged no SVI layer reads no input with a
     published margin; its floor is zero, recorded as exactly that.
     """
-    svi_path = Path(workspace.directory) / "svi.parquet"
-    if not svi_path.exists():
+    if answer_is_number:
+        # The floor is a distance between delivered sets. A single number has none, and its
+        # choices carry no movement for a floor to be compared with.
+        manifest.note("noise floor not measured: the answer is a single number, not a set of units")
+        return None, None, None, None
+    svi_path = _staged_layer_of(workspace, SocialVulnerabilityIndex.name)
+    if svi_path is None:
         manifest.note("noise floor: no staged input publishes a margin of error; floor 0, a lower bound")
         detail = {
             "floor": 0.0,
@@ -132,7 +157,7 @@ def measure_run_floor(
         layer = gpd.read_parquet(svi_path)
         # The sweep's worker directories, each with its own copy of the SVI layer, so the draws
         # run several at a time and never write to the delivered run's files.
-        with layer_worker_slots(workspace, sandbox, workers, "svi.parquet") as slots:
+        with layer_worker_slots(workspace, sandbox, workers, svi_path.name) as slots:
             free: queue.Queue = queue.Queue()
             for slot in slots:
                 free.put(slot)
@@ -140,7 +165,7 @@ def measure_run_floor(
             def replay(frame: Any) -> list[str] | None:
                 worker_workspace, worker_sandbox = free.get()
                 try:
-                    frame.to_parquet(worker_workspace.directory / "svi.parquet", index=False)
+                    frame.to_parquet(worker_workspace.directory / svi_path.name, index=False)
                     result = replay_once(
                         sandbox=worker_sandbox, workspace=worker_workspace, code=code, assignment=taken
                     )
@@ -371,6 +396,7 @@ def run_everything(
             delivered=[str(u) for u in analyst.ranking["unit"].head(k)],
             k=k,
             draws=floor_draws,
+            answer_is_number=any(r.ok and r.value is not None for r in sweep.results),
         )
 
     plural = str(dict(analyst.result_meta).get("units") or "units").strip()
@@ -1366,9 +1392,10 @@ def _report(run: FullRun) -> str:
     lines += [
         "",
         f"Noise floor: **{floor:.4f}** "
-        + (f"(standard error {v.sensitivity.noise_floor_se:.4f}; measured by replaying this analysis on "
-           "inputs resampled within their published margins)." if v.floor_measured
-           else "(NOT MEASURED; effects are compared against zero)."),
+        + ("(NOT MEASURED; effects are compared against zero)." if not v.floor_measured
+           else f"({(run.floor_detail or {})['reason']}; a lower bound)." if (run.floor_detail or {}).get("reason")
+           else f"(standard error {v.sensitivity.noise_floor_se:.4f}; measured by replaying this analysis "
+                "on inputs resampled within their published margins)."),
         "",
         "An effect below the floor moved the ranking less than resampling the input data",
         "within its own published margins does. One at the floor lies within two standard errors",

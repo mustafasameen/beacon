@@ -39,19 +39,25 @@ def _staged_layer(n: int = 30) -> gpd.GeoDataFrame:
 
 
 def _replay_by_index(sandbox, workspace, code, assignment):
-    """Stands in for replaying the delivered analysis: rank the staged layer by RPL_THEMES."""
-    layer = pd.read_parquet(workspace.directory / "svi.parquet")
+    """Stands in for replaying the delivered analysis: rank the staged SVI layer by RPL_THEMES."""
+    import json
+
+    index = json.loads((workspace.directory / "layers.json").read_text())
+    path = next(e["path"] for e in index.values() if e.get("source") == "cdc_svi_tract")
+    path = path if path.startswith("/") else str(workspace.directory / path)
+    layer = pd.read_parquet(path)
     order = layer.sort_values(["RPL_THEMES", "FIPS"], ascending=[False, True])["FIPS"]
     return SimpleNamespace(ok=True, top_k=lambda k: [str(u) for u in order.head(k)])
 
 
-def _staged_workspace(tmp_path):
+def _staged_workspace(tmp_path, name: str = "svi"):
     import json
 
     layer = _staged_layer()
-    layer.to_parquet(tmp_path / "svi.parquet", index=False)
+    layer.to_parquet(tmp_path / f"{name}.parquet", index=False)
     (tmp_path / "result.csv").write_text("unit,score\nx,1\n")
-    (tmp_path / "layers.json").write_text(json.dumps({"svi": {"path": "svi.parquet", "format": "geoparquet"}}))
+    (tmp_path / "layers.json").write_text(json.dumps(
+        {name: {"path": f"{name}.parquet", "format": "geoparquet", "source": "cdc_svi_tract"}}))
     return SimpleNamespace(directory=tmp_path), layer
 
 
@@ -106,6 +112,46 @@ def test_a_floor_that_cannot_reproduce_the_answer_is_absent_and_nothing_is_left_
     assert (floor, detail, frame, resample) == (None, None, None, None)
     assert any("noise floor not measured" in n for n in manifest.notes)
     assert (tmp_path / "svi.parquet").read_bytes() == before
+
+
+def test_the_svi_layer_is_found_by_its_source_whatever_the_analysis_named_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(orchestrate, "replay_once", _replay_by_index)
+    workspace, _layer = _staged_workspace(tmp_path, name="svi_harris")
+    delivered = _replay_by_index(None, workspace, "", {}).top_k(5)
+
+    floor, detail, _frame, _resample = measure_run_floor(
+        Manifest(run_id="t", prompt="t"), workspace=workspace, sandbox=_sandbox(tmp_path), code="",
+        delivered=delivered, k=5, draws=20,
+    )
+
+    assert floor is not None and floor > 0.0 and "reason" not in detail
+
+
+def test_a_single_number_answer_has_no_set_distance_floor(tmp_path):
+    workspace, _layer = _staged_workspace(tmp_path)
+    manifest = Manifest(run_id="t", prompt="t")
+
+    result = measure_run_floor(manifest, workspace=workspace, sandbox=None, code="", delivered=["a"],
+                               k=5, draws=20, answer_is_number=True)
+
+    assert result == (None, None, None, None)
+    assert any("single number" in n for n in manifest.notes)
+
+
+def test_a_replay_that_rewrites_a_file_cannot_change_the_delivered_workspace(tmp_path):
+    import json
+
+    from beacon.agent.replay import _worker_slots
+    from beacon.agent.workspace import Workspace
+
+    (tmp_path / "svi.parquet").write_bytes(b"layer")
+    (tmp_path / "figure.png").write_bytes(b"delivered figure")
+    (tmp_path / "layers.json").write_text(json.dumps({"svi": {"path": "svi.parquet", "format": "geoparquet"}}))
+    with _worker_slots(Workspace(tmp_path), _sandbox(tmp_path), 2) as slots:
+        for worker_workspace, _sb in slots:
+            (worker_workspace.directory / "figure.png").write_bytes(b"replayed figure")
+            assert (worker_workspace.directory / "svi.parquet").is_symlink()
+    assert (tmp_path / "figure.png").read_bytes() == b"delivered figure"
 
 
 # -- picking the analysis to replay ---------------------------------------------------------

@@ -306,9 +306,9 @@ def _worker_slots(workspace: Workspace, sandbox: ExecutionSandbox, workers: int)
     one holds no lock worth having. Processes would also mean re-importing the caller's main
     module in every worker, which turns any script without a main guard into a fork bomb.
 
-    The staged layers are opened read-only by all of them and are never copied. What each
-    worker needs of its own is the helper module, the assignment it is running, and the result
-    that assignment writes, and those are the only files in its directory.
+    The staged layers are opened read-only by all of them and are linked, never copied. What each
+    worker needs of its own is the helper module, the assignment it is running, the result that
+    assignment writes, and a copy of any other file the analysis may write again.
     """
     recorded = json.loads((workspace.directory / "layers.json").read_text())
     absolute: dict[str, Any] = {}
@@ -322,12 +322,13 @@ def _worker_slots(workspace: Workspace, sandbox: ExecutionSandbox, workers: int)
         entry["path"] = str(path)
         absolute[name] = entry
     index_json = json.dumps(absolute, indent=2)
+    staged = {Path(entry["path"]).resolve() for entry in absolute.values()}
 
     # Everything a worker's directory must look like the real workspace for, beyond the index.
     # Analysis code is written by a model and does not always go through the helper: it opens
     # 'tracts.parquet' by name against its working directory, or writes a figure beside it. A
     # worker holding only the index breaks exactly those lines, and the run then reports every
-    # configuration as failed. The files are linked rather than copied, so this stays free.
+    # configuration as failed. Staged layers are linked rather than copied, so this stays cheap.
     written_per_run = {
         "layers.json", "beacon_ws.py", "choices.json", "result.csv", "result_meta.json",
         "objectives.csv", "run-state.json",
@@ -345,11 +346,18 @@ def _worker_slots(workspace: Workspace, sandbox: ExecutionSandbox, workers: int)
             directory.mkdir(parents=True, exist_ok=True)
             for source in to_link:
                 link = directory / source.name
-                if not link.exists():
+                if link.exists():
+                    continue
+                # Staged layers are only ever read, so they are linked; anything else in the
+                # workspace (a figure, a note) may be written again by the replay, and a write
+                # through a link would change the delivered run's own file, so it is copied.
+                if source.resolve() in staged:
                     try:
                         link.symlink_to(source.resolve())
+                        continue
                     except OSError:
-                        shutil.copy2(source, link)
+                        pass
+                shutil.copy2(source, link)
             (directory / "layers.json").write_text(index_json)
             worker_sandbox = stack.enter_context(ExecutionSandbox(
                 timeout=sandbox.timeout,
