@@ -17,10 +17,26 @@ index noisy": how far does perturbing every input within its own published margi
 priority set an operator would act on.
 
 **The method.** Perturb each ``E_`` estimate inside its own margin (a 90% margin of error, so the
-standard error is ``MOE / 1.645``), recompute ``EP_`` using the denominator recovered exactly from
-the published pair (``EP = 100 * E / D``, so ``D = 100 * E / EP``), re-rank to get ``EPL_``, sum to
-``SPL_THEMES``, re-rank again to get the county-relative index, and rebuild the top-k priority set
-from it. No analytic choice changes between draws; only the input data moves.
+standard error is ``MOE / 1.645``), recompute ``EP_`` from it, convert each percentage to ``EPL_`` on
+CDC's national scale, sum to ``SPL_THEMES``, rank the sum within the county, and rebuild the top-k
+priority set from that ranking. No analytic choice changes between draws; only the input data moves.
+
+The denominator comes from the published pair (``EP = 100 * E / D``, so ``D = 100 * E / EP``). A
+published percentage of zero cannot recover a denominator that way, so for those tracts the
+denominator is the total CDC computes the percentage over (population, households or housing units,
+per the SVI 2022 documentation), which the file publishes as ``E_TOTPOP``, ``E_HH`` or ``E_HU``. A
+variable whose total the file does not carry holds that tract's published percentage in every draw.
+Either way the tract stays in the ranking: every tract with a valid published index can enter every
+draw.
+
+CDC's ``EPL_`` is a percentile rank against every US tract, so a perturbed percentage is converted
+through the county's own published (``EP_``, ``EPL_``) pairs, interpolated between neighbouring
+published values and held at the end values beyond them, after rounding to one decimal as CDC
+publishes it. Ranking the perturbed percentages among the county's tracts instead would measure a
+different index from the one the baseline priority set comes from, and would move the set even with
+no noise at all. With every margin set to zero each draw reproduces the published sums, so the floor
+is exactly zero. Rows are put in ``FIPS`` order before drawing, so a draw depends only on the seed
+and the data, never on the order a service returned the rows in.
 
 **The validity gate.** Two checks, both load-bearing, and both must pass before any floor is
 reported. First, the recipe: ``sum(EPL_)`` must reproduce the published ``SPL_THEMES`` exactly, to
@@ -78,6 +94,26 @@ _RECIPE_TOLERANCE = 1e-6
 #: leaves only floating-point slack, not room for a genuinely different ordering.
 _ORDERING_MIN_SPEARMAN = 0.9999
 
+#: The totals CDC divides by for these variables (SVI 2022 documentation, pp. 10-12: total
+#: population, households or occupied housing units, and housing units), which the SVI file itself
+#: publishes. Used only for a
+#: tract whose published percentage is zero, where ``100 * E / EP`` cannot recover a denominator. On
+#: the 2022 release each reproduces the published ``EP_`` to within 0.1 percentage points for every
+#: US tract. The six remaining variables (POV150, UNEMP, NOHSDP, UNINSUR, DISABL, LIMENG) divide by
+#: ACS universes the file does not carry.
+_FILE_DENOMINATORS: dict[str, str] = {
+    "AGE17": "E_TOTPOP",
+    "AGE65": "E_TOTPOP",
+    "GROUPQ": "E_TOTPOP",
+    "MINRTY": "E_TOTPOP",
+    "SNGPNT": "E_HH",
+    "HBURD": "E_HH",
+    "NOVEH": "E_HH",
+    "CROWD": "E_HH",
+    "MUNIT": "E_HU",
+    "MOBILE": "E_HU",
+}
+
 _LOWER_BOUND_REASON = (
     "This floor only propagates the uncertainty published for the CDC SVI vulnerability "
     "component (27 matched E_/M_ pairs). Expected annual loss is modelled and ships no margin "
@@ -107,6 +143,31 @@ def _percentile_rank(series: pd.Series) -> pd.Series:
     return series.rank(pct=True, na_option="keep")
 
 
+def _national_scale(ep: pd.Series, epl: pd.Series) -> Callable[[np.ndarray], np.ndarray]:
+    """Convert percentages to CDC's national ``EPL_`` scale using the county's own published pairs.
+
+    CDC ranks each percentage against every US tract (``EPL_`` is the share of US tracts strictly
+    below it), and every tract in the county publishes one point of that curve. Within the county's
+    range the curve is interpolated linearly between neighbouring published percentages; beyond it
+    the end value is held. Percentages are rounded to one decimal first and ranks to four, as CDC
+    publishes them, so a published percentage maps back to exactly its published rank.
+    """
+    pairs = (
+        pd.DataFrame({"ep": ep.to_numpy(dtype=float), "epl": epl.to_numpy(dtype=float)})
+        .dropna()
+        .drop_duplicates("ep")
+        .sort_values("ep")
+    )
+    xs, ys = pairs["ep"].to_numpy(), pairs["epl"].to_numpy()
+
+    def to_epl(values: np.ndarray) -> np.ndarray:
+        x = np.round(np.asarray(values, dtype=float), 1)
+        missing = np.isnan(x)
+        return np.where(missing, np.nan, np.round(np.interp(np.where(missing, 0.0, x), xs, ys), 4))
+
+    return to_epl
+
+
 def _resampler_from_frame(
     df: pd.DataFrame,
     epl_cols: Sequence[str],
@@ -124,11 +185,13 @@ def _resampler_from_frame(
     ``df`` must carry ``FIPS``, ``SPL_THEMES``, ``RPL_THEMES``, every column in ``epl_cols``, and
     whichever ``E_``/``M_``/``EP_`` columns exist for the variables named in ``var_names``; a
     variable missing any one of the three is held fixed at its published ``EPL_`` value in every
-    draw rather than perturbed.
+    draw rather than perturbed. ``E_TOTPOP``, ``E_HH`` and ``E_HU``, where present, supply the
+    denominator for a tract whose published percentage is zero (see ``_FILE_DENOMINATORS``).
 
     Raises :class:`ValidityGateError` if the frame does not reproduce the published index, per
     the two-part gate described in this module's docstring.
     """
+    df = df.sort_values("FIPS", kind="mergesort").reset_index(drop=True)
     fips = df["FIPS"]
     spl = df[list(epl_cols)].sum(axis=1, skipna=False)
 
@@ -164,19 +227,36 @@ def _resampler_from_frame(
             "a number nobody checked."
         )
 
-    usable = [v for v in var_names if f"E_{v}" in df and f"M_{v}" in df and f"EP_{v}" in df]
+    usable = [
+        v
+        for v in var_names
+        if f"E_{v}" in df and f"M_{v}" in df and f"EP_{v}" in df and f"EPL_{v}" in df
+        and (df[f"EP_{v}"].notna() & df[f"EPL_{v}"].notna()).any()
+    ]
 
     denominators: dict[str, pd.Series] = {}
+    published: dict[str, pd.Series] = {}
     estimates: dict[str, pd.Series] = {}
     std_errors: dict[str, pd.Series] = {}
+    to_national: dict[str, Callable[[np.ndarray], np.ndarray]] = {}
+    from_file = 0
+    held = 0
     for v in usable:
         e, ep = df[f"E_{v}"], df[f"EP_{v}"]
-        denominators[v] = pd.Series(
-            np.where((ep > 0) & e.notna(), 100.0 * e / ep.replace(0, np.nan), np.nan),
-            index=df.index,
+        den = pd.Series(
+            np.where((ep > 0) & (e > 0), 100.0 * e / ep.where(ep > 0), np.nan), index=df.index
         )
+        total = _FILE_DENOMINATORS.get(v)
+        if total is not None and total in df:
+            use_total = den.isna() & (ep == 0) & e.notna() & (df[total] > 0)
+            den = den.where(~use_total, df[total])
+            from_file += int(use_total.sum())
+        held += int((den.isna() & ep.notna()).sum())
+        denominators[v] = den
+        published[v] = ep
         estimates[v] = e
         std_errors[v] = (df[f"M_{v}"] / _MOE_TO_SE).fillna(0.0)
+        to_national[v] = _national_scale(ep, df[f"EPL_{v}"])
 
     baseline_top_index = _percentile_rank(spl).nlargest(k).index
     baseline_top = [str(x) for x in fips.loc[baseline_top_index]]
@@ -193,8 +273,9 @@ def _resampler_from_frame(
         columns: dict[str, pd.Series] = {}
         for v in usable:
             e_star = np.maximum(estimates[v] + rng.normal(0.0, std_errors[v]), 0.0)
-            ep_star = 100.0 * e_star / denominators[v]
-            columns[f"EPL_{v}"] = _percentile_rank(pd.Series(ep_star, index=df.index))
+            # A tract with no usable denominator keeps its published percentage, so it stays ranked.
+            ep_star = (100.0 * e_star / denominators[v]).where(denominators[v].notna(), published[v])
+            columns[f"EPL_{v}"] = pd.Series(to_national[v](ep_star.to_numpy()), index=df.index)
         drawn = pd.DataFrame(columns, index=df.index)
         for c in epl_cols:
             if c not in drawn:
@@ -208,6 +289,10 @@ def _resampler_from_frame(
         "variables_perturbed": len(usable),
         "variables_total": len(var_names),
         "validity_gate": {"recipe_max_abs_diff": recipe_err, "ordering_spearman": rho},
+        # Tract-variable pairs whose denominator came from the file's own totals, and pairs whose
+        # published percentage is held because no denominator was available.
+        "denominators_from_totals": from_file,
+        "percentages_held": held,
     }
     return resample, meta
 
@@ -315,6 +400,7 @@ def _fetch_svi_frame(
     need += [f"EP_{v}" for v in var_names if f"EP_{v}" in flds]
     need += [f"E_{v}" for v in var_names if f"E_{v}" in flds]
     need += [f"M_{v}" for v in var_names if f"M_{v}" in flds]
+    need += [t for t in sorted(set(_FILE_DENOMINATORS.values())) if t in flds]
 
     t1 = time.perf_counter()
     try:

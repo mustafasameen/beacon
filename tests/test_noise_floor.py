@@ -49,8 +49,8 @@ def _make_frame(
     spl = np.zeros(n)
     for v in var_names:
         e = rng.uniform(50.0, 500.0, size=n)
-        ep = 100.0 * e / denom
-        epl = pd.Series(ep).rank(pct=True, na_option="keep").to_numpy()
+        ep = np.round(100.0 * e / denom, 1)  # published, as CDC's are, to one decimal
+        epl = np.round(pd.Series(ep).rank(pct=True, na_option="keep").to_numpy(), 4)
         if v not in drop_evidence_for:
             data[f"E_{v}"] = e
             data[f"M_{v}"] = np.full(n, moe)
@@ -148,6 +148,101 @@ def test_different_seed_gives_a_different_floor():
     result_c = _measure_from_resampler(meta_c["baseline_top"], resample_c, draws=100)
 
     assert result_a["floor"] != result_c["floor"]
+
+
+def _zero_tract_frame(
+    *, with_total: bool, strong: bool
+) -> tuple[pd.DataFrame, list[str], list[str], str]:
+    """Thirty tracts on three variables; the first publishes 0% on AGE17 and the highest POV150.
+
+    With ``strong`` it also has the highest UNEMP, which puts it in the published top ten; without,
+    its UNEMP sits at the county's 60th percentile, which leaves it out of the top five unless a
+    nonzero AGE17 draw lifts it in. Only that tract's AGE17 estimate carries a margin, so it is the
+    one source of noise. ``E_TOTPOP``, the total AGE17 is a share of, is present only when
+    ``with_total`` is set.
+    """
+    n = 30
+    rng = np.random.default_rng(7)
+    fips = [f"06097{i:06d}" for i in range(n)]
+    e = {v: rng.uniform(50.0, 500.0, size=n) for v in ("AGE17", "POV150", "UNEMP")}
+    e["AGE17"][0] = 0.0
+    e["POV150"][0] = 900.0
+    e["UNEMP"][0] = 900.0 if strong else float(np.quantile(e["UNEMP"][1:], 0.6))
+    data: dict[str, object] = {"FIPS": fips}
+    for v, est in e.items():
+        data[f"E_{v}"] = est
+        data[f"M_{v}"] = np.where(np.arange(n) == 0, 500.0, 0.0) if v == "AGE17" else np.zeros(n)
+        data[f"EP_{v}"] = np.round(100.0 * est / 1000.0, 1)
+    if with_total:
+        data["E_TOTPOP"] = np.full(n, 1000.0)
+    df = pd.DataFrame(data)
+    var_names = ["AGE17", "POV150", "UNEMP"]
+    epl_cols = [f"EPL_{v}" for v in var_names]
+    for v in var_names:
+        df[f"EPL_{v}"] = np.round(df[f"EP_{v}"].rank(pct=True), 4)
+    df["SPL_THEMES"] = df[epl_cols].sum(axis=1)
+    df["RPL_THEMES"] = df["SPL_THEMES"].rank(pct=True)
+    return df, epl_cols, var_names, fips[0]
+
+
+def test_a_published_zero_percentage_stays_in_the_ranking():
+    """A tract that publishes 0% on one variable has a valid published index and must stay
+    rankable in every draw. Here that tract is in the published top ten; with no margins anywhere,
+    every draw must reproduce that top ten exactly, the zero-percentage tract included."""
+    df, epl_cols, var_names, zero_tract = _zero_tract_frame(with_total=False, strong=True)
+    df["M_AGE17"] = 0.0
+    resample, meta = _resampler_from_frame(df, epl_cols, var_names, k=10, seed=0)
+    assert zero_tract in meta["baseline_top"]
+
+    result = _measure_from_resampler(meta["baseline_top"], resample, draws=20)
+
+    assert result["floor"] == 0.0
+
+
+def test_a_zero_percentage_is_perturbed_over_the_total_the_file_carries():
+    """Where the file publishes the total a percentage is computed over, a tract at 0% is
+    perturbed over that total and can rise into the top-k; without the total its published 0% is
+    held and it never does."""
+    df, epl_cols, var_names, zero_tract = _zero_tract_frame(with_total=True, strong=False)
+    resample, meta = _resampler_from_frame(df, epl_cols, var_names, k=5, seed=0)
+    assert zero_tract not in meta["baseline_top"]
+    assert meta["denominators_from_totals"] == 1
+    assert any(zero_tract in resample(i) for i in range(40))
+
+    df_held, epl_cols, var_names, zero_tract = _zero_tract_frame(with_total=False, strong=False)
+    resample_held, meta_held = _resampler_from_frame(df_held, epl_cols, var_names, k=5, seed=0)
+    assert meta_held["percentages_held"] == 1
+    assert not any(zero_tract in resample_held(i) for i in range(40))
+
+
+def test_zero_margins_reproduce_a_nationally_ranked_index():
+    """Published EPL_ values are national percentile ranks, not ranks within the county. With
+    every margin at zero the draws must still reproduce the published top-k exactly; re-ranking
+    the percentages within the county would change the sums and move the set with no noise."""
+    df, epl_cols, var_names = _make_frame(40, ["A", "B", "C"], moe=0.0)
+    for v in var_names:
+        # A monotone but non-uniform national curve, published to four decimals as CDC does.
+        df[f"EPL_{v}"] = np.round((df[f"EP_{v}"] / 50.0) ** 3, 4)
+    df["SPL_THEMES"] = df[epl_cols].sum(axis=1)
+    df["RPL_THEMES"] = df["SPL_THEMES"].rank(pct=True)
+    resample, meta = _resampler_from_frame(df, epl_cols, var_names, k=10, seed=0)
+
+    result = _measure_from_resampler(meta["baseline_top"], resample, draws=20)
+
+    assert result["floor"] == 0.0
+
+
+def test_row_order_does_not_change_the_draws():
+    """A service can return the same rows in a different order. The draws must depend on the
+    seed and the data only, so a shuffled frame gives identical draws and an identical floor."""
+    df, epl_cols, var_names = _make_frame(30, ["A", "B", "C"], moe=80.0)
+    shuffled = df.sample(frac=1.0, random_state=3).reset_index(drop=True)
+
+    resample_a, meta_a = _resampler_from_frame(df, epl_cols, var_names, k=8, seed=5)
+    resample_b, meta_b = _resampler_from_frame(shuffled, epl_cols, var_names, k=8, seed=5)
+
+    assert meta_a["baseline_top"] == meta_b["baseline_top"]
+    assert all(resample_a(i) == resample_b(i) for i in range(30))
 
 
 @pytest.mark.network
