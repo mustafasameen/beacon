@@ -184,10 +184,15 @@ def describe_cost(choice: Choice, sensitivity: Sensitivity | None) -> str:
     floor = sensitivity.noise_floor
     if floor <= 0:
         return f"Cost: total effect {effect:.3f}. This run's measured noise floor was {floor:.3f}."
-    if effect <= floor:
+    if sensitivity.below_floor(effect):
         return (
             f"Cost: total effect {effect:.3f}, at or below this run's noise floor "
             f"({floor:.3f}). Measurement alone would call varying it harmless."
+        )
+    if not sensitivity.clears_floor(effect):
+        return (
+            f"Cost: total effect {effect:.3f}, within the uncertainty of this run's noise floor "
+            f"({floor:.3f}). Measurement cannot tell varying it apart from resampling the data."
         )
     ratio = effect / floor
     return f"Cost: total effect {effect:.3f}, {ratio:.1f}x this run's noise floor ({floor:.3f})."

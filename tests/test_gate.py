@@ -171,3 +171,26 @@ def test_a_value_choice_nobody_has_answered_is_still_asked():
     sensitivity = Sensitivity(noise_floor=0.05, effects=[], converged=True)
 
     assert route_choice(choice, sensitivity).route == "ask"
+
+
+def test_a_technical_choice_within_the_floors_uncertainty_is_spanned():
+    """A movement within two standard errors of the floor cannot be told apart from it, so the
+    data cannot show that varying the choice is harmless: it is reported across its alternatives."""
+    sensitivity = Sensitivity(noise_floor=0.30, effects=[], converged=True, noise_floor_se=0.01)
+
+    assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.27), sensitivity).route == "settle"
+    at_floor = route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.31), sensitivity)
+    assert at_floor.route == "span" and "uncertainty" in at_floor.basis
+    assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.40), sensitivity).route == "span"
+    assert [sensitivity.floor_verdict(m) for m in (0.27, 0.31, 0.40, None)] == [
+        "below", "at the floor", "above", "not measured"]
+
+
+def test_with_no_standard_error_the_floor_is_the_old_threshold():
+    """A floor without a standard error (not measured by resampling) settles a movement equal to
+    it and spans anything larger, exactly as a plain threshold does."""
+    sensitivity = Sensitivity(noise_floor=0.30, effects=[], converged=True)
+
+    assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.30), sensitivity).route == "settle"
+    assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.3001), sensitivity).route == "span"
+    assert sensitivity.floor_verdict(0.30) == "below"

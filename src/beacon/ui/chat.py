@@ -274,7 +274,7 @@ def _narrative(full_run: Any) -> str:
         if above:
             named = ", ".join(e.choice.replace("_", " ") for e in above)
             lines.append(
-                f"Against this county's own noise floor ({v.sensitivity.noise_floor:.3f} -- how "
+                f"Against this run's own noise floor ({v.sensitivity.noise_floor:.3f} -- how "
                 "far the ranking moves if you just resample the input data, no decision "
                 f"changed at all), {named} moved the answer by more than that. Everything else "
                 "I decided moved it less than the data's own uncertainty does."
@@ -282,12 +282,12 @@ def _narrative(full_run: Any) -> str:
         else:
             lines.append(
                 "None of the judgement calls I made moved the answer more than resampling this "
-                f"county's own data does (noise floor {v.sensitivity.noise_floor:.3f}) -- so "
+                f"run's own input data does (noise floor {v.sensitivity.noise_floor:.3f}) -- so "
                 "whatever you think of my choices, they are not what is driving this ranking."
             )
     else:
         lines.append(
-            "I could not measure this county's own noise floor, so treat the effect sizes above "
+            "I could not measure this run's own noise floor, so treat the effect sizes above "
             "as provisional rather than settled."
         )
 
@@ -674,10 +674,16 @@ def _present_gate_tradeoffs(full_run: Any) -> None:
             cost = "its effect was not measured"
         elif effect.movement is None:
             cost = "how far it moved the answer was not measured"
-        elif effect.movement > floor:
+        elif verified.sensitivity.clears_floor(effect.movement):
             cost = (
                 f"moved the answer by {effect.movement:.3f}, "
-                f"{effect.movement / floor:.1f}x this run's noise floor ({floor:.3f})"
+                + (f"{effect.movement / floor:.1f}x this run's noise floor ({floor:.3f})" if floor > 0
+                   else "and no input this run read publishes a margin of error, so its noise floor is 0")
+            )
+        elif not verified.sensitivity.below_floor(effect.movement):
+            cost = (
+                f"moved the answer by {effect.movement:.3f}, within the uncertainty of this run's "
+                f"noise floor ({floor:.3f}), so it cannot be told apart from resampling the data"
             )
         else:
             cost = (

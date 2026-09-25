@@ -88,7 +88,7 @@ def route_choice(choice: Choice, sensitivity: Sensitivity) -> Decision:
             ),
         )
 
-    if effect <= floor:
+    if sensitivity.below_floor(effect):
         return Decision(
             choice=choice.name,
             route="settle",
@@ -96,6 +96,18 @@ def route_choice(choice: Choice, sensitivity: Sensitivity) -> Decision:
                 f"total effect {effect:.3f} does not exceed the run's measured noise floor "
                 f"{floor:.3f}, so varying it moves the priority set no more than resampling "
                 "the input data within its own margins of error does"
+            ),
+        )
+
+    if not sensitivity.clears_floor(effect):
+        return Decision(
+            choice=choice.name,
+            route="span",
+            basis=(
+                f"total effect {effect:.3f} is within the measured noise floor's own uncertainty "
+                f"({floor:.3f}, standard error {sensitivity.noise_floor_se:.3f}): the data cannot "
+                "show that varying it is harmless, so the result is reported across its "
+                "alternatives"
             ),
         )
 

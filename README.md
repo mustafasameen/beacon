@@ -23,9 +23,10 @@ BEACON records every such choice with the alternatives it declined, then re-exec
 code once per combination of those alternatives and measures how far the priority set moves.
 That measurement does three things no single ranking can.
 
-**It calibrates against a measured floor.** The system resamples the input data within its
-published margins of error, with no analytic choice changed, and records how far the answer
-moves on noise alone. An effect that does not clear that floor is not reported as an effect.
+**It calibrates against a measured floor.** The system replays the delivered analysis on input
+data resampled within its published margins of error, with no analytic choice changed, and records
+how far the answer moves on noise alone. An effect that does not clear that floor is not reported as
+an effect.
 
 **It attributes movement to choices, including their interactions.** Because the recorded
 alternatives are enumerated completely, the decomposition is exact over those choices when every

@@ -214,7 +214,15 @@ def _ask(run, run_dir: Path) -> bool:
                         "How far changing this moves the answer was not measured for this run, "
                         "so it cannot be compared against the data's own uncertainty."
                     )
-                elif effect.movement > floor:
+                elif not v.sensitivity.below_floor(effect.movement) and not v.sensitivity.clears_floor(
+                    effect.movement
+                ):
+                    st.markdown(
+                        f"Changing this moves the answer about as much as the data's own "
+                        f"uncertainty does ({effect.movement:.3f} against {floor:.3f}, within the "
+                        "floor's own uncertainty). It is reported across its alternatives."
+                    )
+                elif v.sensitivity.clears_floor(effect.movement):
                     st.markdown(
                         f"Changing this moves the answer **more** than the data's own "
                         f"uncertainty does ({effect.movement:.3f} against {floor:.3f}). "

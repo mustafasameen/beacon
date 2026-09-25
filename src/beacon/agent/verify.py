@@ -530,6 +530,7 @@ def verify(
     manifest: Manifest,
     k: int = 20,
     noise_floor: float | None = None,
+    noise_floor_se: float = 0.0,
     analysis_code: str | None = None,
     ranking: Any = None,
     unit_word: str = "units",
@@ -604,7 +605,8 @@ def verify(
 
     floor = ASSUMED_FLOOR if noise_floor is None else noise_floor
     sensitivity = Sensitivity(noise_floor=floor, effects=effects, converged=True,
-                              complete_design=complete, design_gap=imbalance)
+                              complete_design=complete, design_gap=imbalance,
+                              noise_floor_se=noise_floor_se if noise_floor is not None else 0.0)
     decisions = gate.run(manifest, sensitivity)
 
     by_name: dict[str, Choice] = {c.name: c for c in manifest.choices}
@@ -741,7 +743,9 @@ def summarise(run: VerifiedRun) -> str:
         clears = (
             "not measured"
             if effect.movement is None
-            else ("YES" if effect.movement > run.sensitivity.noise_floor else "no")
+            else {"above": "YES", "at the floor": "at floor", "below": "no"}[
+                run.sensitivity.floor_verdict(effect.movement)
+            ]
         )
         lines.append(
             f"  {effect.choice:30} {moved} {effect.first_order:12.4f} "

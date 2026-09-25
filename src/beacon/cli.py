@@ -478,41 +478,56 @@ def cmd_reverify(args: argparse.Namespace) -> int:
     ran = sum(1 for r in swept.results if r.ok)
     print(f"\nreplayed   {ran} of {len(swept.results)} configuration(s) ran")
 
-    # Without the floor every effect is compared against zero, which routes noise as signal.
-    # The original run measures it for its own region; a rebuilt pass measures the same one
-    # from the same fetch record, so the two are comparable rather than merely similar.
-    floor = None
+    # Without the floor every effect is compared against zero, which routes noise as signal. The
+    # floor is this run's own: its delivered analysis replayed on resampled copies of the layer it
+    # staged, measured the same way the run itself measures it.
+    floor, floor_se = None, 0.0
     recorded_floor = args.path / "noise_floor.json"
     if args.write and recorded_floor.exists() and not args.no_floor:
         # The review being rewritten sits next to a report that quotes the floor the run
         # measured. Reusing that floor keeps the two saying one number; a fresh measurement
         # differs in the third decimal from draw to draw.
         try:
-            floor = float(json.loads(recorded_floor.read_text())["floor"])
+            recorded = json.loads(recorded_floor.read_text())
+            floor = float(recorded["floor"])
+            floor_se = float(recorded.get("standard_error") or 0.0)
             print(f"floor      {floor:.4f} recorded by the run, reused so the rewritten review "
                   "matches the report")
         except (KeyError, TypeError, ValueError):
             floor = None
     if floor is None and not args.no_floor:
-        from beacon.agent.orchestrate import measure_floor_for
+        import pandas as pd
 
-        floor, spread, _frame, _resample = measure_floor_for(
-            rebuilt.manifest, k=args.top_k, draws=args.floor_draws
+        from beacon.agent.orchestrate import measure_run_floor
+        from beacon.sandbox import ExecutionSandbox
+
+        ranking_path = args.path / "ranking.csv"
+        delivered = (
+            [str(u) for u in pd.read_csv(ranking_path, dtype={"unit": str})["unit"].head(args.top_k)]
+            if ranking_path.exists() else []
         )
+        with ExecutionSandbox(timeout=300, workdir=rebuilt.workspace.directory) as sandbox:
+            floor, spread, _frame, _resample = measure_run_floor(
+                rebuilt.manifest, workspace=rebuilt.workspace, sandbox=sandbox, code=rebuilt.code,
+                delivered=delivered, k=args.top_k, draws=args.floor_draws,
+            )
         if floor is None:
             print("floor      could not be measured; see the manifest notes")
         else:
-            # The point estimate with the band it came out of. A single number reads like a
-            # constant, and the thing it is comparing effects against has a width.
             band = spread or {}
-            print(f"floor      {floor:.4f} measured over {args.floor_draws} draws"
-                  + (f"  (p50 {band['p50']:.4f}, p95 {band['p95']:.4f}, max {band['max']:.4f};"
+            floor_se = float(band.get("standard_error") or 0.0)
+            # The point estimate with the spread it came out of. A single number reads like a
+            # constant, and the thing it is comparing effects against has a width.
+            print(f"floor      {floor:.4f} (standard error {floor_se:.4f}) over "
+                  f"{band.get('draws', args.floor_draws)} replays"
+                  + (f"  (p50 {band['p50']:.4f}, p90 {band['p90']:.4f}, max {band['max']:.4f};"
                      f" {band['identical_share']:.0%} of draws moved nothing)"
-                     if {"p50", "p95", "max", "identical_share"} <= set(band) else ""))
+                     if {"p50", "p90", "max", "identical_share"} <= set(band) else "")
+                  + (f"  {band['reason']}" if band.get("reason") else ""))
 
     try:
         verified = verify(sweep=swept, manifest=rebuilt.manifest, k=args.top_k,
-                          noise_floor=floor, analysis_code=rebuilt.code)
+                          noise_floor=floor, noise_floor_se=floor_se, analysis_code=rebuilt.code)
     except ValueError as exc:
         print(f"nothing to decompose: {exc}", file=sys.stderr)
         return 1
@@ -522,11 +537,7 @@ def cmd_reverify(args: argparse.Namespace) -> int:
         print(f"  {effect.total_effect:6.3f} total  {effect.first_order:6.3f} first  "
               f"{effect.choice}")
     if verified.floor_measured:
-        above = [
-            e
-            for e in verified.sensitivity.effects
-            if e.movement is not None and e.movement > (floor or 0)
-        ]
+        above = verified.sensitivity.above_floor()
         print(f"\nabove the floor: {len(above)} of {len(verified.sensitivity.effects)} choice(s)")
         for effect in above:
             print(f"  {effect.movement:.3f}  {effect.choice}")
@@ -833,8 +844,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_reverify.add_argument(
-        "--floor-draws", type=int, default=400, metavar="N",
-        help="resampling draws for the floor (default: 400)",
+        "--floor-draws", type=int, default=1000, metavar="N",
+        help="replays of the delivered analysis on resampled inputs for the floor (default: 1000)",
     )
     p_reverify.add_argument(
         "--write", action="store_true",

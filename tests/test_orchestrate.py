@@ -8,102 +8,94 @@ looking exactly like a real one.
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from types import SimpleNamespace
 
+import geopandas as gpd
+import numpy as np
+import pandas as pd
 import pytest
+from shapely.geometry import Point
 
-from beacon.agent.orchestrate import (
-    NoRegionResolved,
-    measure_floor_for,
-    region_fips_from,
-)
-from beacon.manifest import Fetch, Manifest
+from beacon.agent import orchestrate
+from beacon.agent.orchestrate import measure_run_floor
+from beacon.manifest import Manifest
+
+# -- the run's own noise floor ----------------------------------------------------------------
 
 
-def _manifest_with(url: str) -> Manifest:
+def _staged_layer(n: int = 30) -> gpd.GeoDataFrame:
+    """A staged SVI layer on two index variables, published as CDC does, with margins."""
+    rng = np.random.default_rng(3)
+    data: dict[str, object] = {"FIPS": [f"48201{i:06d}" for i in range(n)]}
+    for v in ("POV150", "MINRTY"):
+        ep = np.round(rng.uniform(1.0, 60.0, size=n), 1)
+        data[f"EP_{v}"] = ep
+        data[f"MP_{v}"] = np.full(n, 6.0)
+        data[f"EPL_{v}"] = np.round((ep / 60.0) ** 2, 4)
+    frame = pd.DataFrame(data)
+    frame["SPL_THEMES"] = frame["EPL_POV150"] + frame["EPL_MINRTY"]
+    frame["RPL_THEMES"] = np.round(frame["SPL_THEMES"].rank(pct=True), 4)
+    return gpd.GeoDataFrame(frame, geometry=[Point(i, 0) for i in range(n)], crs="EPSG:4326")
+
+
+def _replay_by_index(sandbox, workspace, code, assignment):
+    """Stands in for replaying the delivered analysis: rank the staged layer by RPL_THEMES."""
+    layer = pd.read_parquet(workspace.directory / "svi.parquet")
+    order = layer.sort_values(["RPL_THEMES", "FIPS"], ascending=[False, True])["FIPS"]
+    return SimpleNamespace(ok=True, top_k=lambda k: [str(u) for u in order.head(k)])
+
+
+def _staged_workspace(tmp_path):
+    layer = _staged_layer()
+    layer.to_parquet(tmp_path / "svi.parquet", index=False)
+    (tmp_path / "result.csv").write_text("unit,score\nx,1\n")
+    return SimpleNamespace(directory=tmp_path), layer
+
+
+def test_a_run_that_staged_no_margins_has_a_floor_of_zero_recorded_as_such(tmp_path):
     manifest = Manifest(run_id="t", prompt="t")
-    manifest.record_fetch(
-        Fetch(source="fema_nri_tract", url=url, ok=True, http_status=200, seconds=0.1)
+    floor, detail, frame, resample = measure_run_floor(
+        manifest, workspace=SimpleNamespace(directory=tmp_path), sandbox=None, code="",
+        delivered=["a"], k=5, draws=10,
     )
-    return manifest
+    assert floor == 0.0 and detail["reason"] and detail["is_lower_bound"] is True
+    assert frame is None and resample is None
+    assert any("floor 0" in n for n in manifest.notes)
 
 
-def test_the_county_is_read_from_what_was_actually_fetched():
-    manifest = _manifest_with(
-        "https://example.invalid/query?where=STCOFIPS%3D%2748201%27&f=geojson"
+def test_the_run_floor_replays_the_delivered_analysis_and_puts_everything_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(orchestrate, "replay_once", _replay_by_index)
+    workspace, layer = _staged_workspace(tmp_path)
+    before = {name: (tmp_path / name).read_bytes() for name in ("svi.parquet", "result.csv")}
+    delivered = _replay_by_index(None, workspace, "", {}).top_k(5)
+    manifest = Manifest(run_id="t", prompt="t")
+
+    floor, detail, frame, resample = measure_run_floor(
+        manifest, workspace=workspace, sandbox=None, code="", delivered=delivered, k=5, draws=30
     )
-    assert region_fips_from(manifest) == "48201"
+
+    assert floor is not None and floor > 0.0
+    assert detail["standard_error"] > 0.0 and detail["draws"] == 30
+    assert len(resample(0)) == 5 and list(frame["FIPS"]) == list(layer["FIPS"])
+    assert {name: (tmp_path / name).read_bytes() for name in before} == before
 
 
-def test_a_run_whose_fetches_name_no_county_cannot_have_a_floor_measured():
-    manifest = _manifest_with("https://example.invalid/query?where=1%3D1")
-    with pytest.raises(NoRegionResolved, match="compared against zero"):
-        region_fips_from(manifest)
-
-
-def test_an_unmeasurable_floor_is_reported_absent_rather_than_defaulted():
-    """The failure mode this guards: a substituted floor looks identical to a measured one."""
-    manifest = _manifest_with("https://example.invalid/query?where=STCOFIPS%3D%2748201%27")
-    with patch(
-        "beacon.agent.orchestrate.measurement_for", side_effect=RuntimeError("service down")
-    ):
-        floor, detail, _frame, _resample = measure_floor_for(manifest, k=20, draws=10)
-
-    assert floor is None
-    assert detail is None
-
-
-def test_a_measured_floor_comes_back_with_its_own_diagnostics():
-    manifest = _manifest_with("https://example.invalid/query?where=STCOFIPS%3D%2748201%27")
-    with patch(
-        "beacon.agent.orchestrate.measurement_for",
-        return_value=({"floor": 0.5977, "k": 20, "draws": 10}, None, None),
-    ):
-        floor, detail, _frame, _resample = measure_floor_for(manifest, k=20, draws=10)
-
-    assert floor == pytest.approx(0.5977)
-    assert detail["draws"] == 10
-
-
-def test_a_run_with_no_fetches_at_all_reports_absence_not_an_exception():
-    """measure_floor_for is the caller-facing path and must not raise on a region it cannot find."""
+def test_a_floor_that_cannot_reproduce_the_answer_is_absent_and_nothing_is_left_changed(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(orchestrate, "replay_once", _replay_by_index)
+    workspace, _layer = _staged_workspace(tmp_path)
+    before = (tmp_path / "svi.parquet").read_bytes()
     manifest = Manifest(run_id="t", prompt="t")
-    floor, detail, _frame, _resample = measure_floor_for(manifest, k=20, draws=10)
-    assert floor is None and detail is None
 
+    floor, detail, frame, resample = measure_run_floor(
+        manifest, workspace=workspace, sandbox=None, code="", delivered=["not", "delivered"], k=5,
+        draws=10,
+    )
 
-def test_the_county_is_read_from_what_resolve_region_recorded():
-    """The manifest's fetch records hold endpoints without query strings, so the filter the
-    agent applied is not in them. A live run lost its noise floor to exactly that."""
-    manifest = Manifest(run_id="t", prompt="t")
-    manifest.note("region resolved: Harris County, TX (state_fips=48, county_fips=201, fips=48201)")
-    assert region_fips_from(manifest) == "48201"
-
-
-def test_the_note_is_preferred_over_a_fetch_url():
-    manifest = _manifest_with("https://example.invalid/query?where=STCOFIPS%3D%2712086%27")
-    manifest.note("region resolved: Harris County, TX (state_fips=48, county_fips=201, fips=48201)")
-    assert region_fips_from(manifest) == "48201"
-
-
-def test_why_a_floor_could_not_be_measured_is_recorded_on_the_manifest():
-    """Three different causes produce the same zero floor; a report must be able to say which."""
-    manifest = Manifest(run_id="t", prompt="t")
-    manifest.note("region resolved: X (state_fips=48, county_fips=201, fips=48201)")
-    with patch(
-        "beacon.agent.orchestrate.measurement_for", side_effect=RuntimeError("service down")
-    ):
-        floor, _, _frame, _resample = measure_floor_for(manifest, k=20, draws=5)
-
-    assert floor is None
-    assert any("service down" in n for n in manifest.notes)
-
-
-def test_a_missing_region_also_records_why():
-    manifest = Manifest(run_id="t", prompt="t")
-    floor, _, _frame, _resample = measure_floor_for(manifest, k=20, draws=5)
-    assert floor is None
+    assert (floor, detail, frame, resample) == (None, None, None, None)
     assert any("noise floor not measured" in n for n in manifest.notes)
+    assert (tmp_path / "svi.parquet").read_bytes() == before
 
 
 # -- picking the analysis to replay ---------------------------------------------------------

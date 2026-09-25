@@ -226,6 +226,9 @@ class Sensitivity:
 
     noise_floor: float
     effects: list[Effect] = field(default_factory=list)
+    #: The floor's Monte Carlo standard error. A movement within two of them of the floor cannot be
+    #: told apart from it; zero when the floor was not measured by resampling.
+    noise_floor_se: float = 0.0
     #: Whether the variance decomposition converged well enough to be reported.
     converged: bool = False
     #: Whether every configuration in the product was actually computed. The decomposition is
@@ -237,13 +240,29 @@ class Sensitivity:
     #: When the design is incomplete, which factors carry the imbalance.
     design_gap: str = ""
 
+    def clears_floor(self, movement: float) -> bool:
+        """The movement is larger than the floor by more than the floor's own uncertainty."""
+        return movement > self.noise_floor + 2 * self.noise_floor_se
+
+    def below_floor(self, movement: float) -> bool:
+        """The movement is no larger than the floor, less the floor's own uncertainty."""
+        return movement <= self.noise_floor - 2 * self.noise_floor_se
+
+    def floor_verdict(self, movement: float | None) -> str:
+        """"above", "at the floor" or "below" for a measured movement; "not measured" for None."""
+        if movement is None:
+            return "not measured"
+        if self.clears_floor(movement):
+            return "above"
+        return "below" if self.below_floor(movement) else "at the floor"
+
     def above_floor(self) -> list[Effect]:
-        """Effects whose measured movement exceeds the floor.
+        """Effects whose measured movement clears the floor and its uncertainty.
 
         An effect with no movement measured is not counted: nothing has shown it clears the
         floor, and a comparison against its variance share would be a share against a distance.
         """
-        return [e for e in self.effects if e.movement is not None and e.movement > self.noise_floor]
+        return [e for e in self.effects if e.movement is not None and self.clears_floor(e.movement)]
 
 
 # --------------------------------------------------------------------------------------

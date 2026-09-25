@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import os
 import re
-from urllib.parse import unquote
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +29,7 @@ from beacon.agent.replay import (
     DELIVERED_STATE_FILES,
     Sweep,
     choices_from,
+    replay_once,
     restore_delivered_state,
     snapshot_delivered_state,
     sweep as run_sweep,
@@ -39,7 +39,7 @@ from beacon.agent.verify import VerifiedRun, verify
 from beacon.agent.workspace import Workspace
 from beacon.errors import BeaconError
 from beacon.manifest import Manifest, Settlement
-from beacon.measure.noise_floor import measurement_for
+from beacon.measure.noise_floor import _LOWER_BOUND_REASON, floor_from_replays
 from beacon.sandbox import ExecutionSandbox
 
 STAGE = "orchestrate"
@@ -52,16 +52,10 @@ STAGE = "orchestrate"
 #: Applied to the percent-decoded URL. Encoded, a quoted code arrives as ``%2748201%27`` and the
 #: digits run together with the escape sequences into ``2748201``, which no five-digit boundary
 #: match can find -- the county silently becomes unrecoverable and the run loses its floor.
-_FIPS_IN_FILTER = re.compile(r"\b(\d{5})\b")
 
 #: The county the ``resolve_region`` tool recorded on the manifest. Read in preference to the
 #: fetch records, which hold each service's endpoint without its query string and therefore do
 #: not carry the filter the agent applied.
-_FIPS_IN_NOTE = re.compile(r"fips=(\d{5})")
-
-
-class NoRegionResolved(BeaconError):
-    """No county FIPS code could be recovered from what the agent actually fetched."""
 
 
 @dataclass
@@ -83,32 +77,6 @@ class FullRun:
     equity: dict[str, Any] | None = None
 
 
-def region_fips_from(manifest: Manifest) -> str:
-    """Recover the county FIPS code this run analysed, from its own recorded fetches.
-
-    Taken from the fetch records rather than from the frame, because the fetch is what actually
-    happened. An agent that resolved one county and then filtered on another would produce a
-    manifest whose frame and whose data disagree, and the number that matters for a noise floor
-    is the one the data was filtered by.
-    """
-    for note in manifest.notes:
-        match = _FIPS_IN_NOTE.search(str(note))
-        if match:
-            return match.group(1)
-    # Fall back to the fetch records for a manifest written before regions were noted.
-    for fetch in manifest.fetches:
-        match = _FIPS_IN_FILTER.search(unquote(str(getattr(fetch, "url", "") or "")))
-        if match:
-            return match.group(1)
-    raise NoRegionResolved(
-        f"{STAGE}: no five-digit county FIPS code appears in any of this run's "
-        f"{len(manifest.fetches)} fetch record(s), so the region it analysed cannot be "
-        "recovered and a noise floor cannot be measured for it. The floor is what every "
-        "routing decision is compared against; without one, effects would be compared against "
-        "zero and every non-zero effect would read as significant."
-    )
-
-
 # Kept for callers that import these names from here; the snapshot and restore now live with the
 # sweep that needs them (:mod:`beacon.agent.replay`), and cover the choices file as well.
 RESULT_FILES = DELIVERED_STATE_FILES
@@ -116,32 +84,68 @@ snapshot_results = snapshot_delivered_state
 restore_results = restore_delivered_state
 
 
-def measure_floor_for(
-    manifest: Manifest, *, k: int, draws: int
+def measure_run_floor(
+    manifest: Manifest,
+    *,
+    workspace: Workspace,
+    sandbox: ExecutionSandbox,
+    code: str,
+    delivered: list[str],
+    k: int,
+    draws: int,
 ) -> tuple[float | None, dict[str, Any] | None, Any, Any]:
     """Measure this run's own noise floor, or report why it could not be.
 
-    Returns ``(None, None)`` rather than raising when the measurement is unavailable -- an
-    unreachable service, or a reconstruction that fails the validity gate. A run without a floor
-    is still worth reporting; a run that silently substituted a plausible-looking floor is not,
-    which is why the caller is handed the absence rather than a default.
+    The delivered code is replayed, every recorded choice at its delivered value, on resampled
+    copies of the SVI layer the run staged (:func:`beacon.measure.noise_floor.floor_from_replays`),
+    and the staged layer and the delivered result files are put back afterwards whatever happens.
+    Returns ``(floor, detail, layer, resample)``, where ``resample(i)`` is draw ``i``'s top-k set,
+    so later measurements use the same draws. When the floor cannot be measured it returns four
+    ``None`` with the reason on the manifest: a run without a floor is still worth reporting, and one
+    that silently substituted a default is not. A run that staged no SVI layer reads no input with a
+    published margin; its floor is zero, recorded as exactly that.
     """
+    svi_path = Path(workspace.directory) / "svi.parquet"
+    if not svi_path.exists():
+        manifest.note("noise floor: no staged input publishes a margin of error; floor 0, a lower bound")
+        detail = {
+            "floor": 0.0,
+            "floor_statistic": "mean",
+            "standard_error": 0.0,
+            "draws": 0,
+            "reason": "no staged input publishes a margin of error",
+            "is_lower_bound": True,
+            "lower_bound_reason": _LOWER_BOUND_REASON,
+        }
+        return 0.0, detail, None, None
+
+    import geopandas as gpd
+
+    taken = {c.name: c.taken for c in manifest.choices}
+    original = svi_path.read_bytes()
+    state = snapshot_results(workspace)
     try:
-        fips = region_fips_from(manifest)
-    except NoRegionResolved as exc:
-        manifest.note(f"noise floor not measured: {exc}"[:400])
-        return None, None, None, None
-    try:
-        detail, frame, resample = measurement_for(fips, k=k, draws=draws, manifest=manifest)
+        layer = gpd.read_parquet(svi_path)
+
+        def replay(frame: Any) -> list[str] | None:
+            frame.to_parquet(svi_path, index=False)
+            result = replay_once(sandbox=sandbox, workspace=workspace, code=code, assignment=taken)
+            return result.top_k(k) if result.ok else None
+
+        detail = floor_from_replays(replay, layer, delivered, draws=draws, seed=0)
     except Exception as exc:  # noqa: BLE001 -- absence is reportable, not fatal
-        # Say why. An earlier version swallowed this, and a run then reported a floor of zero
-        # with no indication whether the service was down, the validity gate had failed, or the
-        # county was never recovered -- three different problems with three different fixes.
-        manifest.note(
-            f"noise floor not measured for {fips}: {type(exc).__name__}: {exc}"[:400]
-        )
+        manifest.note(f"noise floor not measured: {type(exc).__name__}: {exc}"[:400])
         return None, None, None, None
-    return float(detail["floor"]), detail, frame, resample
+    finally:
+        svi_path.write_bytes(original)
+        restore_results(workspace, state)
+
+    tops = detail["draw_top_k"]
+    manifest.note(
+        f"noise floor: {detail['floor']:.3f} (standard error {detail['standard_error']:.4f}) over "
+        f"{draws} replays of the delivered analysis at k={k}; a lower bound, see lower_bound_reason"
+    )
+    return float(detail["floor"]), detail, layer, (lambda i: tops[i % len(tops)])
 
 
 #: Group population columns the CDC SVI frame publishes, with the names a report can print.
@@ -262,7 +266,7 @@ def run_everything(
     sandbox: ExecutionSandbox,
     manifest: Manifest | None = None,
     k: int = 20,
-    floor_draws: int = 400,
+    floor_draws: int = 1000,
     max_configurations: int | None = None,
     measure_noise_floor: bool = True,
     answerer: Any = None,
@@ -271,10 +275,9 @@ def run_everything(
 ) -> FullRun:
     """Run the agent, replay it under its own alternatives, grade the result.
 
-    ``floor_draws`` is smaller than the thousand a standalone measurement uses. The floor is a
-    distribution summary and its point estimate is stable well before then; the cost of a draw is
-    a full recomputation of the index, and a run that takes an extra ten minutes to sharpen a
-    threshold's third decimal place is not a better run.
+    ``floor_draws`` replays of the delivered analysis measure the noise floor. Each costs about as
+    much as one sweep configuration; a thousand hold the floor's Monte Carlo standard error to a few
+    thousandths, which is what decides whether a choice's movement can be told apart from it.
 
     ``answerer`` is passed straight through to :func:`~beacon.agent.analyst.run_analyst`, which
     passes it straight through to ``ask_person`` (see :mod:`beacon.agent.toolbelt`). Before this
@@ -343,8 +346,14 @@ def run_everything(
     svi_frame: Any = None
     svi_resample: Any = None
     if measure_noise_floor:
-        floor, detail, svi_frame, svi_resample = measure_floor_for(
-            manifest, k=k, draws=floor_draws
+        floor, detail, svi_frame, svi_resample = measure_run_floor(
+            manifest,
+            workspace=workspace,
+            sandbox=sandbox,
+            code=code,
+            delivered=[str(u) for u in analyst.ranking["unit"].head(k)],
+            k=k,
+            draws=floor_draws,
         )
 
     plural = str(dict(analyst.result_meta).get("units") or "units").strip()
@@ -357,6 +366,7 @@ def run_everything(
         manifest=manifest,
         k=k,
         noise_floor=floor,
+        noise_floor_se=float((detail or {}).get("standard_error") or 0.0),
         analysis_code=code,
         ranking=analyst.ranking,
         unit_word=plural,
@@ -1301,10 +1311,13 @@ def _report(run: FullRun) -> str:
             # zero printed as "0.000" and "yes", which reads as nonsense and is: a run reported a
             # choice as mattering and as having no effect, in one row. If it rounds to nothing at
             # the precision a reader is given, it is not something to act on.
+            band = 2 * v.sensitivity.noise_floor_se
             above = (
                 "not measured"
                 if effect.movement is None
-                else ("yes" if round(effect.movement, 3) > round(floor, 3) else "no")
+                else "yes" if round(effect.movement, 3) > round(floor + band, 3)
+                else "no" if round(effect.movement, 3) <= round(floor - band, 3)
+                else "at the floor"
             )
         lines.append(
             f"| {choice.name} | {str(choice.taken)[:48]} | {moved} | {share} | {above} |"
@@ -1336,10 +1349,13 @@ def _report(run: FullRun) -> str:
     lines += [
         "",
         f"Noise floor: **{floor:.4f}** "
-        f"({'measured for this county' if v.floor_measured else 'NOT MEASURED; effects are compared against zero'}).",
+        + (f"(standard error {v.sensitivity.noise_floor_se:.4f}; measured by replaying this analysis on "
+           "inputs resampled within their published margins)." if v.floor_measured
+           else "(NOT MEASURED; effects are compared against zero)."),
         "",
         "An effect below the floor moved the ranking less than resampling the input data",
-        "within its own published margins does.",
+        "within its own published margins does. One at the floor lies within two standard errors",
+        "of it and cannot be told apart from it.",
     ]
     # A priority set that holds every unit with a non-zero score, and more, cannot move when
     # a choice reorders the scored units. Observed on a hospital run: 9 exposed of 35, a set

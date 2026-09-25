@@ -129,8 +129,10 @@ def render(run: Any, *, top_n: int = 10) -> str:
             moved = "not measured"
         elif effect.movement is None:
             moved = "not measured"
-        elif effect.movement > floor:
+        elif v.sensitivity.clears_floor(effect.movement):
             moved = f"**yes** ({effect.movement:.3f})"
+        elif not v.sensitivity.below_floor(effect.movement):
+            moved = f"at the noise floor, within its uncertainty ({effect.movement:.3f})"
         else:
             moved = f"less than the data's own noise ({effect.movement:.3f})"
         asked = getattr(choice, "question", "") or choice.name.replace("_", " ")

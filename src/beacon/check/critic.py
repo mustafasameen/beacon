@@ -598,7 +598,7 @@ def _check_effects_below_floor(sensitivity: Sensitivity) -> list[Finding]:
     below = [
         e
         for e in sensitivity.effects
-        if e.movement is not None and e.movement <= sensitivity.noise_floor
+        if e.movement is not None and sensitivity.below_floor(e.movement)
     ]
     if not below:
         return []
