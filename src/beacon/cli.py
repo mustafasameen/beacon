@@ -844,8 +844,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_reverify.add_argument(
-        "--floor-draws", type=int, default=1000, metavar="N",
-        help="replays of the delivered analysis on resampled inputs for the floor (default: 1000)",
+        "--floor-draws", type=int, default=200, metavar="N",
+        help="replays of the delivered analysis on resampled inputs for the floor (default: 200)",
     )
     p_reverify.add_argument(
         "--write", action="store_true",

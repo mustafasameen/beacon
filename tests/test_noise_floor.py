@@ -157,3 +157,11 @@ def test_the_same_seed_gives_the_same_floor_and_another_seed_a_different_one():
     c = floor_from_replays(replay, layer, replay(layer), draws=40, seed=2)
     assert a["floor"] == b["floor"] and a["draw_top_k"] == b["draw_top_k"]
     assert a["floor"] != c["floor"]
+
+
+def test_the_floor_does_not_depend_on_how_many_workers_replay_it():
+    layer = _svi_layer(margin=6.0)
+    replay = _top_by("RPL_THEMES")
+    serial = floor_from_replays(replay, layer, replay(layer), draws=30, seed=0, workers=1)
+    parallel = floor_from_replays(replay, layer, replay(layer), draws=30, seed=0, workers=3)
+    assert serial["shifts"] == parallel["shifts"] and serial["draw_top_k"] == parallel["draw_top_k"]

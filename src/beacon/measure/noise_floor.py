@@ -252,8 +252,9 @@ def floor_from_replays(
     layer: pd.DataFrame,
     delivered_top: Sequence[str],
     *,
-    draws: int = 1000,
+    draws: int = 200,
     seed: int = 0,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """A run's own noise floor: how far its delivered answer moves when the SVI layer is resampled.
 
@@ -264,6 +265,10 @@ def floor_from_replays(
     ``draw_top_k`` so other measurements can use the same draws. The layer must pass
     :func:`check_published_index`, a zero-margin draw must reproduce it exactly, and its replay
     must reproduce the delivered answer; otherwise :class:`ValidityGateError` is raised.
+
+    With ``workers`` above one the draws are replayed that many at a time; ``replay`` must then be
+    safe to call from several threads at once. Each draw is a pure function of its index, so the
+    result does not depend on the number of workers.
     """
     gate = check_published_index(layer)
     zeroed = layer.copy()
@@ -281,12 +286,22 @@ def floor_from_replays(
             f"(exact: {layer_exact}) and the delivered answer (reproduced: {answer_exact})"
         )
 
+    def one(i: int) -> list[str] | None:
+        return replay(perturb_svi_layer(layer, seed=seed, draw=i))
+
+    if workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            answers = list(pool.map(one, range(draws)))
+    else:
+        answers = [one(i) for i in range(draws)]
+
     target = set(delivered_top)
     shifts = np.empty(draws, dtype=np.float64)
     tops: list[list[str]] = []
     failures = 0
-    for i in range(draws):
-        top = replay(perturb_svi_layer(layer, seed=seed, draw=i))
+    for i, top in enumerate(answers):
         if top is None:
             failures += 1
             top = []

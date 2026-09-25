@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +29,9 @@ from beacon.agent.analyst import ANSWER_CALLS, result_meta_of, AnalystRun, run_a
 from beacon.agent.replay import (
     DELIVERED_STATE_FILES,
     Sweep,
+    _default_workers,
     choices_from,
+    layer_worker_slots,
     replay_once,
     restore_delivered_state,
     snapshot_delivered_state,
@@ -124,15 +127,28 @@ def measure_run_floor(
     taken = {c.name: c.taken for c in manifest.choices}
     original = svi_path.read_bytes()
     state = snapshot_results(workspace)
+    workers = max(1, min(_default_workers(), draws))
     try:
         layer = gpd.read_parquet(svi_path)
+        # The sweep's worker directories, each with its own copy of the SVI layer, so the draws
+        # run several at a time and never write to the delivered run's files.
+        with layer_worker_slots(workspace, sandbox, workers, "svi.parquet") as slots:
+            free: queue.Queue = queue.Queue()
+            for slot in slots:
+                free.put(slot)
 
-        def replay(frame: Any) -> list[str] | None:
-            frame.to_parquet(svi_path, index=False)
-            result = replay_once(sandbox=sandbox, workspace=workspace, code=code, assignment=taken)
-            return result.top_k(k) if result.ok else None
+            def replay(frame: Any) -> list[str] | None:
+                worker_workspace, worker_sandbox = free.get()
+                try:
+                    frame.to_parquet(worker_workspace.directory / "svi.parquet", index=False)
+                    result = replay_once(
+                        sandbox=worker_sandbox, workspace=worker_workspace, code=code, assignment=taken
+                    )
+                    return result.top_k(k) if result.ok else None
+                finally:
+                    free.put((worker_workspace, worker_sandbox))
 
-        detail = floor_from_replays(replay, layer, delivered, draws=draws, seed=0)
+            detail = floor_from_replays(replay, layer, delivered, draws=draws, seed=0, workers=workers)
     except Exception as exc:  # noqa: BLE001 -- absence is reportable, not fatal
         manifest.note(f"noise floor not measured: {type(exc).__name__}: {exc}"[:400])
         return None, None, None, None
@@ -266,7 +282,7 @@ def run_everything(
     sandbox: ExecutionSandbox,
     manifest: Manifest | None = None,
     k: int = 20,
-    floor_draws: int = 1000,
+    floor_draws: int = 200,
     max_configurations: int | None = None,
     measure_noise_floor: bool = True,
     answerer: Any = None,
@@ -275,9 +291,10 @@ def run_everything(
 ) -> FullRun:
     """Run the agent, replay it under its own alternatives, grade the result.
 
-    ``floor_draws`` replays of the delivered analysis measure the noise floor. Each costs about as
-    much as one sweep configuration; a thousand hold the floor's Monte Carlo standard error to a few
-    thousandths, which is what decides whether a choice's movement can be told apart from it.
+    ``floor_draws`` replays of the delivered analysis measure the noise floor, run on the sweep's
+    workers. Each costs about as much as one sweep configuration, so two hundred add well under a
+    minute on a typical machine; the floor's Monte Carlo standard error is reported, and a movement
+    within two of them of the floor is treated as at the floor rather than on either side of it.
 
     ``answerer`` is passed straight through to :func:`~beacon.agent.analyst.run_analyst`, which
     passes it straight through to ``ask_person`` (see :mod:`beacon.agent.toolbelt`). Before this

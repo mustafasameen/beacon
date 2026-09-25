@@ -46,10 +46,19 @@ def _replay_by_index(sandbox, workspace, code, assignment):
 
 
 def _staged_workspace(tmp_path):
+    import json
+
     layer = _staged_layer()
     layer.to_parquet(tmp_path / "svi.parquet", index=False)
     (tmp_path / "result.csv").write_text("unit,score\nx,1\n")
+    (tmp_path / "layers.json").write_text(json.dumps({"svi": {"path": "svi.parquet", "format": "geoparquet"}}))
     return SimpleNamespace(directory=tmp_path), layer
+
+
+def _sandbox(tmp_path):
+    from beacon.sandbox import ExecutionSandbox
+
+    return ExecutionSandbox(timeout=30, workdir=tmp_path)
 
 
 def test_a_run_that_staged_no_margins_has_a_floor_of_zero_recorded_as_such(tmp_path):
@@ -71,7 +80,8 @@ def test_the_run_floor_replays_the_delivered_analysis_and_puts_everything_back(t
     manifest = Manifest(run_id="t", prompt="t")
 
     floor, detail, frame, resample = measure_run_floor(
-        manifest, workspace=workspace, sandbox=None, code="", delivered=delivered, k=5, draws=30
+        manifest, workspace=workspace, sandbox=_sandbox(tmp_path), code="", delivered=delivered, k=5,
+        draws=30,
     )
 
     assert floor is not None and floor > 0.0
@@ -89,8 +99,8 @@ def test_a_floor_that_cannot_reproduce_the_answer_is_absent_and_nothing_is_left_
     manifest = Manifest(run_id="t", prompt="t")
 
     floor, detail, frame, resample = measure_run_floor(
-        manifest, workspace=workspace, sandbox=None, code="", delivered=["not", "delivered"], k=5,
-        draws=10,
+        manifest, workspace=workspace, sandbox=_sandbox(tmp_path), code="",
+        delivered=["not", "delivered"], k=5, draws=10,
     )
 
     assert (floor, detail, frame, resample) == (None, None, None, None)
