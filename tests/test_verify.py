@@ -727,3 +727,14 @@ def test_a_bound_choice_pinned_by_the_screen_is_reported_as_inert():
 
     assert [(f.severity, f.code) for f in findings] == [("warning", "choice_inert:s")]
     assert "pinned by the screening pass" in findings[0].message
+
+
+def test_the_sensitivity_record_says_whether_its_floor_was_measured():
+    sweep = _sweep(["w"], [(1,), (2,)], [["a"], ["b"]])
+    unmeasured = verify(sweep=sweep, manifest=_manifest(_choice("w", 1, [2])), k=1)
+    measured = verify(sweep=sweep, manifest=_manifest(_choice("w", 1, [2])), k=1, noise_floor=0.2)
+
+    assert unmeasured.sensitivity.noise_floor_measured is False
+    assert measured.sensitivity.noise_floor_measured is True
+    assert "no floor" in summarise(unmeasured)
+    assert "no floor" not in summarise(measured)

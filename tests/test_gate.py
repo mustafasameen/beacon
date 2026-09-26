@@ -194,3 +194,16 @@ def test_with_no_standard_error_the_floor_is_the_old_threshold():
     assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.30), sensitivity).route == "settle"
     assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.3001), sensitivity).route == "span"
     assert sensitivity.floor_verdict(0.30) == "below"
+
+
+def test_with_no_floor_measured_routing_compares_against_zero_and_the_verdict_says_so():
+    """No floor was measured: a moving technical choice is spanned, and a report says there was
+    no floor rather than calling the movement above one."""
+    sensitivity = Sensitivity(
+        noise_floor=0.0, effects=[], converged=True, noise_floor_measured=False
+    )
+
+    assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.2), sensitivity).route == "span"
+    assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.0), sensitivity).route == "settle"
+    assert [sensitivity.floor_verdict(m) for m in (0.0, 0.2, None)] == [
+        "no floor", "no floor", "not measured"]

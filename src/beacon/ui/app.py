@@ -214,6 +214,12 @@ def _ask(run, run_dir: Path) -> bool:
                         "How far changing this moves the answer was not measured for this run, "
                         "so it cannot be compared against the data's own uncertainty."
                     )
+                elif not v.floor_measured:
+                    st.markdown(
+                        f"Changing this moves the answer by {effect.movement:.3f}. No noise "
+                        "floor was measured for this run, so this cannot be compared against "
+                        "the data's own uncertainty."
+                    )
                 elif not v.sensitivity.below_floor(effect.movement) and not v.sensitivity.clears_floor(
                     effect.movement
                 ):

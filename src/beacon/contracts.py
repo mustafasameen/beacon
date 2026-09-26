@@ -229,6 +229,10 @@ class Sensitivity:
     #: The floor's Monte Carlo standard error. A movement within two of them of the floor cannot be
     #: told apart from it; zero when the floor was not measured by resampling.
     noise_floor_se: float = 0.0
+    #: False when no floor was measured for this run, and ``noise_floor`` is only the zero that
+    #: movements are compared against. Routing still uses that zero; reports say "no floor" rather
+    #: than "above" a floor nobody measured.
+    noise_floor_measured: bool = True
     #: Whether the variance decomposition converged well enough to be reported.
     converged: bool = False
     #: Whether every configuration in the product was actually computed. The decomposition is
@@ -249,9 +253,12 @@ class Sensitivity:
         return movement <= self.noise_floor - 2 * self.noise_floor_se
 
     def floor_verdict(self, movement: float | None) -> str:
-        """"above", "at the floor" or "below" for a measured movement; "not measured" for None."""
+        """"above", "at the floor" or "below" for a measured movement; "not measured" for None;
+        "no floor" when no floor was measured to compare it with."""
         if movement is None:
             return "not measured"
+        if not self.noise_floor_measured:
+            return "no floor"
         if self.clears_floor(movement):
             return "above"
         return "below" if self.below_floor(movement) else "at the floor"

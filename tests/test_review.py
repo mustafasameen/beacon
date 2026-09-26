@@ -737,3 +737,20 @@ def test_resolution_categories_and_blend_weights_are_not_aggregation_methods():
     }
     recorded = review._recorded_alignments(manifest, State(layers=layers, units=None, epsg=5070))
     assert recorded == ["areal interpolation", "aggregation_method=population_weighted"]
+
+
+def test_an_unmeasured_floor_is_not_read_as_zero_and_the_decomposition_is_still_read():
+    manifest = _manifest()
+    _ok_fetch(manifest)
+    sensitivity = Sensitivity(
+        noise_floor=0.0, noise_floor_measured=False, converged=True,
+        effects=[Effect(choice="exposure_metric", first_order=0.4, total_effect=0.5, movement=0.6)],
+    )
+    result = review.run(
+        manifest, ranking=_ranking(), result_meta=META, layers=LAYERS, sensitivity=sensitivity
+    )
+    assert _verdict(result, "uncertainty.floor_measured") == "warning"
+    assert _verdict(result, "uncertainty.effects_above_floor") == "not_checked"
+    assert _verdict(result, "uncertainty.decomposition_quality") == "pass"
+    assert "No noise floor was measured" in result.uncertainty_statement
+    assert "exposure_metric" in result.uncertainty_statement

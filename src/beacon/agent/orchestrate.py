@@ -106,6 +106,11 @@ def _staged_layer_of(workspace: Workspace, source: str) -> Path | None:
     return None
 
 
+def _floor_not_measured(manifest: Manifest, reason: str) -> tuple[None, dict[str, Any], None, None]:
+    manifest.note(f"noise floor not measured: {reason}")
+    return None, {"floor": None, "reason": reason}, None, None
+
+
 def measure_run_floor(
     manifest: Manifest,
     *,
@@ -123,29 +128,20 @@ def measure_run_floor(
     copies of the SVI layer the run staged (:func:`beacon.measure.noise_floor.floor_from_replays`),
     and the staged layer and the delivered result files are put back afterwards whatever happens.
     Returns ``(floor, detail, layer, resample)``, where ``resample(i)`` is draw ``i``'s top-k set,
-    so later measurements use the same draws. When the floor cannot be measured it returns four
-    ``None`` with the reason on the manifest: a run without a floor is still worth reporting, and one
-    that silently substituted a default is not. A run that staged no SVI layer reads no input with a
-    published margin; its floor is zero, recorded as exactly that.
+    so later measurements use the same draws. When the floor cannot be measured, the floor, layer
+    and resampler are ``None`` and the detail holds only the reason, which also goes on the
+    manifest: a run without a floor is still worth reporting, and one that silently substituted a
+    default is not. A run that staged no SVI layer reads no input with a published margin, so there
+    is nothing to resample; its floor is not measured, since a floor of zero would let every
+    movement clear it.
     """
     if answer_is_number:
         # The floor is a distance between delivered sets. A single number has none, and its
         # choices carry no movement for a floor to be compared with.
-        manifest.note("noise floor not measured: the answer is a single number, not a set of units")
-        return None, None, None, None
+        return _floor_not_measured(manifest, "the answer is a single number, not a set of units")
     svi_path = _staged_layer_of(workspace, SocialVulnerabilityIndex.name)
     if svi_path is None:
-        manifest.note("noise floor: no staged input publishes a margin of error; floor 0, a lower bound")
-        detail = {
-            "floor": 0.0,
-            "floor_statistic": "mean",
-            "standard_error": 0.0,
-            "draws": 0,
-            "reason": "no staged input publishes a margin of error",
-            "is_lower_bound": True,
-            "lower_bound_reason": _LOWER_BOUND_REASON,
-        }
-        return 0.0, detail, None, None
+        return _floor_not_measured(manifest, "no input this run staged publishes a margin of error")
 
     import geopandas as gpd
 
@@ -175,8 +171,8 @@ def measure_run_floor(
 
             detail = floor_from_replays(replay, layer, delivered, draws=draws, seed=0, workers=workers)
     except Exception as exc:  # noqa: BLE001 -- absence is reportable, not fatal
-        manifest.note(f"noise floor not measured: {type(exc).__name__}: {exc}"[:400])
-        return None, None, None, None
+        reason = f"the replays failed: {type(exc).__name__}: {exc}"[:300]
+        return _floor_not_measured(manifest, reason)
     finally:
         svi_path.write_bytes(original)
         restore_results(workspace, state)
@@ -1358,6 +1354,7 @@ def _report(run: FullRun) -> str:
             above = (
                 "not measured"
                 if effect.movement is None
+                else "no floor" if not v.floor_measured
                 else "yes" if round(effect.movement, 3) > round(floor + band, 3)
                 else "no" if round(effect.movement, 3) <= round(floor - band, 3)
                 else "at the floor"
@@ -1389,18 +1386,25 @@ def _report(run: FullRun) -> str:
             "every configuration using an alternative failed. Nothing here says these choices do "
             "not matter; it says this run did not find out.",
         ]
-    lines += [
-        "",
-        f"Noise floor: **{floor:.4f}** "
-        + ("(NOT MEASURED; effects are compared against zero)." if not v.floor_measured
-           else f"({(run.floor_detail or {})['reason']}; a lower bound)." if (run.floor_detail or {}).get("reason")
-           else f"(standard error {v.sensitivity.noise_floor_se:.4f}; measured by replaying this analysis "
-                "on inputs resampled within their published margins)."),
-        "",
-        "An effect below the floor moved the ranking less than resampling the input data",
-        "within its own published margins does. One at the floor lies within two standard errors",
-        "of it and cannot be told apart from it.",
-    ]
+    if v.floor_measured:
+        lines += [
+            "",
+            f"Noise floor: **{floor:.4f}** (standard error "
+            f"{v.sensitivity.noise_floor_se:.4f}; measured by replaying this analysis on inputs "
+            "resampled within their published margins).",
+            "",
+            "An effect below the floor moved the ranking less than resampling the input data",
+            "within its own published margins does. One at the floor lies within two standard",
+            "errors of it and cannot be told apart from it.",
+        ]
+    else:
+        reason = (run.floor_detail or {}).get("reason")
+        lines += [
+            "",
+            "Noise floor: **not measured**" + (f" ({reason})" if reason else "")
+            + ". Effects are compared against zero, so none of them is shown to exceed the "
+            "data's own uncertainty.",
+        ]
     # A priority set that holds every unit with a non-zero score, and more, cannot move when
     # a choice reorders the scored units. Observed on a hospital run: 9 exposed of 35, a set
     # of 20, every effect exactly zero, and nothing on the page saying why.

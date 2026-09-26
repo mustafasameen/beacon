@@ -67,15 +67,17 @@ def _sandbox(tmp_path):
     return ExecutionSandbox(timeout=30, workdir=tmp_path)
 
 
-def test_a_run_that_staged_no_margins_has_a_floor_of_zero_recorded_as_such(tmp_path):
+def test_a_run_that_staged_no_margins_has_no_floor_and_says_why(tmp_path):
+    # Nothing to resample: a floor of zero would let every movement clear it, so none is reported.
     manifest = Manifest(run_id="t", prompt="t")
     floor, detail, frame, resample = measure_run_floor(
         manifest, workspace=SimpleNamespace(directory=tmp_path), sandbox=None, code="",
         delivered=["a"], k=5, draws=10,
     )
-    assert floor == 0.0 and detail["reason"] and detail["is_lower_bound"] is True
-    assert frame is None and resample is None
-    assert any("floor 0" in n for n in manifest.notes)
+    assert floor is None and frame is None and resample is None
+    assert detail == {
+        "floor": None, "reason": "no input this run staged publishes a margin of error"}
+    assert any(n.startswith("noise floor not measured: no input") for n in manifest.notes)
 
 
 def test_the_run_floor_replays_the_delivered_analysis_and_puts_everything_back(tmp_path, monkeypatch):
@@ -109,7 +111,8 @@ def test_a_floor_that_cannot_reproduce_the_answer_is_absent_and_nothing_is_left_
         delivered=["not", "delivered"], k=5, draws=10,
     )
 
-    assert (floor, detail, frame, resample) == (None, None, None, None)
+    assert (floor, frame, resample) == (None, None, None)
+    assert detail["floor"] is None and detail["reason"].startswith("the replays failed: ")
     assert any("noise floor not measured" in n for n in manifest.notes)
     assert (tmp_path / "svi.parquet").read_bytes() == before
 
@@ -134,7 +137,8 @@ def test_a_single_number_answer_has_no_set_distance_floor(tmp_path):
     result = measure_run_floor(manifest, workspace=workspace, sandbox=None, code="", delivered=["a"],
                                k=5, draws=20, answer_is_number=True)
 
-    assert result == (None, None, None, None)
+    reason = "the answer is a single number, not a set of units"
+    assert result == (None, {"floor": None, "reason": reason}, None, None)
     assert any("single number" in n for n in manifest.notes)
 
 

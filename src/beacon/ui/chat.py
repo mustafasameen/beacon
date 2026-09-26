@@ -286,9 +286,11 @@ def _narrative(full_run: Any) -> str:
                 "whatever you think of my choices, they are not what is driving this ranking."
             )
     else:
+        reason = (getattr(full_run, "floor_detail", None) or {}).get("reason")
         lines.append(
-            "I could not measure this run's own noise floor, so treat the effect sizes above "
-            "as provisional rather than settled."
+            "I could not measure this run's own noise floor"
+            + (f" ({reason})" if reason else "")
+            + ", so treat the effect sizes above as provisional rather than settled."
         )
 
     human = [c for c in full_run.manifest.choices if c.settled_by is Settlement.HUMAN]
@@ -674,11 +676,17 @@ def _present_gate_tradeoffs(full_run: Any) -> None:
             cost = "its effect was not measured"
         elif effect.movement is None:
             cost = "how far it moved the answer was not measured"
+        elif not verified.floor_measured:
+            cost = (
+                f"moved the answer by {effect.movement:.3f}; no noise floor was measured for "
+                "this run, so that cannot be compared with the data's own uncertainty"
+            )
         elif verified.sensitivity.clears_floor(effect.movement):
             cost = (
                 f"moved the answer by {effect.movement:.3f}, "
                 + (f"{effect.movement / floor:.1f}x this run's noise floor ({floor:.3f})" if floor > 0
-                   else "and no input this run read publishes a margin of error, so its noise floor is 0")
+                   else "while resampling this run's inputs within their published margins "
+                        "never moved it")
             )
         elif not verified.sensitivity.below_floor(effect.movement):
             cost = (

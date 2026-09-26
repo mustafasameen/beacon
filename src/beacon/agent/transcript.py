@@ -129,6 +129,8 @@ def render(run: Any, *, top_n: int = 10) -> str:
             moved = "not measured"
         elif effect.movement is None:
             moved = "not measured"
+        elif not v.floor_measured:
+            moved = f"{effect.movement:.3f}, with no floor to compare it with"
         elif v.sensitivity.clears_floor(effect.movement):
             moved = f"**yes** ({effect.movement:.3f})"
         elif not v.sensitivity.below_floor(effect.movement):
@@ -155,9 +157,11 @@ def render(run: Any, *, top_n: int = 10) -> str:
             "settle them has not been measured for this run."
         )
     else:
+        reason = (getattr(run, "floor_detail", None) or {}).get("reason")
         add(
-            "**The noise floor was not measured for this run**, so effects are compared against "
-            "zero and every non-zero effect looks significant. Treat this column as provisional."
+            "**The noise floor was not measured for this run**"
+            + (f" ({reason})" if reason else "")
+            + ", so no movement in this column has been compared with the data's own uncertainty."
         )
     add("")
 

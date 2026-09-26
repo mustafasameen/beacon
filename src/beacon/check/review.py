@@ -1563,6 +1563,36 @@ def _check_uncertainty(manifest: Manifest, sensitivity: Sensitivity | None) -> l
             finding="No sensitivity decomposition reached this review.",
             confidence="low",
         ))
+    elif not sensitivity.noise_floor_measured:
+        moved = [e for e in sensitivity.effects if e.movement]
+        checks.append(Check(
+            id="uncertainty.floor_measured",
+            dimension="uncertainty",
+            title="An effect threshold was measured for this run",
+            verdict="warning",
+            finding=(
+                "No noise floor was measured for this run, so effects are compared against zero. "
+                "Nothing has been shown to exceed the data's own uncertainty."
+            ),
+            evidence="noise_floor=not measured",
+            remedy="A floor is measured by resampling inputs within their published margins.",
+            expert_action=(
+                "Treat effect sizes as uncalibrated: there is no measured threshold to read "
+                "them against."
+            ),
+        ))
+        checks.append(Check(
+            id="uncertainty.effects_above_floor",
+            dimension="uncertainty",
+            title="Choices that move the answer more than noise does",
+            verdict="not_checked",
+            finding=(
+                f"No floor to compare with; {len(moved)} of {len(sensitivity.effects)} recorded "
+                "choice(s) moved the priority set at all."
+            ),
+            evidence="; ".join(f"{e.choice}: movement={e.movement}" for e in moved[:4]),
+            confidence="low",
+        ))
     else:
         floor = sensitivity.noise_floor
         checks.append(Check(
@@ -1604,6 +1634,8 @@ def _check_uncertainty(manifest: Manifest, sensitivity: Sensitivity | None) -> l
             ),
         ))
 
+    # Whether a floor was measured or not, the decomposition itself is still read.
+    if sensitivity is not None:
         checks.append(Check(
             id="uncertainty.decomposition_quality",
             dimension="uncertainty",
@@ -1879,6 +1911,24 @@ def _uncertainty_statement(sensitivity: Sensitivity | None, review: Review) -> s
             "configuration, not as a stable result."
         )
     above = sensitivity.above_floor()
+    if not sensitivity.noise_floor_measured:
+        moved = [e.choice for e in sensitivity.effects if e.movement]
+        bits = [
+            "No noise floor was measured for this run, so no movement has been compared with the "
+            "input data's own margins of error."
+        ]
+        if moved:
+            bits.append(
+                f"{len(moved)} choice(s) moved the priority set: {', '.join(moved[:5])}. "
+                "The answer is one position among several until a floor says how much of that "
+                "is noise."
+            )
+        if not sensitivity.complete_design:
+            bits.append(
+                "The design was incomplete, so effect sizes are estimates over fewer "
+                "configurations than were enumerated."
+            )
+        return " ".join(bits)
     bits = [
         (
             f"The measured noise floor is {sensitivity.noise_floor:.4f}; movement smaller "
