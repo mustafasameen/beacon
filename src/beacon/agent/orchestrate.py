@@ -1672,6 +1672,25 @@ def _levels_actually_run(sweep) -> dict[str, set]:
     return ran
 
 
+def sweep_table_rows(results: list[Any], k: int) -> list[dict[str, Any]]:
+    """One row per configuration: its choice values, whether it ran, and its top-k set.
+
+    A single-number answer has no set to list (its top-k column holds the placeholder unit), so when
+    any configuration produced a number, each row also carries that number as ``answer_value``;
+    otherwise the table is unchanged.
+    """
+    numeric = any(getattr(r, "value", None) is not None for r in results)
+    rows = []
+    for result in results:
+        row = dict(result.assignment)
+        row["ok"] = result.ok
+        row["top_k"] = "|".join(result.top_k(k))
+        if numeric:
+            row["answer_value"] = result.value
+        rows.append(row)
+    return rows
+
+
 def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -> dict[str, Path]:
     """Write what a person can open without the process that produced it.
 
@@ -1824,12 +1843,7 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
     except Exception as exc:  # noqa: BLE001 -- a failed review must not lose a finished run
         run.manifest.notes.append(f"review: could not be written ({type(exc).__name__}: {exc})")
 
-    sweep_rows = []
-    for result in run.sweep.results:
-        row = dict(result.assignment)
-        row["ok"] = result.ok
-        row["top_k"] = "|".join(result.top_k(run.verified.k))
-        sweep_rows.append(row)
+    sweep_rows = sweep_table_rows(run.sweep.results, run.verified.k)
     import pandas as pd
 
     sweep_path = directory / "sweep.csv"

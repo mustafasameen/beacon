@@ -604,7 +604,7 @@ def cmd_coverage(args: argparse.Namespace) -> int:
         if not ok_rows:
             print(f"skipping {directory}: no successful configurations in sweep.csv")
             continue
-        factor_names = [c for c in rows[0] if c not in ("ok", "top_k")]
+        factor_names = [c for c in rows[0] if c not in ("ok", "top_k", "answer_value")]
 
         k = len(ok_rows[0]["top_k"].split("|"))
 
