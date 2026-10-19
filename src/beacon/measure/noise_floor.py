@@ -1,11 +1,13 @@
 """A run's noise floor: how far its own delivered answer moves when its inputs are resampled within
 their published margins of error.
 
-The measurement follows Saba & Ash (2026, PLOS One 21(8):e0354333), who embed ACS sampling
+The resampling adapts Saba & Ash (2026, PLOS One 21(8):e0354333), who embed ACS sampling
 variability into the CDC SVI by Monte Carlo, drawing each published percentage from a normal
-distribution centred on it with the spread its published margin implies. What is done with it here
-is different -- the floor is the threshold deciding which analytic choices an agent may settle
-alone -- but the resampling is theirs and is cited rather than reinvented.
+distribution centred on it. It differs from theirs in four ways: the spread is the standard error
+the published 90% margin implies, where they widen the margin to a 99% interval; counts are drawn
+as well as percentages; ranks move along the county's published national curve instead of being
+recomputed over a regional file on every draw; and flags are updated. What is done with it differs
+too: the floor is the threshold deciding which analytic choices an agent may settle alone.
 
 **What is measured.** The delivered analysis is replayed, every recorded choice at its delivered
 value, on resampled copies of the CDC SVI layer the run staged, and each replay's top-k set is
@@ -151,8 +153,8 @@ def perturb_svi_layer(layer: pd.DataFrame, *, seed: int, draw: int) -> pd.DataFr
     """One resampled copy of a staged CDC SVI layer, every published margin applied once.
 
     Each published percentage ``EP_x`` with a margin ``MP_x`` is drawn from a normal distribution
-    centred on it with standard error ``MP_x / 1.645`` and clipped to [0, 100], as Saba and Ash
-    (2026) do; each count ``E_x`` with a margin ``M_x`` is drawn the same way and clipped at zero. The
+    centred on it with the standard error its 90% margin implies (``MP_x / 1.645``) and clipped to
+    [0, 100]; each count ``E_x`` with a margin ``M_x`` is drawn the same way and clipped at zero. The
     index chain then follows CDC's recipe on its national scale: a variable's ``EPL_`` moves by the
     change of the national percentile curve between its published and perturbed percentage (the
     curve read from the county's own published pairs, interpolated, held beyond its ends), the
