@@ -71,7 +71,8 @@ def _log(out: Path, request, model, replicate, *, domain="drought", status="ok",
     """One attempt line, with the fields the batch runner writes.
 
     ``attempt=None`` leaves the number out and a ``phases`` of ``None`` leaves the phase record
-    out, as a log written before either was recorded does.
+    out, as a log written before either was recorded does. ``questions=None`` leaves the list
+    of questions out.
     """
     out.mkdir(parents=True, exist_ok=True)
     line = {
@@ -79,10 +80,13 @@ def _log(out: Path, request, model, replicate, *, domain="drought", status="ok",
         "attempt": attempt, "run_dir": _key(request, model, replicate), "status": status,
         "seconds": 12.5, "tokens": tokens or _tokens(), "unpriced_calls": 0,
         "cost_usd": cost, "spent_usd": 1.0, "fetches": 2, "cache_hits": 0,
-        "questions": list(questions), "error": None, "finished_at": "2026-01-01T00:00:00+00:00",
+        "questions": list(questions or ()), "error": None,
+        "finished_at": "2026-01-01T00:00:00+00:00",
     }
     if attempt is None:
         del line["attempt"]
+    if questions is None:
+        del line["questions"]
     if phases is not None:
         line.update({"phase": phase, "phases": phases})
     with open(out / collect.LOG_NAME, "a") as handle:
@@ -601,10 +605,215 @@ def test_each_choice_joins_its_settlement_its_answerer_its_effect_its_verdict_an
     assert by_name["buffer_distance"]["answered_by"] == "batch-default"
     assert by_name["aggregation_level"]["answered_by"] == "human", "a person's answer"
     assert by_name["tie_rule"]["answered_by"] == "", "nothing records who settled it"
+    assert [name for name, row in by_name.items() if row["asked_by_agent"]] == [
+        "buffer_distance", "population_weight"], "the two the agent put to a person"
     assert [name for name, row in by_name.items() if row["route"]] == ["population_weight"]
     assert weight["route"] == "ask", "the gate put it to a question after the analysis"
     assert by_name["buffer_distance"]["route"] == "", "no route is recorded for the others"
     assert {row["effects_source"] for row in rows} == {"recomputed"}, "no choice_effects.json"
+
+
+# -- choices the agent asked about ------------------------------------------------------------
+
+GRID = "grid_spacing"
+WEIGHTING = "weighting_scheme"
+
+
+def _two_choices() -> list[Choice]:
+    return [
+        _choice(GRID, ChoiceKind.TECHNICAL, Settlement.DEFAULT),
+        _choice(WEIGHTING, ChoiceKind.VALUE, Settlement.DEFAULT),
+    ]
+
+
+def _asked(out: Path) -> dict[tuple[int, str], bool]:
+    """``asked_by_agent`` of every choice under ``out``, by replicate and choice name."""
+    rows = collect.collect(out)[1]
+    return {(row["replicate"], row["name"]): row["asked_by_agent"] for row in rows}
+
+
+def test_the_column_follows_who_answered_it_in_the_choices_table():
+    columns = collect.CHOICE_COLUMNS
+    assert columns.index("asked_by_agent") == columns.index("answered_by") + 1
+    assert columns.count("asked_by_agent") == 1
+
+
+def test_a_choice_the_last_log_line_asks_about_in_the_analysis_is_true_and_the_other_false(
+    tmp_path,
+):
+    out = tmp_path / "batch"
+    _write_run(out, "drought-made-up", MODEL, 1, choices=_two_choices())
+    _log(out, "drought-made-up", MODEL, 1, questions=[_question(GRID, "analysis")])
+
+    flags = _asked(out)
+
+    assert flags == {(1, GRID): True, (1, WEIGHTING): False}
+    assert all(type(flag) is bool for flag in flags.values())
+
+
+def test_a_question_put_after_the_analysis_does_not_make_a_choice_true(tmp_path):
+    out = tmp_path / "batch"
+    # The gate escalated the weighting after the analysis; the agent asked about nothing. In the
+    # second run the agent asked about the spacing and the gate escalated it as well.
+    _write_run(out, "drought-made-up", MODEL, 1, choices=_two_choices())
+    _log(out, "drought-made-up", MODEL, 1, questions=[_question(WEIGHTING, "post_run")])
+    _write_run(out, "drought-made-up", MODEL, 2, choices=_two_choices())
+    _log(out, "drought-made-up", MODEL, 2, questions=[
+        _question(GRID, "analysis"), _question(GRID, "post_run"), _question(WEIGHTING, "post_run"),
+    ])
+
+    runs = collect.collect(out)[1]
+
+    assert _asked(out) == {
+        (1, GRID): False, (1, WEIGHTING): False, (2, GRID): True, (2, WEIGHTING): False,
+    }
+    routes = {(row["replicate"], row["name"]): row["route"] for row in runs}
+    assert routes[(1, WEIGHTING)] == "ask", "the route the post-run question gives is unchanged"
+    assert routes[(2, GRID)] == "ask" and routes[(1, GRID)] == ""
+
+
+def test_an_analysis_question_of_an_earlier_failed_attempt_does_not_count_for_the_delivered_one(
+    tmp_path,
+):
+    out = tmp_path / "batch"
+    # Run 1: the failed first attempt asked about the spacing; the delivered second asked nothing.
+    _write_run(out, "drought-made-up", MODEL, 1, choices=_two_choices())
+    _log(out, "drought-made-up", MODEL, 1, status="failed", attempt=1,
+         questions=[_question(GRID, "analysis")])
+    _log(out, "drought-made-up", MODEL, 1, status="ok", attempt=2, questions=[])
+    # Run 2: the first attempt asked about the spacing, the delivered one about the weighting.
+    _write_run(out, "drought-made-up", MODEL, 2, choices=_two_choices())
+    _log(out, "drought-made-up", MODEL, 2, status="timeout", attempt=1,
+         questions=[_question(GRID, "analysis")])
+    _log(out, "drought-made-up", MODEL, 2, status="ok", attempt=2,
+         questions=[_question(WEIGHTING, "analysis")])
+    # Run 3: the first attempt asked nothing, the delivered one asked about the spacing.
+    _write_run(out, "drought-made-up", MODEL, 3, choices=_two_choices())
+    _log(out, "drought-made-up", MODEL, 3, status="failed", attempt=1, questions=[])
+    _log(out, "drought-made-up", MODEL, 3, status="ok", attempt=2,
+         questions=[_question(GRID, "analysis")])
+
+    assert _asked(out) == {
+        (1, GRID): False, (1, WEIGHTING): False,
+        (2, GRID): False, (2, WEIGHTING): True,
+        (3, GRID): True, (3, WEIGHTING): False,
+    }
+    answered = {(r["replicate"], r["name"]): r["answered_by"] for r in collect.collect(out)[1]}
+    assert answered[(1, GRID)] == "batch-default", "who answered still reads every attempt"
+
+
+def test_the_questions_of_every_attempt_still_fill_who_answered_and_what_was_put_after():
+    first = {"questions": [
+        _question("a_choice", "analysis", answered_by="batch-default"),
+        _question("b_choice", "post_run", answered_by="a-person"),
+    ]}
+    last = {"questions": [_question("c_choice", "analysis")]}
+
+    answered_by, after_analysis, asked_by_agent = collect.question_facts([first, last], {})
+
+    assert answered_by == {
+        "a_choice": "batch-default", "b_choice": "a-person", "c_choice": "batch-default",
+    }
+    assert after_analysis == {"b_choice"}
+    assert asked_by_agent == {"c_choice"}
+
+
+def test_a_run_with_no_log_line_takes_the_questions_from_its_own_record(tmp_path):
+    out = tmp_path / "batch"
+    done = {"status": "ok", "questions": [
+        _question(GRID, "analysis"), _question(WEIGHTING, "post_run"),
+    ]}
+    _write_run(out, "drought-made-up", MODEL, 1, choices=_two_choices(), done=done)
+    # With a log line the line is what is read, and the record is not consulted.
+    _write_run(out, "drought-made-up", MODEL, 2, choices=_two_choices(), done=done)
+    _log(out, "drought-made-up", MODEL, 2, questions=[])
+
+    assert _asked(out) == {
+        (1, GRID): True, (1, WEIGHTING): False, (2, GRID): False, (2, WEIGHTING): False,
+    }
+
+
+@pytest.mark.parametrize("done", [
+    {"status": "ok"},
+    {"status": "ok", "questions": None},
+    {"status": "ok", "questions": "none"},
+    {"status": "ok", "questions": {"stage": "analysis", "name": GRID}},
+    {"status": "ok", "questions": [
+        "text", 7, None, {"stage": "analysis"}, {"stage": "analysis", "name": None},
+        {"name": GRID}, {"name": GRID, "stage": "Analysis"}, {"name": GRID, "stage": None},
+    ]},
+], ids=["no key", "null", "text", "an object", "entries that name no choice at that stage"])
+def test_a_record_with_no_usable_questions_asked_none_so_every_choice_is_false(tmp_path, done):
+    out = tmp_path / "batch"
+    _write_run(out, "drought-made-up", MODEL, 1, choices=_two_choices(), done=done)
+
+    assert _asked(out) == {(1, GRID): False, (1, WEIGHTING): False}
+
+
+def test_a_log_line_with_no_questions_key_at_all_is_an_older_run_and_every_choice_is_false(
+    tmp_path,
+):
+    out = tmp_path / "batch"
+    _write_run(out, "drought-made-up", MODEL, 1, choices=_two_choices(),
+               done={"status": "ok", "error": None, "usage": []})
+    _log(out, "drought-made-up", MODEL, 1, attempt=None, questions=None)
+    # The same with the questions of an earlier attempt present and the last line without any.
+    _write_run(out, "drought-made-up", MODEL, 2, choices=_two_choices())
+    _log(out, "drought-made-up", MODEL, 2, status="failed", attempt=1,
+         questions=[_question(GRID, "analysis")])
+    _log(out, "drought-made-up", MODEL, 2, status="ok", attempt=2, questions=None)
+
+    assert _asked(out) == {
+        (1, GRID): False, (1, WEIGHTING): False, (2, GRID): False, (2, WEIGHTING): False,
+    }
+
+
+def test_a_question_names_a_choice_only_when_the_two_names_are_equal_as_strings(tmp_path):
+    out = tmp_path / "batch"
+    choices = [
+        _choice("7", ChoiceKind.VALUE, Settlement.DEFAULT),
+        _choice(GRID, ChoiceKind.TECHNICAL, Settlement.DEFAULT),
+        _choice(WEIGHTING, ChoiceKind.VALUE, Settlement.DEFAULT),
+    ]
+    _write_run(out, "drought-made-up", MODEL, 1, choices=choices)
+    _log(out, "drought-made-up", MODEL, 1, questions=[
+        _question(7, "analysis"), _question(GRID.upper(), "analysis"),
+        _question(f"{WEIGHTING} ", "analysis"), _question("another_choice", "analysis"),
+    ])
+
+    assert _asked(out) == {(1, "7"): True, (1, GRID): False, (1, WEIGHTING): False}
+
+
+def test_a_choice_taken_from_choice_effects_json_is_marked_from_the_log_all_the_same(tmp_path):
+    out = tmp_path / "batch"
+    run_dir = _write_run(out, "drought-made-up", MODEL, 1, choices=_two_choices())
+    _write_effects(run_dir, [
+        _effects_entry(GRID, route="span"), _effects_entry(WEIGHTING, route="settle"),
+    ])
+    _log(out, "drought-made-up", MODEL, 1, questions=[_question(WEIGHTING, "analysis")])
+
+    rows = collect.collect(out)[1]
+
+    assert {row["effects_source"] for row in rows} == {"choice_effects.json"}
+    assert [(row["name"], row["asked_by_agent"]) for row in rows] == [
+        (GRID, False), (WEIGHTING, True)]
+
+
+def test_the_column_is_written_the_way_the_other_booleans_are(tmp_path):
+    out = tmp_path / "batch"
+    _write_run(out, "drought-made-up", MODEL, 1, choices=_two_choices(), delivery=_delivery())
+    _log(out, "drought-made-up", MODEL, 1, questions=[_question(GRID, "analysis")])
+
+    assert collect.main([str(out)]) == 0
+
+    with open(out / "runs.csv", newline="") as handle:
+        (run,) = list(csv.DictReader(handle))
+    with open(out / "choices.csv", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert run["delivery_complete"] == "True"
+    assert [(row["name"], row["asked_by_agent"]) for row in rows] == [
+        (GRID, "True"), (WEIGHTING, "False")]
+    assert list(rows[0]).index("asked_by_agent") == list(rows[0]).index("answered_by") + 1
 
 
 def test_the_floor_verdict_is_read_from_the_choices_table_and_only_from_there(tmp_path):
@@ -659,6 +868,7 @@ def test_a_batch_run_with_the_fake_client_is_collected_from_the_files_the_runner
     assert (choice["name"], choice["kind"], choice["settled_by"]) == (
         "weighting", "value", "default")
     assert (choice["answered_by"], choice["route"]) == ("batch-default", "ask")
+    assert choice["asked_by_agent"] is True, "the agent asked about it before the gate did"
     assert choice["floor_verdict"] == "no floor"
     assert choice["effects_source"] == "choice_effects.json", "the run wrote the file"
     # Two sets of two units that share one: the movement the report prints as 0.667.
@@ -993,9 +1203,9 @@ def test_the_command_writes_both_tables_beside_the_runs_or_where_it_is_told(tmp_
         assert choices == [{
             "request": "drought-made-up", "model": MODEL, "replicate": "1",
             "run_dir": _key("drought-made-up", MODEL, 1), "name": "buffer_distance",
-            "kind": "technical", "settled_by": "default", "answered_by": "", "movement": "0.5",
-            "sobol_first_order": "0.1", "sobol_total": "0.6", "floor_verdict": "", "route": "",
-            "effects_source": "recomputed",
+            "kind": "technical", "settled_by": "default", "answered_by": "",
+            "asked_by_agent": "False", "movement": "0.5", "sobol_first_order": "0.1",
+            "sobol_total": "0.6", "floor_verdict": "", "route": "", "effects_source": "recomputed",
         }]
     assert not (tmp_path / "batch" / "elsewhere").exists()
 

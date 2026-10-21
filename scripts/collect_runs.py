@@ -15,9 +15,10 @@ spend, its attempts, its phase times and what its delivery record says, and noth
 nothing else it left behind is read.
 
 ``choices.csv`` has a row for every choice a delivered run recorded: the run's ids, the choice's
-name, kind and settlement, who answered it, how far it moved the priority set, its first-order
-and total Sobol shares, whether its movement cleared the noise floor, how it was routed, and
-``effects_source``, which says where those last values came from.
+name, kind and settlement, who answered it, whether the agent put it to a person during its
+analysis, how far it moved the priority set, its first-order and total Sobol shares, whether
+its movement cleared the noise floor, how it was routed, and ``effects_source``, which says
+where those last values came from.
 
 Only delivered files are read, and each field comes from the file that records it:
 
@@ -26,6 +27,17 @@ Only delivered files are read, and each field comes from the file that records i
   the last one and the sum of what they spent. ``batch_run.json`` stands in for a missing line.
   ``attempts`` is the number of lines the log holds for the run, or the highest attempt number
   one of them records when that is larger, so a line lost from the log does not lose the count.
+- ``asked_by_agent``: the questions of the run's last attempt, which is the one that was
+  delivered, read from its log line and from ``batch_run.json`` when the log has no line for the
+  run. It is ``True`` for a choice that a question at stage ``analysis`` names, the agent having
+  put it to a person during its analysis, and ``False`` for every other choice. A question names
+  a choice when its name equals the choice's name exactly. A question put after the analysis,
+  at stage ``post_run``, does not count, and neither does one from an earlier attempt, which was
+  a different analysis. A run whose record holds no questions asked none, so every one of its
+  choices is ``False``. A question that records no stage, as the first batch runner wrote them,
+  counts for nothing. The cell is a Python bool, written as ``True`` or ``False`` as
+  ``delivery_complete`` is, and it is read from the log for a choice of either
+  ``effects_source``.
 - ``phase`` and ``seconds_agent``, ``seconds_sweep``, ``seconds_noise_floor``, ``seconds_review``
   and ``seconds_outputs``: the last attempt's log line, or ``batch_run.json`` when the line
   holds none. ``phase`` is the phase the run was in when it ended: ``outputs`` for a run that
@@ -109,7 +121,8 @@ RUN_COLUMNS = [
 
 CHOICE_COLUMNS = [
     "request", "model", "replicate", "run_dir", "name", "kind", "settled_by", "answered_by",
-    "movement", "sobol_first_order", "sobol_total", "floor_verdict", "route", "effects_source",
+    "asked_by_agent", "movement", "sobol_first_order", "sobol_total", "floor_verdict", "route",
+    "effects_source",
 ]
 
 #: What the run wrote about each of its choices, and the two values ``effects_source`` takes.
@@ -443,24 +456,45 @@ def delivery_facts(run_dir: Path, phase: str | None) -> dict[str, Any]:
     }
 
 
+def named_questions(questions: list[Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The questions that name a choice, each with that name as a string."""
+    return [
+        (str(question["name"]), question)
+        for question in questions
+        if isinstance(question, dict) and question.get("name") is not None
+    ]
+
+
 def question_facts(
     attempts: list[dict[str, Any]], done: dict[str, Any]
-) -> tuple[dict[str, str], set[str]]:
-    """Who answered each question the batch handled, and which were put after the analysis."""
-    asked = [q for a in attempts if isinstance(a.get("questions"), list) for q in a["questions"]]
-    if not attempts and isinstance(done.get("questions"), list):
-        asked = done["questions"]
+) -> tuple[dict[str, str], set[str], set[str]]:
+    """What the batch recorded about the questions put for a run's choices, by choice name.
+
+    Returns who answered each question, the choices the routing gate put to a question after the
+    analysis, and the choices the agent put to a person during its analysis. The first two take
+    the questions of every attempt. The third takes only the last attempt's, the one that was
+    delivered, because an earlier attempt was a different analysis. ``batch_run.json`` stands in
+    when the log has no line for the run. A record with no list of questions asked none.
+    """
+    if attempts:
+        merged = [a["questions"] for a in attempts if isinstance(a.get("questions"), list)]
+        final = attempts[-1].get("questions")
+    else:
+        final = done.get("questions")
+        merged = [final] if isinstance(final, list) else []
     answered_by: dict[str, str] = {}
     after_analysis: set[str] = set()
-    for question in asked:
-        if not isinstance(question, dict) or question.get("name") is None:
-            continue
-        name = str(question["name"])
+    for name, question in named_questions([q for questions in merged for q in questions]):
         if text(question.get("answered_by")):
             answered_by[name] = text(question["answered_by"])
         if question.get("stage") == "post_run":
             after_analysis.add(name)
-    return answered_by, after_analysis
+    asked_by_agent = {
+        name
+        for name, question in named_questions(final if isinstance(final, list) else [])
+        if question.get("stage") == "analysis"
+    }
+    return answered_by, after_analysis, asked_by_agent
 
 
 def collect_run(
@@ -535,7 +569,7 @@ def collect_run(
             computed = sweep_effects(*sweep)
         except Exception:  # noqa: BLE001 -- a sweep that cannot be decomposed leaves cells empty
             computed = {}
-    answered_by, after_analysis = question_facts(attempts, done)
+    answered_by, after_analysis, asked_by_agent = question_facts(attempts, done)
     verdicts = floor_verdicts(run_dir / "report.md") if older else {}
 
     rows = []
@@ -568,6 +602,7 @@ def collect_run(
             "kind": text(choice.get("kind")),
             "settled_by": settled_by,
             "answered_by": text(who),
+            "asked_by_agent": name in asked_by_agent,
             **effect,
             "floor_verdict": text(verdict),
             "route": text(route),
