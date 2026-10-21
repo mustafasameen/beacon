@@ -47,7 +47,6 @@ its options and the choice are logged, with ``stage`` saying which of the two it
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import os
 import re
@@ -55,17 +54,24 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-#: Anthropic's own endpoint, given explicitly so nothing in the environment can replace it.
-ANTHROPIC_API = "https://api.anthropic.com"
+from beacon.pricing import load_prices, run_cost, token_totals, unpriced_calls
+from beacon.routing import (  # noqa: F401
+    ANTHROPIC_API,
+    Route,
+    child_environment,
+    make_client,
+    missing_settings,
+    redact,
+    route_for,
+)
 
 LOG_NAME = "batch_log.jsonl"
 #: Written by a run when it ends, whatever the outcome; ``"status": "ok"`` marks it delivered.
@@ -84,168 +90,8 @@ MAX_ATTEMPTS = 2
 #: Runs with an unpriced model call the batch tolerates before it stops.
 MAX_UNPRICED_RUNS = 3
 
-#: Token counts as the runtime records them, and the price-table entry each is charged at.
-PRICE_OF = {
-    "input_tokens": "input",
-    "output_tokens": "output",
-    "cache_read_input_tokens": "cache_read",
-    "cache_creation_input_tokens": "cache_write",
-}
-
 #: How long a killed run's process group gets to exit on SIGTERM before SIGKILL.
 KILL_GRACE_SECONDS = 10.0
-
-
-# -- routing ---------------------------------------------------------------------------------
-
-ROUTE_KINDS = ("anthropic", "gateway")
-
-
-@dataclass(frozen=True)
-class Route:
-    """Where one model's requests go, and which environment variable holds the key."""
-
-    #: The model as given, with its route: ``anthropic:<id>`` or ``gateway:<id>``.
-    spec: str
-    kind: str
-    #: The id sent to the endpoint.
-    model: str
-    base_url: str
-    key_variable: str
-    #: The variable the base URL came from, or ``None`` for Anthropic's own endpoint.
-    base_url_variable: str | None
-
-
-def route_for(spec: str) -> Route:
-    kind, separator, model = str(spec).partition(":")
-    if not separator or kind not in ROUTE_KINDS or not model.strip():
-        raise ValueError(
-            f"{spec!r} does not name a route: write 'anthropic:<id>' for the Anthropic API or "
-            "'gateway:<id>' for BEACON_BASE_URL. Gateways publish names that look like "
-            "Anthropic's, so the route is never guessed from the name."
-        )
-    model = model.strip()
-    if kind == "anthropic":
-        return Route(spec, kind, model, ANTHROPIC_API, "ANTHROPIC_API_KEY", None)
-    base_url = os.environ.get("BEACON_BASE_URL", "").strip()
-    return Route(spec, kind, model, base_url, "BEACON_API_KEY", "BEACON_BASE_URL")
-
-
-def missing_settings(specs: list[str]) -> list[str]:
-    """The environment variables these models need and do not have. Names only, never values."""
-    missing: set[str] = set()
-    for spec in specs:
-        route = route_for(spec)
-        if not os.environ.get(route.key_variable, "").strip():
-            missing.add(route.key_variable)
-        if route.base_url_variable and not route.base_url:
-            missing.add(route.base_url_variable)
-    return sorted(missing)
-
-
-@contextlib.contextmanager
-def _without_anthropic_environment() -> Iterator[None]:
-    """Hide every ``ANTHROPIC_*`` variable while a client is built, then put them back.
-
-    The SDK reads a base URL and an auth token from the environment whenever they are not given,
-    and an explicit ``None`` counts as not given. So passing them is not enough: the variables
-    have to be out of sight while the client reads its settings.
-    """
-    names = [name for name in os.environ if name.startswith("ANTHROPIC_")]
-    saved = {name: os.environ.pop(name) for name in names}
-    try:
-        yield
-    finally:
-        os.environ.update(saved)
-
-
-def make_client(route: Route) -> Any:
-    """A client for this route: its key, its endpoint and no auth token, all given explicitly."""
-    import anthropic
-
-    key = os.environ.get(route.key_variable, "").strip()
-    with _without_anthropic_environment():
-        return anthropic.Anthropic(api_key=key, base_url=route.base_url, auth_token=None)
-
-
-def child_environment(route: Route) -> dict[str, str]:
-    """The environment a run's process starts with: no ``ANTHROPIC_*`` it does not need."""
-    env = {name: value for name, value in os.environ.items() if not name.startswith("ANTHROPIC_")}
-    if route.kind == "anthropic" and os.environ.get("ANTHROPIC_API_KEY"):
-        env["ANTHROPIC_API_KEY"] = os.environ["ANTHROPIC_API_KEY"]
-    return env
-
-
-# -- keeping keys out of what is written -----------------------------------------------------
-
-#: Text shaped like a credential, whatever variable it came from.
-_KEY_SHAPES = (
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(
-        r"(?i)\b(api[_-]?key|x-api-key|auth[_-]?token|access[_-]?token|token|secret|password)"
-        r"(\s*[:=]\s*)(['\"]?)[^\s'\",;&]{6,}"
-    ),
-    re.compile(r"\b[A-Za-z0-9_-]{40,}\b"),
-)
-
-#: Environment variables whose values are redacted wherever they appear.
-_SECRET_NAMES = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
-
-
-def redact(text: Any) -> Any:
-    """``text`` with anything key-shaped, and any secret from the environment, replaced."""
-    if not isinstance(text, str) or not text:
-        return text
-    out = text
-    for name, value in os.environ.items():
-        if value and len(value) >= 8 and _SECRET_NAMES.search(name):
-            out = out.replace(value, "[redacted]")
-    out = _KEY_SHAPES[0].sub("[redacted]", out)
-    out = _KEY_SHAPES[1].sub("Bearer [redacted]", out)
-    out = _KEY_SHAPES[2].sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}[redacted]", out)
-    return _KEY_SHAPES[3].sub("[redacted]", out)
-
-
-# -- spend -----------------------------------------------------------------------------------
-
-
-def load_prices(path: Path) -> dict[str, dict[str, float]]:
-    table = json.loads(path.read_text())
-    if not isinstance(table, dict):
-        raise ValueError(f"{path}: the price table must map each model to its prices")
-    for model, price in table.items():
-        if not isinstance(price, dict) or not all(
-            isinstance(price.get(k), (int, float)) for k in ("input", "output")
-        ):
-            raise ValueError(
-                f"{path}: {model!r} needs numeric 'input' and 'output' prices, in US dollars "
-                "per million tokens"
-            )
-    return table
-
-
-def run_cost(usage: list[dict[str, int]], price: dict[str, float] | None) -> float | None:
-    """What a run's priced model calls cost in US dollars, or ``None`` with no price."""
-    if price is None:
-        return None
-    total = 0.0
-    for call in usage:
-        for count, entry in PRICE_OF.items():
-            rate = price.get(entry, price["input"]) if entry.startswith("cache") else price[entry]
-            total += float(call.get(count, 0)) * float(rate) / 1_000_000
-    return round(total, 6)
-
-
-def unpriced_calls(usage: list[dict[str, int]]) -> int:
-    """Model calls whose response reported no token counts, so their cost is unknown."""
-    return sum(1 for call in usage if not any(key in call for key in PRICE_OF))
-
-
-def token_totals(usage: list[dict[str, int]]) -> dict[str, int]:
-    totals = {count: sum(int(call.get(count, 0)) for call in usage) for count in PRICE_OF}
-    totals["calls"] = len(usage)
-    return totals
 
 
 def _logged_runs(log_path: Path) -> list[dict[str, Any]]:
