@@ -21,6 +21,7 @@ the wall-clock cost, so the run can be audited and its runtime understood.
 from __future__ import annotations
 
 import json
+import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -58,6 +59,18 @@ def _body_head(response: Any) -> str:
     """
     head = str(getattr(response, "text", "") or "")[:200].replace("\n", " ").strip()
     return f" (first 200 characters of the body: {head!r})" if head else ""
+
+#: A credential carried in a query string, as some services require: ``key=``, ``api_key=``,
+#: ``token=``. The failure text ``requests`` writes quotes the whole URL, query string included.
+_CREDENTIAL_IN_QUERY = re.compile(
+    r"(?i)([?&](?:key|api_?key|token|access_token|apikey)=)[^&\s'\")]+"
+)
+
+
+def without_credentials(text: str) -> str:
+    """``text`` with any credential in a quoted URL's query string replaced by ``[redacted]``."""
+    return _CREDENTIAL_IN_QUERY.sub(r"\1[redacted]", text)
+
 
 BodyType = Literal["json", "geojson", "raster", "text"]
 
@@ -219,7 +232,7 @@ class Source(ABC):
         try:
             body = retryer(_attempt)
         except Exception as exc:  # noqa: BLE001 - every failure mode is recorded
-            last_error = f"{type(exc).__name__}: {exc}"
+            last_error = without_credentials(f"{type(exc).__name__}: {exc}")
         else:
             payload = self.parse(body, **params)
             self._write_cache(payload, url, query)

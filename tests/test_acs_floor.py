@@ -185,6 +185,19 @@ def test_an_http_failure_records_the_start_of_the_body(acs, monkeypatch):
     assert "404" in manifest.fetches[0].error and "no such dataset" in manifest.fetches[0].error
 
 
+def test_a_recorded_failure_never_carries_the_key_from_the_request_url(acs, monkeypatch):
+    failed = _response(400, "error: something made up")
+    failed.url = "https://api.census.gov/data/2022/acs/acs5?get=NAME&key=made-up-key&for=tract"
+    _fake_api(monkeypatch, [failed])
+    monkeypatch.setattr(acs, "max_attempts", 1)
+    manifest = Manifest(run_id="t", prompt="t")
+
+    acs.fetch(manifest, state="99")
+
+    error = manifest.fetches[0].error
+    assert "made-up-key" not in error and "key=[redacted]" in error and "400" in error
+
+
 # -- (b) resampling any layer that publishes estimates with margins --------------------------
 
 
