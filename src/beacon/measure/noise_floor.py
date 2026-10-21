@@ -39,8 +39,9 @@ with the standard error its 90% margin implies, clipped at zero (and a percentag
 negative publisher codes, missing values and missing margins left as published. Draws within one
 layer are independent per estimate: the covariance between an estimate and its subtotals, such as
 a count and the total it is part of, is not modelled, so the floor is an approximation. Every
-staged layer with margins moves in every draw (:func:`floor_from_layers`), and the floor reports
-which.
+staged layer with a usable margin moves in every draw (:func:`floor_from_layers`), and the floor
+reports which; a layer whose margins are all missing, zero or a code has none
+(:func:`usable_margin_count`) and is left out.
 
 **The floor is a lower bound.** Only the layers it perturbs publish margins of error. Expected
 annual loss is modelled from FEMA's National Risk Index and ships none; neither do the FEMA flood
@@ -448,6 +449,33 @@ def estimate_margin_pairs(columns: Sequence[str]) -> list[tuple[str, str]]:
     )
 
 
+def _usable(estimate: np.ndarray, margin: np.ndarray) -> np.ndarray:
+    """Where a margin can move its estimate: a positive margin beside a valid estimate.
+
+    A valid estimate is a number that is not negative. Publishers mark a value they could not
+    estimate with a negative code (-666666666 in the ACS, -999 in the SVI), and mark a margin that
+    does not apply the same way, so a negative on either side is a code, never a value.
+    """
+    return ~np.isnan(estimate) & (estimate >= 0) & ~np.isnan(margin) & (margin > 0)
+
+
+def usable_margin_count(frame: pd.DataFrame) -> int:
+    """How many margins in ``frame`` can move an estimate when the layer is resampled.
+
+    Counts, over every (estimate, margin) column pair (:func:`estimate_margin_pairs`, which
+    covers ACS codes and the SVI's ``E_``/``M_`` and ``EP_``/``MP_`` pairs alike), each row where
+    the margin is a positive number beside a valid estimate. A margin that is missing, zero or a
+    negative code counts for nothing, and neither does one beside a missing or negative
+    estimate. A layer whose count is zero has nothing to resample.
+    """
+    total = 0
+    for estimate, margin in estimate_margin_pairs(list(frame.columns)):
+        e = pd.to_numeric(frame[estimate], errors="coerce").to_numpy(dtype=float)
+        m = pd.to_numeric(frame[margin], errors="coerce").to_numpy(dtype=float)
+        total += int(_usable(e, m).sum())
+    return total
+
+
 def perturb_estimates(
     layer: pd.DataFrame, *, seed: int, draw: int, stream: int = 0
 ) -> pd.DataFrame:
@@ -473,7 +501,7 @@ def perturb_estimates(
     for estimate, margin in estimate_margin_pairs(list(layer.columns)):
         e = pd.to_numeric(layer[estimate], errors="coerce").to_numpy(dtype=float)
         m = pd.to_numeric(layer[margin], errors="coerce").to_numpy(dtype=float)
-        drawable = ~np.isnan(e) & (e >= 0) & ~np.isnan(m) & (m > 0)
+        drawable = _usable(e, m)
         sd = np.where(drawable, m / _MOE_TO_SE, 0.0)
         noise = np.zeros(len(layer))
         noise[order] = rng.normal(0.0, sd[order])

@@ -43,7 +43,11 @@ from beacon.agent.workspace import Workspace
 from beacon.errors import BeaconError
 from beacon.manifest import Manifest, Settlement
 from beacon.sources.cdc_svi import SocialVulnerabilityIndex
-from beacon.measure.noise_floor import estimate_margin_pairs, floor_from_layers
+from beacon.measure.noise_floor import (
+    estimate_margin_pairs,
+    floor_from_layers,
+    usable_margin_count,
+)
 from beacon.sandbox import ExecutionSandbox
 
 STAGE = "orchestrate"
@@ -174,8 +178,10 @@ def measure_run_floor(
     The delivered code is replayed, every recorded choice at its delivered value, on resampled
     copies of every layer the run staged that publishes margins of error: the SVI layer, with its
     index chain, and any other layer with estimate and margin pairs, such as ACS estimates, all
-    drawn together in each draw (:func:`beacon.measure.noise_floor.floor_from_layers`). The
-    staged layers and the delivered result files are put back afterwards whatever happens.
+    drawn together in each draw (:func:`beacon.measure.noise_floor.floor_from_layers`). A layer
+    none of whose margins is usable (:func:`beacon.measure.noise_floor.usable_margin_count`) is
+    left out of the draw, and a run with no layer left has no floor. The staged layers and the
+    delivered result files are put back afterwards whatever happens.
     Returns ``(floor, detail, layer, resample)``, where ``layer`` is the SVI frame (``None`` when
     no SVI layer was staged) and ``resample(i)`` is draw ``i``'s top-k set, so later
     measurements use the same draws. The detail names the layers perturbed, and always carries
@@ -210,10 +216,23 @@ def measure_run_floor(
     workers = max(1, min(_default_workers(), draws))
     layers: dict[str, Any] = {}
     try:
-        layers = {name: _read_layer(path, fmt) for name, (path, fmt) in staged.items()}
+        frames = {name: _read_layer(path, fmt) for name, (path, fmt) in staged.items()}
+        # A layer whose margins are all missing, zero or a code cannot move, and perturbing it
+        # would report a floor of zero for an input that never had its uncertainty measured.
+        layers = {name: frame for name, frame in frames.items() if usable_margin_count(frame) > 0}
+        if not layers:
+            return _floor_not_measured(
+                manifest,
+                "no staged layer publishes a usable margin of error "
+                "(every margin is missing or zero)",
+                k=k,
+                answer_kind=answer_kind,
+            )
+        if svi_name not in layers:
+            svi_name = None
         # The sweep's worker directories, each with its own copy of every layer that moves, so
         # the draws run several at a time and never write to the delivered run's files.
-        files = [path.name for path, _fmt in staged.values()]
+        files = [staged[name][0].name for name in layers]
         with layer_worker_slots(workspace, sandbox, workers, files) as slots:
             free: queue.Queue = queue.Queue()
             for slot in slots:

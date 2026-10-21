@@ -22,9 +22,10 @@ from beacon.measure.noise_floor import (
     floor_from_layers,
     floor_from_replays,
     perturb_estimates,
+    usable_margin_count,
 )
 from beacon.sources.census_acs import MAX_VARIABLES, AmericanCommunitySurvey, with_margins
-from tests.test_noise_floor import _svi_layer
+from tests.test_noise_floor import _svi_layer, _zeroed
 
 # -- (a) the source asks for every estimate's margin -----------------------------------------
 
@@ -342,3 +343,96 @@ def test_a_run_that_staged_only_acs_estimates_gets_a_floor(tmp_path, monkeypatch
 
     assert floor is not None and detail["layers_perturbed"] == ["acs_made_up"]
     assert frame is None, "no SVI frame to hand to the equity measure"
+
+
+# -- a layer whose margins are all missing or zero has nothing to resample -------------------
+
+
+def _unusable_margins(table: pd.DataFrame) -> pd.DataFrame:
+    """The same table with every margin either "0" or missing, so none can move an estimate."""
+    out = table.copy()
+    for _estimate, margin in estimate_margin_pairs(list(table.columns)):
+        out[margin] = ["0" if i % 2 else None for i in range(len(out))]
+    return out
+
+
+def test_a_margin_is_usable_when_positive_beside_a_valid_estimate():
+    table = pd.DataFrame({
+        "GEOID": list("abcdef"),
+        "B91234_001E": ["100", "-666666666", "50", None, "70", "80"],
+        "B91234_001M": ["20", "30", "0", "10", "-555555555", None],
+    })
+
+    assert usable_margin_count(table) == 1, "only the first row has both halves"
+    assert usable_margin_count(pd.DataFrame({"GEOID": ["a"], "B91234_001E": [5]})) == 0
+
+
+def test_usable_margins_are_counted_in_both_publishers_namings():
+    layer = _svi_layer()
+
+    assert usable_margin_count(layer) == 239, "the -999 cell is not a valid estimate"
+    assert usable_margin_count(_zeroed(layer)) == 0
+    assert usable_margin_count(_unusable_margins(_acs_table())) == 0
+    assert usable_margin_count(_acs_table()) == 60
+
+
+def test_a_run_whose_layers_have_no_usable_margin_has_no_floor_and_says_why(tmp_path, monkeypatch):
+    def acs_only(*args, **kwargs):
+        return _replay_from_worker(*args, **kwargs, use_svi=False)
+
+    monkeypatch.setattr(orchestrate, "replay_once", acs_only)
+    workspace = _workspace(tmp_path, with_svi=False)
+    _unusable_margins(_acs_table()).to_parquet(tmp_path / "acs_made_up.parquet", index=False)
+    delivered = acs_only(None, workspace, "", {}).top_k(5)
+    manifest = Manifest(run_id="t", prompt="t")
+
+    floor, detail, frame, resample = measure_run_floor(
+        manifest, workspace=workspace, sandbox=_sandbox(tmp_path), code="", delivered=delivered,
+        k=5, draws=20,
+    )
+
+    reason = (
+        "no staged layer publishes a usable margin of error (every margin is missing or zero)"
+    )
+    assert (floor, frame, resample) == (None, None, None)
+    assert detail == {"floor": None, "reason": reason, "k": 5, "answer_kind": "ranking"}
+    assert any(n == f"noise floor not measured: {reason}" for n in manifest.notes)
+
+
+def test_an_acs_layer_without_a_usable_margin_is_left_out_of_the_perturbed_set(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(orchestrate, "replay_once", _replay_from_worker)
+    workspace = _workspace(tmp_path)
+    _unusable_margins(_acs_table()).to_parquet(tmp_path / "acs_made_up.parquet", index=False)
+    files = ("svi_made_up.parquet", "acs_made_up.parquet", "result.csv")
+    before = {name: (tmp_path / name).read_bytes() for name in files}
+    delivered = _replay_from_worker(None, workspace, "", {}).top_k(5)
+
+    floor, detail, frame, _resample = measure_run_floor(
+        Manifest(run_id="t", prompt="t"), workspace=workspace, sandbox=_sandbox(tmp_path),
+        code="", delivered=delivered, k=5, draws=20,
+    )
+
+    assert floor is not None and floor > 0.0
+    assert detail["layers_perturbed"] == ["svi_made_up"]
+    assert frame is not None and "RPL_THEMES" in frame
+    assert {name: (tmp_path / name).read_bytes() for name in files} == before
+
+
+def test_an_svi_layer_without_a_usable_margin_is_left_out_of_the_perturbed_set(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(orchestrate, "replay_once", _replay_from_worker)
+    workspace = _workspace(tmp_path)
+    _zeroed(_layers()["svi"]).to_parquet(tmp_path / "svi_made_up.parquet", index=False)
+    delivered = _replay_from_worker(None, workspace, "", {}).top_k(5)
+
+    floor, detail, frame, _resample = measure_run_floor(
+        Manifest(run_id="t", prompt="t"), workspace=workspace, sandbox=_sandbox(tmp_path),
+        code="", delivered=delivered, k=5, draws=20,
+    )
+
+    assert floor is not None and floor > 0.0
+    assert detail["layers_perturbed"] == ["acs_made_up"]
+    assert frame is None, "an SVI layer that did not move is not handed on as a resampled one"
