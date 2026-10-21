@@ -111,6 +111,11 @@ def events_for(run: Any, model: str | None = None) -> list[dict[str, Any]]:
                 "is_error": bool(getattr(call, "is_error", False)),
                 "input": _clip(getattr(call, "input", None)),
                 "output": _clip(getattr(call, "output", None)),
+                **(
+                    {"ran": _clip(call.ran)}
+                    if getattr(call, "ran", None) is not None
+                    else {}
+                ),
             }
         )
 

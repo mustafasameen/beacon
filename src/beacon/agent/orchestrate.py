@@ -456,9 +456,14 @@ def _code_ran(record: Any) -> bool:
     ``run_code`` reports a sandbox failure as ``{"ok": False, ...}`` in its *return value* and
     does not raise, so ``record.is_error`` is False for a cell whose code blew up. Reading only
     ``is_error`` treats a traceback as a success.
+
+    The reverse holds too. A gate that refuses a cell after it ran, because the answer it saved
+    does not read a recorded choice, makes the call an error while the code ran and its answer
+    was kept. Such a record carries what ran, and that is what is read.
     """
     if record.is_error:
-        return False
+        ran = getattr(record, "ran", None)
+        return isinstance(ran, dict) and bool(ran.get("ok", False))
     output = record.output
     if isinstance(output, dict):
         return bool(output.get("ok", True))
@@ -491,7 +496,9 @@ def _last_successful_code(analyst: AnalystRun) -> str:
             continue
         # The source that ACTUALLY ran, when the repair loop rewrote it, and the agent's own
         # argument otherwise. Reading the argument alone replays code that is known not to work.
-        output = record.output if isinstance(record.output, dict) else {}
+        # A cell a gate refused after it ran keeps its result under ``ran``.
+        output = record.ran if record.is_error else record.output
+        output = output if isinstance(output, dict) else {}
         candidate = output.get("source") or record.input.get("code")
         if (
             isinstance(candidate, str)
@@ -1111,6 +1118,7 @@ def review_of(run: FullRun, extra_findings: list | None = None):
         layers=layers,
         top_k=top,
         extra_findings=list(extra_findings or []),
+        analysis_code=getattr(run, "analysis_code", None),
     )
 
 

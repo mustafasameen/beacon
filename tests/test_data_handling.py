@@ -12,10 +12,9 @@ import pandas as pd
 import pytest
 
 from beacon.agent.analyst import build_tools
-from beacon.agent.data_handling import refusal, scan
+from beacon.agent.data_handling import note_for, scan
 from beacon.agent.preflight import Preflight
 from beacon.agent.runtime import AgentRuntime
-from beacon.agent.tools import ToolError
 from beacon.agent.workspace import Workspace
 from beacon.manifest import Manifest
 from beacon.sandbox import ExecutionSandbox
@@ -33,7 +32,6 @@ from tests.test_agent import FakeClient
         ("frame.fillna(value=-1, inplace=True)", "fill", "-1"),
         ("frame = frame.fillna({'beds': 0, 'name': 'none'})", "fill",
          "{'beds': 0, 'name': 'none'}"),
-        ("frame['label'] = frame['label'].fillna('unknown')", "fill", "'unknown'"),
         ("beds = frame.beds.where(frame.beds.notna(), 0)", "fill", "0"),
         ("beds = frame['beds'].mask(frame['beds'].isna(), other=3)", "fill", "3"),
         ("beds = np.where(frame['beds'].isna(), 0, frame['beds'])", "fill", "0"),
@@ -86,8 +84,8 @@ def test_a_flag_names_the_line_it_is_on():
     found = scan(code)
 
     assert [f.line for f in found.flagged] == [3, 4]
-    assert "line 3" in refusal(found.flagged)
-    assert "line 4" in refusal(found.flagged)
+    assert "line 3" in note_for(found.flagged)
+    assert "line 4" in note_for(found.flagged)
 
 
 def test_a_named_constant_is_reported_with_the_line_that_assigns_it():
@@ -100,8 +98,8 @@ def test_a_named_constant_is_reported_with_the_line_that_assigns_it():
     assert "constant assigned on line 1" in flag.describe()
 
 
-def test_the_refusal_asks_for_a_recorded_choice_with_its_alternatives():
-    message = refusal(scan("frame = frame.replace(-999, np.nan)").flagged)
+def test_the_note_asks_for_a_recorded_choice_with_its_alternatives():
+    message = note_for(scan("frame = frame.replace(-999, np.nan)").flagged)
 
     assert "record_choice" in message
     assert "alternatives" in message
@@ -242,39 +240,36 @@ def gate(tmp_path):
         yield run_code, manifest, workspace
 
 
-def test_a_new_literal_is_refused_once_with_its_line_and_the_result_is_kept(gate):
+def test_a_literal_is_noted_and_the_result_stands_as_a_success(gate):
     run_code, manifest, workspace = gate
     code = _cell("units = units[units['v'] != -999]\n")
 
-    with pytest.raises(ToolError) as caught:
-        run_code.handler({"code": code})
+    result = run_code.handler({"code": code})
 
-    assert "line 3" in str(caught.value)
-    assert "record_choice" in str(caught.value)
-    assert list(workspace.read_result()["unit"]) == ["a", "c"], "the saved result is kept"
+    assert result["ok"] is True, "the call stays a success, so the sweep replays this cell"
+    assert "line 3" in result["note"] and "record_choice" in result["note"]
+    assert "# structural: <reason>" in result["note"]
+    assert list(workspace.read_result()["unit"]) == ["a", "c"]
 
     run_code.handler({"code": code})
-    kept = [n for n in manifest.notes if n.startswith("data handling:")]
-    assert len(kept) == 1 and "the sweep cannot vary it" in kept[0]
+    noted = [n for n in manifest.notes if n.startswith("data handling:")]
+    assert len(noted) == 1 and "the sweep cannot vary it" in noted[0]
 
 
-def test_a_resubmission_marked_structural_passes_and_its_reason_is_noted(gate):
+def test_a_line_marked_structural_is_not_flagged_and_its_reason_is_noted(gate):
     run_code, manifest, _ = gate
-    code = _cell("units = units[units['v'] != -999]\n")
-    with pytest.raises(ToolError):
-        run_code.handler({"code": code})
-
     marked = _cell("units = units[units['v'] != -999]  # structural: -999 marks a missing value\n")
+
     result = run_code.handler({"code": marked})
 
-    assert result["ok"] is True
+    assert result["ok"] is True and "note" not in result
     assert any(
         n.startswith("data handling:") and n.endswith("structural: -999 marks a missing value")
         for n in manifest.notes
     )
 
 
-def test_a_literal_read_through_a_recorded_choice_runs_without_refusal(gate):
+def test_a_literal_read_through_a_recorded_choice_runs_without_a_note(gate):
     run_code, manifest, workspace = gate
     workspace.write_choices({"missing_code": -999})
     code = _cell(
@@ -284,7 +279,7 @@ def test_a_literal_read_through_a_recorded_choice_runs_without_refusal(gate):
 
     result = run_code.handler({"code": code})
 
-    assert result["ok"] is True
+    assert result["ok"] is True and "note" not in result
     assert not [n for n in manifest.notes if n.startswith("data handling:")]
 
 
@@ -299,10 +294,40 @@ def test_a_cell_that_saves_no_answer_is_not_scanned(gate):
     assert not [n for n in manifest.notes if n.startswith("data handling:")]
 
 
-def test_a_cell_that_failed_does_not_use_up_the_refusal(gate):
-    run_code, _, _ = gate
+def test_a_cell_that_failed_is_not_scanned(gate):
+    run_code, manifest, _ = gate
     broken = _cell("units = units[units['v'] != -999]\nraise RuntimeError('not yet')\n")
-    run_code.handler({"code": broken})
 
-    with pytest.raises(ToolError, match="line 3"):
-        run_code.handler({"code": _cell("units = units[units['v'] != -999]\n")})
+    result = run_code.handler({"code": broken})
+
+    assert result["ok"] is False and "note" not in result
+    assert not [n for n in manifest.notes if n.startswith("data handling:")]
+
+
+# -- column keys held in variables, conditional tests, text fills ----------------------------
+
+
+@pytest.mark.parametrize(
+    ("code", "literal"),
+    [
+        ("frame = beacon_ws.load('units')\ncol = 'population'\nkeep = frame[frame[col] > 0]", "0"),
+        ("frame = pd.read_parquet('t.parquet')\nfor c in cols:\n    frame = frame[frame[c] >= -9]",
+         "-9"),
+    ],
+)
+def test_a_column_named_by_a_variable_is_still_a_column(code, literal):
+    assert [f.literal for f in scan(code).flagged] == [literal]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "label = 'high' if frame['share'].mean() > 0.5 else 'low'",
+        "frame['v'] = frame.apply(lambda r: r.a if r.population > 10 else r.b, axis=1)",
+        "frame['label'] = frame['label'].fillna('unknown')",
+        "frame = frame.fillna({'name': 'none', 'kind': 'other'})",
+        "items = [1, 2]\ni = 0\nfirst_positive = items[i] > 0",
+    ],
+)
+def test_conditional_tests_text_fills_and_list_indexing_are_not_flagged(code):
+    assert scan(code).flagged == []

@@ -40,7 +40,15 @@ class ToolError(Exception):
     to raise whatever it naturally raises. Both are caught alike by the runtime's dispatcher,
     but this type exists so a handler can write a message aimed at the model rather than
     relying on whatever a lower-level exception happens to say.
+
+    ``ran`` is the tool's own result when the work was done and a check afterwards refused it:
+    the model is told why, and the record keeps what actually ran, so a reader can still find
+    a cell that executed and saved an answer before a gate objected.
     """
+
+    def __init__(self, message: str, *, ran: Any = None) -> None:
+        super().__init__(message)
+        self.ran = ran
 
 
 @dataclass

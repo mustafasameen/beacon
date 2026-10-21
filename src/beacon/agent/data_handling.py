@@ -8,21 +8,24 @@ the run can ask for each one to be recorded as a choice and read through ``beaco
 
 Four forms are flagged:
 
-* **fill**: ``fillna`` with a literal value; ``where`` or ``mask`` with a literal replacement;
+* **fill**: ``fillna`` with a literal number or boolean (a text fill only labels a missing value
+  and is left alone); ``where`` or ``mask`` with a literal replacement;
   ``numpy.nan_to_num`` with a literal fill or its default one; ``numpy.where`` that puts a
   literal in place of missing values.
 * **sentinel**: ``replace`` of numeric codes, or of any literal by a missing value; ``isin`` with
   a negative repeated-digit code; ``na_values`` holding a numeric code.
-* **filter**: a comparison of a data column with a numeric literal, written as an operator, as
+* **filter**: a comparison of a data column with a numeric literal (a column named by a string or
+  by a variable, ``frame[name] > 0``), written as an operator, as
   ``gt``, ``ge``, ``lt``, ``le``, ``eq`` or ``ne``, as ``between``, or inside a ``query`` string.
 * **clip**: ``clip`` or ``numpy.clip`` with a literal bound.
 
 Everything else a literal does in analysis code is left alone: column names, indices, rounding
 digits, unit conversions, plotting parameters and the size of the top set. A comparison inside
-an ``assert``, an ``if`` or ``while`` test, a ``print`` call or an f-string checks the data
-rather than changing it and is not flagged, and neither is ``rank <= k``, which is the top set
-again. A value read through ``beacon_ws.choice`` is a recorded choice: the scan sees a call where
-a literal would be, and nothing inside the call is examined.
+an ``assert``, the test of an ``if``, a ``while`` or a conditional expression, a ``print`` call
+or an f-string checks the data rather than changing it and is not flagged, and neither is
+``rank <= k``, which is the top set again. A value read through ``beacon_ws.choice`` is a
+recorded choice: the scan sees a call where a literal would be, and nothing inside the call is
+examined.
 
 A named constant assigned once at the top of the code (``MIN_POP = 50``) counts as the literal it
 holds, so hoisting a threshold into a name does not hide it.
@@ -134,7 +137,8 @@ def scan(code: str) -> Scan:
         return Scan()
 
     finder = _Finder(_constants(tree))
-    finder.aliases = _aliases(tree)
+    finder.frames = _frames(tree)
+    finder.aliases = _aliases(tree, finder.frames)
     finder.visit(tree, exempt=False)
     reasons = _structural_comments(code)
 
@@ -155,21 +159,25 @@ def scan(code: str) -> Scan:
     return found
 
 
-def refusal(flags: list[Flag]) -> str:
-    """The message that asks the agent to record each flagged decision as a choice."""
+def note_for(flags: list[Flag]) -> str:
+    """The note that asks the agent to record each flagged decision as a choice.
+
+    It goes with a successful result: the answer was saved and is the one the run delivers.
+    """
     listed = "\n".join(f"    {flag.describe()}" for flag in flags)
     return (
-        "the analysis decides how to treat missing or out-of-range data with literal values "
-        f"that are not recorded choices:\n{listed}\n\n"
+        "Your result was saved and is the one the run will use. These lines decide how missing "
+        f"or out-of-range data are treated with literal values that are not recorded choices:"
+        f"\n{listed}\n\n"
         "Each of these could reasonably have been set differently, and a literal cannot be "
         "varied, so the run would report it as having no effect. Record each one with "
         "record_choice, giving the value you used as 'taken' and the reasonable alternatives "
-        "(another fill, dropping the rows, a different threshold), then read it in the code: "
-        "`min_population = beacon_ws.choice('min_population', 0)`. If a literal is structural "
-        "rather than a decision, for example a code the publisher documents as meaning "
-        "missing or a bound the quantity cannot cross, keep it and end that line with "
-        "`# structural: <reason>`; the reason is written to the run's notes. The result you "
-        "just saved is kept."
+        "(another fill, dropping the rows, a different threshold), read it in the code, for "
+        "example `min_population = beacon_ws.choice('min_population', 0)`, and run the cell "
+        "again. If a literal is structural rather than a decision, for example a code the "
+        "publisher documents as meaning missing or a bound the quantity cannot cross, keep it "
+        "and end that line with `# structural: <reason>`; the reason is written to the run's "
+        "notes. Lines left as they are will be listed in the run's review."
     )
 
 
@@ -182,6 +190,8 @@ class _Finder:
     def __init__(self, constants: dict[str, _Literal]) -> None:
         self.constants = constants
         self.aliases: set[str] = set()
+        #: Names that hold a table, so ``table[key]`` with a variable key is still a column.
+        self.frames: set[str] = set()
         self.flags: list[Flag] = []
 
     def visit(self, node: ast.AST, *, exempt: bool) -> None:
@@ -193,6 +203,12 @@ class _Finder:
             self.visit(node.test, exempt=True)
             for child in [*node.body, *node.orelse]:
                 self.visit(child, exempt=exempt)
+            return
+        if isinstance(node, ast.IfExp):
+            # The test of a conditional expression picks a branch; it does not filter data.
+            self.visit(node.test, exempt=True)
+            self.visit(node.body, exempt=exempt)
+            self.visit(node.orelse, exempt=exempt)
             return
         if isinstance(node, ast.Call) and _is_choice(node):
             return
@@ -323,6 +339,12 @@ class _Finder:
                 and _is_string(index.elts[-1])
             ):
                 return True
+            if (
+                isinstance(index, ast.Name)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in self.frames
+            ):
+                return True
             return self._is_column(node.value)
         if isinstance(node, ast.Attribute):
             if node.attr in NOT_DATA:
@@ -349,10 +371,14 @@ class _Finder:
         return _numeric(node)
 
     def _fill_value(self, node: ast.AST) -> _Literal | None:
-        """A literal used as a fill: a number, a string or a boolean, or a dict of them."""
+        """A literal used as a fill: a number or a boolean, or a dict holding one.
+
+        A text fill is not one. It labels a missing value ("unknown") rather than standing in
+        for a quantity, so nothing computed from the data moves with it.
+        """
         if (number := self._number(node)) is not None:
             return number
-        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bool)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, bool):
             return _Literal(repr(node.value), 0.0)
         if isinstance(node, ast.Dict) and any(
             v is not None and self._fill_value(v) is not None for v in node.values
@@ -547,9 +573,47 @@ def _constants(tree: ast.Module) -> dict[str, _Literal]:
     return constants
 
 
-def _aliases(tree: ast.Module) -> set[str]:
+#: Calls that return a table, read from a file, the workspace or another table.
+_TABLE_CALLS = frozenset(
+    {
+        "load", "load_result", "read_parquet", "read_csv", "read_file", "read_excel",
+        "DataFrame", "GeoDataFrame", "merge", "join", "copy", "dropna", "query", "assign",
+        "sort_values", "reset_index", "set_index", "to_crs", "sjoin", "concat", "dissolve",
+    }
+)
+
+
+def _frames(tree: ast.Module) -> set[str]:
+    """Names that hold a table: indexed by a column name, or bound to a call that makes one."""
+    frames: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            if _is_string(node.slice):
+                frames.add(node.value.id)
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in {"loc", "iloc"}
+            and isinstance(node.value, ast.Name)
+        ):
+            frames.add(node.value.id)
+    assignments = [
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+    ]
+    for assignment in assignments:
+        value = assignment.value
+        if isinstance(value, ast.Call):
+            func = value.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+            if name in _TABLE_CALLS:
+                frames.add(assignment.targets[0].id)
+    return frames - MODULES
+
+
+def _aliases(tree: ast.Module, frames: set[str] | None = None) -> set[str]:
     """Names bound to a column, so ``svi = frame['score']`` then ``svi >= 0`` is still seen."""
     finder = _Finder({})
+    finder.frames = set(frames or ())
     assignments = sorted(
         (n for n in ast.walk(tree) if isinstance(n, ast.Assign) and len(n.targets) == 1),
         key=lambda n: (n.lineno, n.col_offset),

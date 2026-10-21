@@ -571,10 +571,8 @@ def build_tools(
     #: The last code that saved a result, so record_choice can check a late choice
     #: against it. Shared between the two tools rather than recomputed.
     state: dict[str, str] = {}
-    #: Literal data-handling decisions the agent has already been asked to record, so each one
-    #: is refused once and a deliberate resubmission runs. And the notes already written about
-    #: them, so a cell run several times does not repeat itself in the record.
-    refused: set[tuple[str, str]] = set()
+    #: The data-handling notes already written, so a cell run several times does not repeat
+    #: itself in the record.
     noted: set[tuple[str, ...]] = set()
     run_code = make_run_code_tool(
         sandbox=sandbox,
@@ -605,14 +603,17 @@ def build_tools(
         code = payload.get("code") or ""
         if _saves_the_answer(code):
             state["saved_code"] = code
-        problems: list[str] = []
+        advice = _literal_advice(result, code)
+        if advice and isinstance(result, dict):
+            earlier = result.get("note")
+            result = {**result, "note": f"{earlier}\n\n{advice}" if earlier else advice}
         unbound = _unbound_choices(manifest, code)
         if unbound and _saves_the_answer(code):
             named = ", ".join(repr(c.name) for c in unbound)
             lines = "\n".join(
                 f"    {c.name} = beacon_ws.choice({c.name!r}, {c.taken!r})" for c in unbound
             )
-            problems.append(
+            message = (
                 f"the analysis saved a result without reading {named}. Each was recorded with "
                 "alternatives, so the code must read it rather than hard-code it -- otherwise "
                 "the run cannot show what the other options would have done.\n\n"
@@ -623,21 +624,20 @@ def build_tools(
                 "think one is not really discretionary, bind it anyway and say so in its "
                 "rationale."
             )
-        literals = _unrecorded_literals(result, code)
-        if literals:
-            problems.append(literals)
-        if problems:
-            raise ToolError("\n\n".join(problems))
+            # The cell ran and its answer stands, so what ran goes with the refusal: the replay
+            # and the rebuild select the cell that produced the delivered answer, and this is it.
+            raise ToolError(f"{message}\n\n{advice}" if advice else message, ran=result)
         return result
 
-    def _unrecorded_literals(result: Any, code: str) -> str:
-        """Refuse each new missing-data or filtering literal in the answer cell, once.
+    def _literal_advice(result: Any, code: str) -> str:
+        """Note each missing-data or filtering literal in the answer cell; never refuse it.
 
         Only the cell that saves the answer is scanned, and only when it ran: it is the cell
         the sweep replays, so it is the only place a recorded choice can be varied. The code
         scanned is the code that actually ran, which differs from the agent's when the repair
-        loop rewrote it. A literal refused before and resubmitted unchanged runs, and the run
-        notes that the decision was left unrecorded.
+        loop rewrote it. The call stays a success, so the replay keeps the delivered cell; each
+        literal is written to the run's notes once, and those left in the delivered code are
+        listed by the review.
         """
         ran = result.get("source") if isinstance(result, dict) else None
         ran = ran if isinstance(ran, str) and ran.strip() else code
@@ -651,18 +651,14 @@ def build_tools(
                     f"data handling: line {flag.line} `{flag.text}` is kept as structural: "
                     f"{reason}"
                 )
-        fresh = [flag for flag in found.flagged if flag.key not in refused]
         for flag in found.flagged:
-            if flag.key in refused and ("kept", *flag.key) not in noted:
-                noted.add(("kept", *flag.key))
+            if ("flagged", *flag.key) not in noted:
+                noted.add(("flagged", *flag.key))
                 manifest.note(
-                    f"data handling: {flag.describe()}, resubmitted without being recorded as "
-                    "a choice or marked structural; the sweep cannot vary it."
+                    f"data handling: {flag.describe()}; not recorded as a choice or marked "
+                    "structural, so the sweep cannot vary it."
                 )
-        if not fresh:
-            return ""
-        refused.update(flag.key for flag in fresh)
-        return data_handling.refusal(fresh)
+        return data_handling.note_for(found.flagged) if found.flagged else ""
 
     guarded = ToolSpec(
         name=run_code.name,

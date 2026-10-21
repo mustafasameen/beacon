@@ -75,9 +75,13 @@ def _answer_code(events: list[dict[str, Any]]) -> str:
     for event in events:
         if event.get("event") != "tool_call" or event.get("name") != "run_code":
             continue
-        if event.get("is_error"):
-            continue
         payload, result = event.get("input"), event.get("output")
+        if event.get("is_error"):
+            # A gate that refused the cell after it ran keeps the run's result under "ran":
+            # that cell executed and its answer was delivered, so it is the one to rebuild.
+            result = event.get("ran")
+            if not isinstance(result, dict):
+                continue
         if not isinstance(payload, dict) or not isinstance(result, dict):
             continue
         if result.get("ok") is False:
@@ -219,6 +223,7 @@ def write_review(rebuilt: Rebuilt, sweep: Sweep, verified: Any, *, k: int) -> di
         layers=layers,
         top_k=top,
         extra_findings=inert_choices(sweep, rebuilt.manifest, rebuilt.code, k),
+        analysis_code=rebuilt.code,
     )
     written: dict[str, Path] = {}
     review_json = directory / "review.json"
