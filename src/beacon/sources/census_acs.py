@@ -11,10 +11,14 @@ a pipeline ask a different question than the one SVI's fixed sixteen variables a
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Sequence
+
+import requests
 
 from beacon.errors import AcquisitionError
+from beacon.manifest import Manifest
 from beacon.sources.base import Payload, Source
 from beacon.sources.registry import register
 
@@ -24,6 +28,51 @@ DEFAULT_DATASET = "acs/acs5"
 #: population, present in every ACS release, which makes it a safe default when a caller has not
 #: said which variables they actually want.
 DEFAULT_VARIABLES = ("NAME", "B01003_001E")
+
+#: The most variables the ACS API answers in one request.
+MAX_VARIABLES = 50
+
+#: An estimate code and the stem its margin shares: B01003_001E and B01003_001M, S1701_C01_001E
+#: and S1701_C01_001M, DP05_0001PE (a percentage) and DP05_0001PM.
+_ESTIMATE = re.compile(r"^(?P<stem>[A-Z][A-Z0-9]*(?:_C\d+)?_\d+)(?P<suffix>P?E)$")
+
+
+def acs_margin_of(code: str) -> str | None:
+    """The code of an ACS estimate's margin of error, or ``None`` for a code that is not one."""
+    match = _ESTIMATE.match(code)
+    if match is None:
+        return None
+    return match["stem"] + ("PM" if match["suffix"] == "PE" else "M")
+
+
+def _unknown_variables(error: str | None) -> list[str] | None:
+    """The variables an error says the API does not know, or ``None`` if it says no such thing.
+
+    The API answers an unknown variable with HTTP 400 and a body such as
+    ``error: unknown variable 'B01003_001M'``. The list is empty when the error says a variable
+    is unknown without naming it.
+    """
+    if not error or "unknown variable" not in error.lower():
+        return None
+    named = re.findall(r"unknown variable\W+([A-Za-z][A-Za-z0-9_]*)", error, flags=re.IGNORECASE)
+    return [code.upper() for code in named]
+
+
+def with_margins(variables: Sequence[str]) -> list[str]:
+    """The requested codes, each estimate followed by its margin, within the API's limit.
+
+    A margin already asked for is not asked for twice. When the limit is reached the remaining
+    margins are left out of the request, and :meth:`AmericanCommunitySurvey.parse` records them
+    as missing rather than letting the estimate look as if it had none.
+    """
+    requested = list(variables)
+    out = list(requested)
+    for code in requested:
+        margin = acs_margin_of(code)
+        if margin is None or margin in out or len(out) >= MAX_VARIABLES:
+            continue
+        out.insert(out.index(code) + 1, margin)
+    return out
 
 
 @register
@@ -42,6 +91,11 @@ class AmericanCommunitySurvey(Source):
     ``variables`` sequence of ACS variable codes (default: total population only), and optional
     ``year`` and ``dataset`` overrides (default 2022 and ``"acs/acs5"``). Every request is scoped
     to ``for=tract:*``; there is no path in this class for county- or state-level aggregates.
+    Each estimate is requested with its margin of error, because the noise floor resamples an
+    estimate within its margin and an estimate staged without one cannot be resampled; a margin
+    the API does not return is recorded as missing, never as zero. When the API answers that one
+    of those margins is an unknown variable, :meth:`fetch` asks again once with the estimates
+    alone, and every margin is then recorded as missing.
 
     The response body is the ACS API's usual array-of-arrays: a header row of variable and
     geography codes followed by one row per tract with no field names attached. ``parse`` zips
@@ -96,7 +150,15 @@ class AmericanCommunitySurvey(Source):
         "variables": (
             "Sequence of ACS variable codes to request, e.g. ('NAME', 'B01003_001E'). "
             "Defaults to DEFAULT_VARIABLES (NAME and total population, B01003_001E) if "
-            "omitted; each additional code adds one more column to every returned tract row."
+            "omitted; each additional code adds one more column to every returned tract row. "
+            "Each estimate's margin of error (B01003_001M for B01003_001E) is requested with "
+            "it, without being asked for; a margin the API does not return is left missing."
+        ),
+        "margins": (
+            "Whether to request each estimate's margin of error with it. Defaults to true. "
+            "If the API does not know one of those margins the request is made again once "
+            "without them, and the margins are left missing. Without margins the noise floor "
+            "cannot resample the estimates."
         ),
     }
 
@@ -129,7 +191,9 @@ class AmericanCommunitySurvey(Source):
         county = params.get("county")
         year = params.get("year", DEFAULT_YEAR)
         dataset = params.get("dataset", DEFAULT_DATASET)
-        variables = params.get("variables", DEFAULT_VARIABLES)
+        variables = list(params.get("variables", DEFAULT_VARIABLES))
+        if params.get("margins", True):
+            variables = with_margins(variables)
 
         url = f"https://api.census.gov/data/{year}/{dataset}"
         geo_filter = f"state:{state}+county:{county}" if county else f"state:{state}"
@@ -141,6 +205,54 @@ class AmericanCommunitySurvey(Source):
         }
         return url, query
 
+    def _worth_retrying(self, exc: BaseException) -> bool:
+        """An HTTP 400 that names an unknown variable is not asked again unchanged.
+
+        The same request is refused the same way every time. :meth:`fetch` changes it instead.
+        """
+        refused = isinstance(exc, requests.HTTPError) and _unknown_variables(str(exc)) is not None
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        return not (refused and status == 400)
+
+    def fetch(self, manifest: Manifest, **params: Any) -> Payload | None:
+        """Fetch, asking again once without margins if the API does not know one it was sent.
+
+        A table or a vintage may not publish the margin of an estimate it publishes. The API
+        then answers the whole request with HTTP 400 naming the margin, and the estimates would
+        be lost with it. The request is made once more with the estimates alone, and
+        :meth:`parse` records every margin as missing. The failed attempt stays in the manifest,
+        marked recovered, because the estimates it was after did arrive. A 400 that names a
+        variable the caller asked for, or any other failure, is not retried this way.
+        """
+        first = len(manifest.fetches)
+        payload = super().fetch(manifest, **params)
+        if payload is not None:
+            return payload
+        failed = next(
+            (f for f in reversed(manifest.fetches[first:]) if f.source == self.name and not f.ok),
+            None,
+        )
+        unknown = _unknown_variables(failed.error) if failed is not None else None
+        if failed is None or failed.http_status != 400 or unknown is None:
+            return None
+        sent = self.build_request(**params)[1]["get"].split(",")
+        bare = self.build_request(**{**params, "margins": False})[1]["get"].split(",")
+        added = {code.upper() for code in sent} - {code.upper() for code in bare}
+        if not added or (unknown and not added & set(unknown)):
+            return None
+        manifest.note(
+            f"{self.name}: the API does not know {', '.join(unknown) or 'a margin of error'}; "
+            "asking again with the estimates alone"
+        )
+        retried = super().fetch(manifest, **{**params, "margins": False})
+        if retried is not None:
+            failed.recovered = True
+            manifest.note(
+                f"{self.name} arrived without margins of error: the first request is marked "
+                "recovered and stays in the record, and every margin is missing"
+            )
+        return retried
+
     def parse(self, body: Any, **params: Any) -> Payload:
         if not isinstance(body, list) or len(body) < 1:
             raise AcquisitionError(
@@ -148,6 +260,15 @@ class AmericanCommunitySurvey(Source):
             )
         header, *rows = body
         records = [dict(zip(header, row)) for row in rows]
+        # Every estimate asked for carries its margin key. One the API did not return, or that
+        # the request limit left out, is missing: a margin of zero would claim the estimate has
+        # no sampling error, and the noise floor would then hold it still.
+        estimates = [str(c) for c in params.get("variables", DEFAULT_VARIABLES)]
+        margins = [m for m in (acs_margin_of(c) for c in estimates) if m is not None]
+        for record in records:
+            for margin in margins:
+                if record.get(margin) is None:
+                    record[margin] = None
         year = params.get("year", DEFAULT_YEAR)
         dataset = params.get("dataset", DEFAULT_DATASET)
         return Payload(

@@ -32,23 +32,36 @@ agrees with a county-relative rank in order but not in value. A zero-margin draw
 the published layer exactly and its replay the delivered answer. If any check fails no floor is
 reported, since the replays would be measuring something other than the input data.
 
-**The floor is a lower bound.** Only the SVI layer publishes margins of error. Expected annual loss
-is modelled from FEMA's National Risk Index and ships none; neither do the FEMA flood zones or the
-USGS elevation raster. Every draw holds those inputs at their published or modelled values, so the
-movement their own uncertainty would add is absent, and the true floor is at least this large. A
-run whose delivered analysis reads no layer with published margins has a floor of zero, reported as
-exactly that.
+**Other layers with margins** (:func:`perturb_estimates`). A staged layer that is not the SVI
+layer but carries estimate and margin pairs, such as American Community Survey estimates with
+their ``...M`` margins, is resampled in the same draw: each estimate from a normal distribution
+with the standard error its 90% margin implies, clipped at zero (and a percentage at 100), with
+negative publisher codes, missing values and missing margins left as published. Draws within one
+layer are independent per estimate: the covariance between an estimate and its subtotals, such as
+a count and the total it is part of, is not modelled, so the floor is an approximation. Every
+staged layer with a usable margin moves in every draw (:func:`floor_from_layers`), and the floor
+reports which; a layer whose margins are all missing, zero or a code has none
+(:func:`usable_margin_count`) and is left out.
+
+**The floor is a lower bound.** Only the layers it perturbs publish margins of error. Expected
+annual loss is modelled from FEMA's National Risk Index and ships none; neither do the FEMA flood
+zones or the USGS elevation raster. Every draw holds those inputs at their published or modelled
+values, so the movement their own uncertainty would add is absent, and the true floor is at least
+this large. A run whose delivered analysis reads no layer with published margins has no floor,
+and says so.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Sequence
+import re
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 
 from beacon.errors import BeaconError
 from beacon.measure.sensitivity import jaccard_shift
+from beacon.sources.census_acs import acs_margin_of
 
 #: ACS margins of error are published at 90% confidence; this converts a margin to a standard
 #: error under the normal approximation the Census Bureau documents for its own MOE methodology.
@@ -270,26 +283,72 @@ def floor_from_replays(
 
     With ``workers`` above one the draws are replayed that many at a time; ``replay`` must then be
     safe to call from several threads at once. Each draw is a pure function of its index, so the
-    result does not depend on the number of workers.
+    result does not depend on the number of workers. This is :func:`floor_from_layers` with the
+    SVI layer as the only layer.
     """
-    gate = check_published_index(layer)
-    zeroed = layer.copy()
-    for column in layer.columns:
-        if (column.startswith("M_") or column.startswith("MP_")) and f"E{column[1:]}" in layer:
-            zeroed[column] = np.where(layer[column].to_numpy(dtype=float) == _MISSING, layer[column], 0)
-    reproduced = perturb_svi_layer(zeroed, seed=seed, draw=0)
-    value_columns = [c for c in layer.columns if not (c.startswith("M_") or c.startswith("MP_"))]
-    layer_exact = reproduced[value_columns].equals(layer[value_columns])
-    baseline = replay(layer)
+    return floor_from_layers(
+        lambda layers: replay(layers["svi"]),
+        {"svi": layer},
+        delivered_top,
+        svi="svi",
+        draws=draws,
+        seed=seed,
+        workers=workers,
+    )
+
+
+def floor_from_layers(
+    replay: Callable[[dict[str, pd.DataFrame]], Sequence[str] | None],
+    layers: dict[str, pd.DataFrame],
+    delivered_top: Sequence[str],
+    *,
+    svi: str | None = None,
+    draws: int = 200,
+    seed: int = 0,
+    workers: int = 1,
+    labels: Mapping[str, Mapping[str, str]] | None = None,
+) -> dict[str, Any]:
+    """The noise floor with every staged layer that publishes margins resampled in each draw.
+
+    ``layers`` maps a layer's name to its frame, and ``svi`` names the one that is the CDC SVI
+    layer, if any: that one is drawn by :func:`perturb_svi_layer`, so its index chain follows, and
+    every other is drawn by :func:`perturb_estimates`. ``replay`` is given every layer, drawn, and
+    returns the delivered analysis's top-k set on them. ``labels`` optionally maps a layer's name
+    to the labels of its columns, which :func:`perturb_estimates` uses to find percentages whose
+    codes do not say so.
+
+    The validity gate is the single-layer one, applied to each layer: the SVI layer must reproduce
+    its published index, every layer's zero-margin draw must reproduce it exactly, and the replay
+    on the published layers must reproduce the delivered answer. ``layers_perturbed`` names every
+    layer that moved.
+    """
+    names = sorted(layers)
+    gate = check_published_index(layers[svi]) if svi is not None else {}
+    streams = {name: index for index, name in enumerate((n for n in names if n != svi), start=1)}
+
+    def drawn(name: str, frame: pd.DataFrame, draw: int) -> pd.DataFrame:
+        if name == svi:
+            return perturb_svi_layer(frame, seed=seed, draw=draw)
+        return perturb_estimates(
+            frame, seed=seed, draw=draw, stream=streams[name], labels=(labels or {}).get(name)
+        )
+
+    exact = {
+        name: _zero_margin_draw_is_exact(name == svi, layers[name], drawn, name) for name in names
+    }
+    baseline = replay(dict(layers))
     answer_exact = baseline is not None and set(baseline) == set(delivered_top)
-    if not (layer_exact and answer_exact):
+    if not (all(exact.values()) and answer_exact):
+        layer_exact = all(exact.values()) if len(names) > 1 else exact[names[0]]
+        missed = ", ".join(n for n in names if not exact[n])
+        failed = "" if layer_exact else f" (not reproduced: {missed})"
         raise ValidityGateError(
             "run floor not measured: a zero-margin draw must reproduce the published layer "
-            f"(exact: {layer_exact}) and the delivered answer (reproduced: {answer_exact})"
+            f"(exact: {layer_exact}){failed} and the delivered answer (reproduced: {answer_exact})"
         )
 
     def one(i: int) -> list[str] | None:
-        return replay(perturb_svi_layer(layer, seed=seed, draw=i))
+        return replay({name: drawn(name, layers[name], i) for name in names})
 
     if workers > 1:
         from concurrent.futures import ThreadPoolExecutor
@@ -321,8 +380,199 @@ def floor_from_replays(
         "seed": seed,
         "replay_failures": failures,
         "validity_gate": gate,
+        "layers_perturbed": names,
         "shifts": shifts.tolist(),
         "draw_top_k": tops,
         "is_lower_bound": True,
-        "lower_bound_reason": _LOWER_BOUND_REASON,
+        "lower_bound_reason": _lower_bound_reason(names, svi),
     }
+
+
+def _zero_margin_draw_is_exact(
+    is_svi: bool, layer: pd.DataFrame, drawn: Callable[..., pd.DataFrame], name: str
+) -> bool:
+    """Whether this layer, with every margin set to zero, comes back from a draw unchanged."""
+    zeroed = layer.copy()
+    if is_svi:
+        margins = [
+            c for c in layer.columns
+            if (c.startswith("M_") or c.startswith("MP_")) and f"E{c[1:]}" in layer
+        ]
+        for column in margins:
+            unpublished = layer[column].to_numpy(dtype=float) == _MISSING
+            zeroed[column] = np.where(unpublished, layer[column], 0)
+    else:
+        margins = [margin for _estimate, margin in estimate_margin_pairs(list(layer.columns))]
+        for column in margins:
+            numeric = pd.to_numeric(layer[column], errors="coerce")
+            published = numeric.isna() | (numeric < 0)
+            zero: Any = 0 if pd.api.types.is_numeric_dtype(layer[column]) else "0"
+            zeroed[column] = layer[column].where(published, zero)
+    values = [c for c in layer.columns if c not in margins]
+    return drawn(name, zeroed, 0)[values].equals(layer[values])
+
+
+def _lower_bound_reason(names: list[str], svi: str | None) -> str:
+    if names == [svi]:
+        return _LOWER_BOUND_REASON
+    return (
+        "This floor propagates only the margins of error published with the layers it perturbed: "
+        f"{', '.join(names)}. Expected annual loss is modelled and ships no margin of error, and "
+        "the FEMA flood zones and the USGS elevation raster ship none either, so none of their "
+        "contribution to the answer is reflected here. The true floor, if every input's "
+        "uncertainty could be propagated, is at least this large, never smaller."
+    )
+
+
+# --------------------------------------------------------------------------------------------
+# Any other staged layer that publishes estimates with margins.
+# --------------------------------------------------------------------------------------------
+
+
+def margin_of(column: str) -> str | None:
+    """The column holding an estimate column's margin, by the publisher's own naming.
+
+    ACS codes pair ``B01003_001E`` with ``B01003_001M`` and a percentage ``DP05_0001PE`` with
+    ``DP05_0001PM``; the SVI's naming pairs ``E_x`` with ``M_x`` and ``EP_x`` with ``MP_x``.
+    """
+    acs = acs_margin_of(column)
+    if acs is not None:
+        return acs
+    if column.startswith("EP_"):
+        return "MP_" + column[3:]
+    if column.startswith("E_"):
+        return "M_" + column[2:]
+    return None
+
+
+def estimate_margin_pairs(columns: Sequence[str]) -> list[tuple[str, str]]:
+    """Every (estimate, margin) column pair present in ``columns``, in a fixed order."""
+    present = set(columns)
+    return sorted(
+        (column, margin)
+        for column in present
+        if (margin := margin_of(column)) is not None and margin in present
+    )
+
+
+def _usable(estimate: np.ndarray, margin: np.ndarray) -> np.ndarray:
+    """Where a margin can move its estimate: a positive margin beside a valid estimate.
+
+    A valid estimate is a number that is not negative. Publishers mark a value they could not
+    estimate with a negative code (-666666666 in the ACS, -999 in the SVI), and mark a margin that
+    does not apply the same way, so a negative on either side is a code, never a value.
+    """
+    return ~np.isnan(estimate) & (estimate >= 0) & ~np.isnan(margin) & (margin > 0)
+
+
+def usable_margin_count(frame: pd.DataFrame) -> int:
+    """How many margins in ``frame`` can move an estimate when the layer is resampled.
+
+    Counts, over every (estimate, margin) column pair (:func:`estimate_margin_pairs`, which
+    covers ACS codes and the SVI's ``E_``/``M_`` and ``EP_``/``MP_`` pairs alike), each row where
+    the margin is a positive number beside a valid estimate. A margin that is missing, zero or a
+    negative code counts for nothing, and neither does one beside a missing or negative
+    estimate. A layer whose count is zero has nothing to resample.
+    """
+    total = 0
+    for estimate, margin in estimate_margin_pairs(list(frame.columns)):
+        e = pd.to_numeric(frame[estimate], errors="coerce").to_numpy(dtype=float)
+        m = pd.to_numeric(frame[margin], errors="coerce").to_numpy(dtype=float)
+        total += int(_usable(e, m).sum())
+    return total
+
+
+#: A column label that says its estimate is a percentage: the whole word, in any case.
+_PERCENT_WORD = re.compile(r"\b(?:percent|percentage)\b", re.IGNORECASE)
+
+
+def _is_percentage(code: str, labels: Mapping[str, str] | None) -> bool:
+    """Whether an estimate column holds a percentage, by its code or by its label.
+
+    The code says so with an ``EP_`` prefix (the SVI's naming) or a ``PE`` suffix (the ACS's).
+    A label says so when it holds the whole word "percent" or "percentage" in any case.
+    """
+    if code.startswith("EP_") or code.endswith("PE"):
+        return True
+    label = labels.get(code) if labels is not None else None
+    return isinstance(label, str) and _PERCENT_WORD.search(label) is not None
+
+
+def perturb_estimates(
+    layer: pd.DataFrame,
+    *,
+    seed: int,
+    draw: int,
+    stream: int = 0,
+    labels: Mapping[str, str] | None = None,
+) -> pd.DataFrame:
+    """One resampled copy of a staged layer that publishes estimates with 90% margins.
+
+    Each estimate is drawn from a normal distribution centred on it with standard error
+    ``margin / 1.645``, and clipped at zero, a percentage also at 100. A percentage is an estimate
+    whose code says so (an ``EP_`` prefix or a ``PE`` suffix) or, when ``labels`` maps column
+    names to their descriptions, whose label holds the whole word "percent" or "percentage" in
+    any case. A percentage whose code does not say so, with no label given, is clipped at zero
+    only, so a wide margin can carry it past 100. An estimate is left exactly
+    as published when it is missing, when it is negative (a publisher's code for a value it could
+    not estimate, such as the ACS's -666666666), or when its margin is missing, negative (a code
+    too, such as -555555555 for an estimate controlled to have no sampling error) or zero. So a
+    draw with every margin at zero returns the layer exactly. Whole-number estimates stay whole
+    numbers. Columns keep their type: an estimate the API delivered as text comes back as text,
+    to the places it was written to. Rows are drawn in the order of their tract identifier, so a
+    draw depends only on the seed, the draw index, the layer's stream and the data.
+
+    Draws within one layer are independent per estimate. The covariance between an estimate and
+    its subtotals, such as a count and the total it is part of, is not modelled, so a draw can
+    move a count and its total in ways no real sample would, and the floor is an approximation.
+    """
+    out = layer.copy()
+    order = _row_order(layer)
+    rng = np.random.default_rng((seed, draw, stream))
+    for estimate, margin in estimate_margin_pairs(list(layer.columns)):
+        e = pd.to_numeric(layer[estimate], errors="coerce").to_numpy(dtype=float)
+        m = pd.to_numeric(layer[margin], errors="coerce").to_numpy(dtype=float)
+        drawable = _usable(e, m)
+        sd = np.where(drawable, m / _MOE_TO_SE, 0.0)
+        noise = np.zeros(len(layer))
+        noise[order] = rng.normal(0.0, sd[order])
+        drawn = np.maximum(np.where(drawable, e, 0.0) + noise, 0.0)
+        if _is_percentage(estimate, labels):
+            drawn = np.minimum(drawn, 100.0)
+        valid = e[~np.isnan(e) & (e >= 0)]
+        if valid.size and np.all(valid == np.round(valid)):
+            drawn = np.round(drawn)
+        out[estimate] = _written_like(layer[estimate], drawn, drawable)
+    return out
+
+
+def _row_order(layer: pd.DataFrame) -> np.ndarray:
+    for key in ("GEOID", "GEO_ID", "FIPS"):
+        if key in layer:
+            return np.argsort(layer[key].astype(str).to_numpy(), kind="mergesort")
+    if all(part in layer for part in ("state", "county", "tract")):
+        joined = (
+            layer["state"].astype(str) + layer["county"].astype(str) + layer["tract"].astype(str)
+        )
+        return np.argsort(joined.to_numpy(), kind="mergesort")
+    return np.arange(len(layer))
+
+
+def _written_like(original: pd.Series, drawn: np.ndarray, drawable: np.ndarray) -> pd.Series:
+    """Drawn values where they were drawn and published ones elsewhere, in the column's type."""
+    if not drawable.any():
+        return original.copy()
+    if pd.api.types.is_numeric_dtype(original) and not pd.api.types.is_bool_dtype(original):
+        values = original.to_numpy(copy=True)
+        if np.issubdtype(values.dtype, np.integer):
+            values[drawable] = np.round(drawn[drawable]).astype(values.dtype)
+        else:
+            values = values.astype(float)
+            values[drawable] = drawn[drawable]
+        return pd.Series(values, index=original.index, name=original.name)
+    texts = original.astype(object).to_numpy(copy=True)
+    for i in np.flatnonzero(drawable):
+        written = str(texts[i])
+        places = len(written.partition(".")[2]) if "." in written else 0
+        texts[i] = f"{drawn[i]:.{places}f}"
+    return pd.Series(texts, index=original.index, name=original.name).astype(original.dtype)

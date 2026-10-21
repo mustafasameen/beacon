@@ -21,6 +21,7 @@ the wall-clock cost, so the run can be audited and its runtime understood.
 from __future__ import annotations
 
 import json
+import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 import requests
-from tenacity import Retrying, stop_after_attempt, wait_exponential
+from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
 
 from beacon.errors import AcquisitionError
 from beacon.manifest import Fetch, Manifest
@@ -47,6 +48,29 @@ def _describe_age(seconds: float | None) -> str:
 
 
 USER_AGENT = "beacon-geoagent/0.1 (research; https://github.com/mustafasameen/beacon)"
+
+
+def _body_head(response: Any) -> str:
+    """The start of an error response's body, worded for the failure record; empty if it has none.
+
+    ``requests`` words an HTTP failure from the status and the URL alone, so a service that says
+    in its body what was wrong with the request (an unknown variable, a bad geography) would
+    otherwise have that left out of the record.
+    """
+    head = str(getattr(response, "text", "") or "")[:200].replace("\n", " ").strip()
+    return f" (first 200 characters of the body: {head!r})" if head else ""
+
+#: A credential carried in a query string, as some services require: ``key=``, ``api_key=``,
+#: ``token=``. The failure text ``requests`` writes quotes the whole URL, query string included.
+_CREDENTIAL_IN_QUERY = re.compile(
+    r"(?i)([?&](?:key|api_?key|token|access_token|apikey)=)[^&\s'\")]+"
+)
+
+
+def without_credentials(text: str) -> str:
+    """``text`` with any credential in a quoted URL's query string replaced by ``[redacted]``."""
+    return _CREDENTIAL_IN_QUERY.sub(r"\1[redacted]", text)
+
 
 BodyType = Literal["json", "geojson", "raster", "text"]
 
@@ -187,7 +211,10 @@ class Source(ABC):
                 },
             )
             status = response.status_code
-            response.raise_for_status()
+            try:
+                response.raise_for_status()
+            except requests.HTTPError as exc:
+                raise requests.HTTPError(f"{exc}{_body_head(response)}", response=response) from exc
             return self._validate(response, expected)
 
         # Built fresh per call rather than a class-level @retry decorator, because max_attempts
@@ -199,12 +226,13 @@ class Source(ABC):
         retryer = Retrying(
             stop=stop_after_attempt(self.max_attempts),
             wait=wait_exponential(multiplier=1, max=self.max_backoff),
+            retry=retry_if_exception(self._worth_retrying),
             reraise=True,
         )
         try:
             body = retryer(_attempt)
         except Exception as exc:  # noqa: BLE001 - every failure mode is recorded
-            last_error = f"{type(exc).__name__}: {exc}"
+            last_error = without_credentials(f"{type(exc).__name__}: {exc}")
         else:
             payload = self.parse(body, **params)
             self._write_cache(payload, url, query)
@@ -262,6 +290,16 @@ class Source(ABC):
             )
         )
         return None
+
+    def _worth_retrying(self, exc: BaseException) -> bool:
+        """Whether asking again with the same request could succeed after this failure.
+
+        True for every failure here: a timeout, a reset connection and a busy service all clear
+        on their own. A source whose service rejects a request in a way that repeats until the
+        request itself changes, and that can change it, overrides this so the attempts are not
+        spent on an answer that cannot differ.
+        """
+        return True
 
     # -- validation --------------------------------------------------------------
 
