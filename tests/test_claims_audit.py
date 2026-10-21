@@ -724,3 +724,14 @@ def test_an_entry_missing_a_field_is_refused_with_its_name(tmp_path):
         FieldDictionary.from_mapping({
             "made_up_source": {"Col_A": {"definition": "d", "unit": "u", "quantity": "q"}},
         })
+
+
+def test_a_number_sweep_whose_answer_values_are_all_empty_is_not_called_stable(tmp_path):
+    rows = [{"weighting": w, "ok": True, "top_k": "(the answer)", "answer_value": ""}
+            for w in (0.2, 0.5, 0.8)]
+    run = _run(tmp_path, kind="number", value=7.0, sweep=rows)
+
+    result = audit_claim(run, _claim("robustness", "answer", "the count is stable"), DICTIONARY)
+
+    assert result.verdict == "undecidable"
+    assert "predates the recorded values" in result.reason

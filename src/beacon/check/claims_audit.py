@@ -426,6 +426,12 @@ def _stability(outputs: list[Any], described: str, measured: str):
             f"{described} with",
             {"configurations": 1},
         )
+    if measured == "answer_value" and all(output is None for output in outputs):
+        return (
+            "undecidable",
+            "this run predates the recorded values: no configuration recorded its number",
+            {"configurations": len(outputs)},
+        )
     distinct = _distinct(outputs)
     evidence: dict[str, Any] = {"configurations": len(outputs), "distinct_outputs": len(distinct)}
     if len(distinct) == 1:
