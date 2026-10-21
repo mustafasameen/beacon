@@ -14,7 +14,8 @@ else, because nothing it left behind is read.
 
 ``choices.csv`` has a row for every choice a delivered run recorded: the run's ids, the choice's
 name, kind and settlement, who answered it, how far it moved the priority set, its first-order
-and total Sobol shares, whether its movement cleared the noise floor, and how it was routed.
+and total Sobol shares, whether its movement cleared the noise floor, how it was routed, and
+``effects_source``, which says where those last values came from.
 
 Only delivered files are read, and each field comes from the file that records it:
 
@@ -22,24 +23,34 @@ Only delivered files are read, and each field comes from the file that records i
   the questions the batch answered by default. A run with several attempts takes the status of
   the last one and the sum of what they spent. ``batch_run.json`` stands in for a missing line.
 - ``manifest-<id>.json``: the choices, their kinds and settlements.
+- ``choice_effects.json``: for each choice, who answered it, its movement, shares, floor verdict
+  and route, as the run decided them. Read first (see below).
 - ``answer.json``: the answer kind. ``noise_floor.json``: the floor, its standard error and the
   reason when it could not be measured. ``sweep.csv``: the configurations.
-- ``report.md``: only its table of choices, for the floor verdict.
+- ``report.md``: only its table of choices, for the floor verdict of an older run.
 - ``transcript.jsonl``: only the model name in its first line, and only when neither the log nor
   ``batch_run.json`` names the model. The conversation below the header is never opened.
 
-A choice's movement and Sobol shares are taken from the manifest when it holds them. The
+``effects_source`` is ``choice_effects.json`` for a choice that file holds, and ``recomputed``
+for one it does not, which is every choice of a run written before the file existed. A choice
+taken from the file takes everything from it: ``movement``, ``sobol_first_order`` and
+``sobol_total`` are its ``movement``, ``first_order`` and ``total``, ``answered_by`` is
+``human`` for a person or the label of the automatic answerer (``batch-default``), and
+``floor_verdict`` is ``above``, ``inside``, ``no floor``, ``not measured`` or ``not varied``.
+``route`` is the gate's, ``settle``, ``span`` or ``ask``. A value the file holds as null is an
+empty cell, and is not filled in from anywhere else.
+
+A recomputed choice takes its movement and Sobol shares from the manifest when it holds them. The
 agent's runs do not write them there, so they are then computed from ``sweep.csv`` as the run
 computed them from its sweep: the configurations that ran are decomposed with the same
-functions, which are exact over the product they cover.
-
-``answered_by`` is the label the batch recorded for the question (``batch-default``), or
-``human`` when the manifest says a person settled the choice, and empty when nothing says. The
-floor verdict is the report's: ``above``, ``at the floor``, ``below``, ``no floor``, ``not
-measured`` or ``not varied``. ``route`` is filled only with ``ask``, for a choice the routing
-gate put to a question after the analysis: the batch log records those, and records no other
-route, so ``settle`` and ``span`` are left empty rather than worked out again. A cell whose
-source is missing or unreadable is empty. Nothing is filled in from anywhere else.
+functions, which are exact over the product they cover. ``answered_by`` is the label the batch
+recorded for the question (``batch-default``), or ``human`` when the manifest says a person
+settled the choice, and empty when nothing says. The floor verdict is the report's: ``above``,
+``at the floor``, ``below``, ``no floor``, ``not measured`` or ``not varied``, where the file's
+``inside`` stands for ``at the floor`` and ``below``. ``route`` is filled only with ``ask``, for a
+choice the routing gate put to a question after the analysis: the batch log records those, and
+records no other route, so ``settle`` and ``span`` are left empty rather than worked out again.
+A cell whose source is missing or unreadable is empty. Nothing is filled in from anywhere else.
 """
 
 from __future__ import annotations
@@ -75,8 +86,12 @@ RUN_COLUMNS = [
 
 CHOICE_COLUMNS = [
     "request", "model", "replicate", "run_dir", "name", "kind", "settled_by", "answered_by",
-    "movement", "sobol_first_order", "sobol_total", "floor_verdict", "route",
+    "movement", "sobol_first_order", "sobol_total", "floor_verdict", "route", "effects_source",
 ]
+
+#: What the run wrote about each of its choices, and the two values ``effects_source`` takes.
+EFFECTS_NAME = "choice_effects.json"
+RECOMPUTED = "recomputed"
 
 #: The log's token totals and the column each one fills.
 TOKEN_COLUMNS = {
@@ -93,6 +108,13 @@ EFFECT_FIELDS = {
     "movement": "movement",
     "first_order": "sobol_first_order",
     "total_effect": "sobol_total",
+}
+
+#: What an entry of ``choice_effects.json`` calls each effect, and the column it fills.
+FILE_EFFECT_FIELDS = {
+    "movement": "movement",
+    "first_order": "sobol_first_order",
+    "total": "sobol_total",
 }
 
 #: Columns of ``sweep.csv`` that are not recorded choices.
@@ -214,6 +236,18 @@ def read_manifest(run_dir: Path) -> dict[str, Any] | None:
             found.append((bool(manifest.get("delivered")), text(manifest.get("started_at")),
                           manifest))
     return max(found, key=lambda item: item[:2])[2] if found else None
+
+
+def read_choice_effects(path: Path) -> dict[str, dict[str, Any]]:
+    """A run's ``choice_effects.json`` by choice name; empty when it is missing or unusable."""
+    entries = read_json(path)
+    if not isinstance(entries, list):
+        return {}
+    return {
+        text(entry.get("name")): entry
+        for entry in entries
+        if isinstance(entry, dict) and text(entry.get("name"))
+    }
 
 
 def read_sweep(path: Path) -> tuple[list[str], list[dict[str, str]]] | None:
@@ -414,25 +448,40 @@ def collect_run(
     if not recorded:
         return row, []
 
+    written = read_choice_effects(run_dir / EFFECTS_NAME)
+    older = [c for c in recorded if text(c.get("name")) not in written]
     computed: dict[str, dict[str, float | None]] = {}
     if sweep is not None and any(
-        number(choice.get(field)) is None for choice in recorded for field in EFFECT_FIELDS
+        number(choice.get(field)) is None for choice in older for field in EFFECT_FIELDS
     ):
         try:
             computed = sweep_effects(*sweep)
         except Exception:  # noqa: BLE001 -- a sweep that cannot be decomposed leaves cells empty
             computed = {}
     answered_by, after_analysis = question_facts(attempts, done)
-    verdicts = floor_verdicts(run_dir / "report.md")
+    verdicts = floor_verdicts(run_dir / "report.md") if older else {}
 
     rows = []
     for choice in recorded:
         name = text(choice.get("name"))
         settled_by = text(choice.get("settled_by"))
-        effect = {
-            column: first_recorded(choice.get(field), computed.get(name, {}).get(field))
-            for field, column in EFFECT_FIELDS.items()
-        }
+        entry = written.get(name)
+        if entry is not None:
+            # What the run decided, as it wrote it down. A null stays empty: it says the movement
+            # was not measured or the choice was not varied, and a recomputation would not agree.
+            effect = {
+                column: number(entry.get(field)) for field, column in FILE_EFFECT_FIELDS.items()
+            }
+            who, verdict, route = (entry.get(k) for k in ("answered_by", "floor_verdict", "route"))
+            source = EFFECTS_NAME
+        else:
+            effect = {
+                column: first_recorded(choice.get(field), computed.get(name, {}).get(field))
+                for field, column in EFFECT_FIELDS.items()
+            }
+            who = answered_by.get(name) or ("human" if settled_by == "human" else "")
+            verdict, route = verdicts.get(name, ""), "ask" if name in after_analysis else ""
+            source = RECOMPUTED
         rows.append({
             "request": row["request"],
             "model": row["model"],
@@ -441,10 +490,11 @@ def collect_run(
             "name": name,
             "kind": text(choice.get("kind")),
             "settled_by": settled_by,
-            "answered_by": answered_by.get(name) or ("human" if settled_by == "human" else ""),
+            "answered_by": text(who),
             **effect,
-            "floor_verdict": verdicts.get(name, ""),
-            "route": "ask" if name in after_analysis else "",
+            "floor_verdict": text(verdict),
+            "route": text(route),
+            "effects_source": source,
         })
     return row, rows
 

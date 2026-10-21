@@ -387,6 +387,27 @@ def test_ask_person_records_a_batch_answer_as_a_default_never_as_a_person():
     assert any("answered by batch-default" in n for n in manifest.notes)
 
 
+def test_ask_person_records_who_answered_a_choice_and_leaves_a_persons_answer_unlabelled():
+    asked = {
+        "name": "weighting", "question": QUESTION, "options": [0.5, 0.2], "recommended": 0.5,
+        "gap_kind": "value_laden",
+    }
+    automatic = Manifest(prompt="rank made-up units")
+    make_ask_person_tool(automatic, answerer=batch.BatchAnswerer(say=lambda _s: None)).handler(
+        dict(asked)
+    )
+    person = Manifest(prompt="rank made-up units")
+    make_ask_person_tool(person, answerer=lambda _payload: 0.2).handler(dict(asked))
+    nobody = Manifest(prompt="rank made-up units")
+    make_ask_person_tool(nobody).handler(dict(asked))
+
+    assert automatic.choices[0].answered_by == "batch-default"
+    assert (person.choices[0].settled_by, person.choices[0].answered_by) == (
+        Settlement.HUMAN, "")
+    assert (nobody.choices[0].settled_by, nobody.choices[0].answered_by) == (
+        Settlement.DEFAULT, "")
+
+
 def test_a_run_records_the_batch_answer_in_its_manifest_and_its_result(tmp_path, keys):
     result = batch.run_one(
         _spec(tmp_path / "run"), client_factory=lambda _route: _scripted_client()
@@ -401,6 +422,7 @@ def test_a_run_records_the_batch_answer_in_its_manifest_and_its_result(tmp_path,
     recorded = json.loads(manifest_path.read_text())
     weighting = next(c for c in recorded["choices"] if c["name"] == "weighting")
     assert weighting["settled_by"] == "default"
+    assert weighting["answered_by"] == "batch-default"
     assert any("answered by batch-default" in n for n in recorded["notes"])
 
 
@@ -509,6 +531,51 @@ def test_a_run_reports_its_fetches_and_post_run_questions(tmp_path, keys):
     (manifest_path,) = (tmp_path / "run").glob("manifest-*.json")
     notes = json.loads(manifest_path.read_text())["notes"]
     assert any("post-run question about 'weighting'" in n for n in notes)
+
+
+def _records_a_value_choice_and_never_asks() -> FakeClient:
+    """An agent that records a value-laden choice itself, so only the routing gate raises it."""
+    return FakeClient([
+        _used(message(stop_reason="tool_use", content=[
+            tool_use_block("d1", "declare_open_questions", {"has_open_questions": False}),
+            tool_use_block("c1", "record_choice", {
+                "name": "weighting", "taken": 0.5, "alternatives": [0.2], "kind": "value",
+                "question": QUESTION, "rationale": "what the two inputs are worth"}),
+            tool_use_block("r1", "run_code", {"code": CODE}),
+        ]), 2000, 200),
+        _used(message(stop_reason="end_turn", content=[text_block("done")]), 100, 10),
+    ])
+
+
+def test_the_choice_effects_file_holds_a_question_asked_only_after_the_analysis(tmp_path, keys):
+    """The batch settles the gate's question before the outputs are written, so the file the run
+    leaves already says the batch answered it; nothing is rewritten afterwards."""
+    run_dir = tmp_path / "run"
+
+    result = batch.run_one(
+        _spec(run_dir), client_factory=lambda _route: _records_a_value_choice_and_never_asks()
+    )
+
+    assert result["status"] == "ok"
+    assert [(q["stage"], q["name"]) for q in result["questions"]] == [("post_run", "weighting")]
+    (entry,) = json.loads((run_dir / "choice_effects.json").read_text())
+    assert (entry["name"], entry["kind"], entry["settled_by"]) == ("weighting", "value", "default")
+    assert (entry["answered_by"], entry["route"]) == ("batch-default", "ask")
+    (manifest_path,) = run_dir.glob("manifest-*.json")
+    recorded = json.loads(manifest_path.read_text())["choices"][0]
+    assert recorded["answered_by"] == "batch-default"
+
+
+def test_the_choice_effects_file_holds_a_question_asked_during_the_analysis(tmp_path, keys):
+    run_dir = tmp_path / "run"
+
+    batch.run_one(_spec(run_dir), client_factory=lambda _route: _scripted_client())
+
+    (entry,) = json.loads((run_dir / "choice_effects.json").read_text())
+    assert (entry["name"], entry["settled_by"], entry["answered_by"]) == (
+        "weighting", "default", "batch-default")
+    assert entry["route"] == "ask" and entry["floor_verdict"] == "no floor"
+    assert entry["floor"] is None and entry["floor_standard_error"] is None
 
 
 def test_the_dev_extras_carry_what_the_tests_import():

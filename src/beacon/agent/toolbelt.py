@@ -766,6 +766,7 @@ def make_ask_person_tool(
                     f"ask_person: a person answered {said!r}, which is not one of the options "
                     f"offered, so it could not be used as a value. {taken!r} stands for now."
                 )
+        chose_for_nobody = bool(automatic) and resolved is not None
         # What a recorded value choice held before the person's options replace it, so the
         # record keeps both.
         before = (
@@ -796,9 +797,9 @@ def make_ask_person_tool(
                 # "asked_how_should_earthquake_risk_be" -- to describe a decision a person made.
                 question=question,
                 said=said,
+                answered_by=automatic if chose_for_nobody else "",
             )
         )
-        chose_for_nobody = bool(automatic) and resolved is not None
         if settled_by is Settlement.HUMAN:
             how = "a person chose this"
         elif chose_for_nobody:

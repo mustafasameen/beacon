@@ -57,10 +57,16 @@ FORBIDDEN = {
     "workspace/run-state.json": '{"messages": ["LEAK-RUN-STATE"]}',
     "workspace/choices.json": '{"weighting": "LEAK-WORKSPACE-CHOICES"}',
     "workspace/result.csv": "unit,score\nLEAK-WORKSPACE-RESULT,1\n",
+    "choice_effects.json": json.dumps([{
+        "name": "weighting", "kind": "value", "settled_by": "default",
+        "answered_by": "LEAK-CHOICE-EFFECTS", "movement": 0.3, "first_order": 0.2, "total": 0.4,
+        "floor": 0.1, "floor_standard_error": 0.01, "floor_verdict": "above", "route": "ask",
+    }]),
 }
 LEAKS = [re.search(r"LEAK-[A-Z-]+", text).group(0) for text in FORBIDDEN.values()] + [
     "LEAK-BATCH-RUN", "LEAK-BATCH-SPEC", "LEAK-BATCH-LOG", "LEAK-MANIFEST-NOTE",
     "LEAK-RATIONALE", "LEAK-REVIEW-SECTION", "LEAK-AGENT-ACCOUNT", "LEAK-WORKSPACE-MAP",
+    "LEAK-ANSWERED-BY",
 ]
 
 ALLOWED_NAMES = {"report.md", "ranking.csv", "answer.json", "choices.json"}
@@ -91,6 +97,7 @@ def _manifest(path: Path, question: str = "How much should need count?") -> None
         stage="analysis", name="weighting", taken=0.5, alternatives=[0.2, 0.8],
         kind=ChoiceKind.VALUE, settled_by=Settlement.DEFAULT,
         rationale="LEAK-RATIONALE", question=question, said="LEAK-RATIONALE said",
+        answered_by="LEAK-ANSWERED-BY",
     ))
     manifest.record_choice(Choice(
         stage="analysis", name="join", taken="centroid", alternatives=["overlap", "nearest"],
@@ -112,6 +119,7 @@ def make_run(
     ranking: str = "unit,score\na,0.9\nb,0.5\nc,0.1\n",
     answer: dict | None = None,
     maps: tuple[str, ...] = ("priority_map.png",),
+    figures: dict[str, bytes] | None = None,
     question: str = "How much should need count?",
     manifest: bool = True,
     spec: bool = True,
@@ -130,6 +138,9 @@ def make_run(
     for name in maps:
         (run / name).write_bytes(PNG_HEAD + name.encode())
     (run / "workspace" / "agent_figure.png").write_bytes(PNG_HEAD + b"LEAK-WORKSPACE-MAP")
+    for name, data in (figures or {}).items():
+        (run / "agent_figures").mkdir(exist_ok=True)
+        (run / "agent_figures" / name).write_bytes(data)
     if manifest:
         _manifest(run, question)
     if status is not None:
@@ -211,6 +222,21 @@ def test_nothing_forbidden_reaches_a_packet(tmp_path, batch):
         assert forbidden not in names, forbidden
     assert not list(dest.rglob("manifest-*"))
     assert not list(dest.rglob("sweep.csv"))
+
+
+def test_the_choice_effects_file_is_never_copied_and_no_route_reaches_a_packet(tmp_path, batch):
+    """The file says how each choice was routed, and an expert labels without knowing."""
+    dest, _key, _ = build(tmp_path, batch)
+
+    assert not list(dest.rglob("choice_effects*"))
+    text = everything_in(dest)
+    assert "LEAK-CHOICE-EFFECTS" not in text
+    assert '"route"' not in text and "floor_verdict" not in text
+    for folder in dest.iterdir():
+        if folder.is_dir():
+            choices = json.loads((folder / "choices.json").read_text())
+            assert all(set(c) <= {"name", "kind", "taken", "alternatives", "question"}
+                       for c in choices)
 
 
 def test_a_stray_file_in_a_run_is_not_copied(tmp_path):
@@ -364,6 +390,165 @@ def test_a_map_that_holds_the_model_name_is_left_out_and_listed(tmp_path):
 
     assert {p.name for p in folder.glob("*.png")} == {"priority_map.png"}
     assert sorted(entry["maps_left_out"]) == ["orchid-7_map.png", "titled.png"]
+
+
+# -- the agent's figures ---------------------------------------------------------------------
+
+
+def _packet(tmp_path, out):
+    dest, key, _ = build(tmp_path, out)
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    return folder, json.loads(key.read_text())["packets"][folder.name]
+
+
+def test_the_agents_figures_are_copied_into_a_folder_of_the_packet_under_their_names(tmp_path):
+    out = tmp_path / "runs"
+    figures = {
+        "risk_map.png": PNG_HEAD + b"risk", "bars.jpg": b"\xff\xd8bars",
+        "line.jpeg": b"\xff\xd8line", "outline.svg": b"<svg>outline</svg>",
+        "report.pdf": b"%PDF-1.4 made up",
+    }
+    make_run(out, "flood-made-up", ORCHID, maps=(), figures=figures)
+
+    folder, entry = _packet(tmp_path, out)
+
+    assert sorted(p.name for p in (folder / "agent_figures").iterdir()) == sorted(figures)
+    for name, data in figures.items():
+        assert (folder / "agent_figures" / name).read_bytes() == data
+    assert sorted(f for f in entry["files"] if f.startswith("agent_figures/")) == sorted(
+        f"agent_figures/{name}" for name in figures)
+    assert entry["agent_figures_left_out"] == []
+    assert not list(folder.glob("*.png")), "they are not maps"
+
+
+def test_a_run_without_agent_figures_gets_no_folder_for_them(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID)
+
+    folder, entry = _packet(tmp_path, out)
+
+    assert not (folder / "agent_figures").exists()
+    assert entry["agent_figures_left_out"] == []
+
+
+def test_only_image_files_directly_in_the_folder_are_copied_and_no_link_is_followed(tmp_path):
+    out = tmp_path / "runs"
+    run = make_run(out, "flood-made-up", ORCHID, maps=(), figures={"kept.png": PNG_HEAD + b"kept"})
+    folder = run / "agent_figures"
+    (folder / "notes.txt").write_text("LEAK-FIGURE-NOTES")
+    (folder / "table.csv").write_text("LEAK-FIGURE-TABLE,1\n")
+    (folder / "nested").mkdir()
+    (folder / "nested" / "deeper.png").write_bytes(PNG_HEAD + b"LEAK-FIGURE-NESTED")
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(PNG_HEAD + b"LEAK-FIGURE-OUTSIDE")
+    (folder / "linked.png").symlink_to(outside)
+
+    dest, _key, _ = build(tmp_path, out)
+
+    assert sorted(p.name for p in dest.rglob("*.png")) == ["kept.png"]
+    text = everything_in(dest)
+    for marker in ("LEAK-FIGURE-NOTES", "LEAK-FIGURE-TABLE", "LEAK-FIGURE-NESTED",
+                   "LEAK-FIGURE-OUTSIDE", "notes.txt", "linked.png"):
+        assert marker not in text, marker
+
+
+def test_a_folder_that_is_a_link_out_of_the_run_is_not_followed(tmp_path):
+    out = tmp_path / "runs"
+    run = make_run(out, "flood-made-up", ORCHID, maps=())
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "stolen.png").write_bytes(PNG_HEAD + b"LEAK-FIGURE-ELSEWHERE")
+    (run / "agent_figures").symlink_to(elsewhere, target_is_directory=True)
+
+    dest, _key, _ = build(tmp_path, out)
+
+    assert "LEAK-FIGURE-ELSEWHERE" not in everything_in(dest)
+    assert "stolen.png" not in everything_in(dest)
+
+
+def test_a_figure_that_holds_the_model_name_is_left_out_and_listed_as_a_map_is(tmp_path):
+    out = tmp_path / "runs"
+    figures = {
+        "kept.png": PNG_HEAD + b"plain",
+        "titled.png": PNG_HEAD + b"tEXtTitle\x00chart by orchid-7 for the report",
+        "orchid-7_chart.png": PNG_HEAD + b"plain",
+        "vector.svg": b"<svg><title>Made by ORCHID 7</title></svg>",
+        "ORCHID_7.pdf": b"%PDF plain",
+    }
+    run = make_run(out, "flood-made-up", ORCHID, maps=("priority_map.png",), figures=figures)
+    (run / "titled.png").write_bytes(PNG_HEAD + b"tEXtTitle\x00map by orchid-7 for the report")
+    dest, key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    entry = json.loads(key.read_text())["packets"][folder.name]
+
+    assert [p.name for p in (folder / "agent_figures").iterdir()] == ["kept.png"]
+    assert sorted(entry["agent_figures_left_out"]) == [
+        "ORCHID_7.pdf", "orchid-7_chart.png", "titled.png", "vector.svg"]
+    assert entry["maps_left_out"] == ["titled.png"], "the map list is its own"
+    assert [p.name for p in folder.glob("*.png")] == ["priority_map.png"]
+    assert "orchid" not in everything_in(dest).lower()
+
+
+def test_the_figures_of_a_run_are_judged_against_its_own_model_only(tmp_path):
+    out = tmp_path / "runs"
+    figure = {"chart.png": PNG_HEAD + b"made by orchid-7"}
+    make_run(out, "flood-made-up", ORCHID, maps=(), figures=figure)
+    make_run(out, "flood-made-up", PINE, maps=(), figures=figure)
+    dest, key, _ = build(tmp_path, out)
+
+    entries = json.loads(key.read_text())["packets"]
+    by_model = {e["model"]: e for e in entries.values()}
+
+    assert by_model[ORCHID]["agent_figures_left_out"] == ["chart.png"]
+    assert by_model[PINE]["agent_figures_left_out"] == []
+    assert len(list(dest.rglob("chart.png"))) == 1
+
+
+def test_agent_figures_from_runs_the_batch_runner_wrote_reach_the_packets_as_delivered(
+    tmp_path, monkeypatch
+):
+    """The figure is drawn from a choice, so one written under the sweep's last configuration
+    would differ from the delivered one; both ways of running the sweep give the delivered."""
+    from tests import test_run_batch as runner
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-made-up-key-0001")
+
+    def drawing_client():
+        code = runner.CODE + (
+            "open('map.png', 'wb').write(b'\\x89PNG' + ('weight=%s' % w).encode())\n"
+        )
+        return runner.FakeClient([
+            runner._used(runner.message(stop_reason="tool_use", content=[runner.tool_use_block(
+                "d1", "declare_open_questions", {"has_open_questions": False})]), 1000, 100),
+            runner._used(runner.message(stop_reason="tool_use", content=[runner.tool_use_block(
+                "c1", "record_choice", {
+                    "name": "weighting", "taken": 0.5, "alternatives": [0.2],
+                    "kind": "technical", "rationale": "how the inputs are balanced"})]), 900, 90),
+            runner._used(runner.message(stop_reason="tool_use", content=[
+                runner.tool_use_block("r1", "run_code", {"code": code})]), 1500, 300),
+            runner._used(runner.message(stop_reason="end_turn", content=[
+                runner.text_block("done")]), 1600, 40),
+        ])
+
+    def execute(spec, _timeout):
+        return runner.batch.run_one(spec, client_factory=lambda _route: drawing_client())
+
+    for workers in ("1", "2"):
+        monkeypatch.setenv("BEACON_SWEEP_WORKERS", workers)
+        out = tmp_path / f"runs-{workers}"
+        runner.batch.run_batch(
+            [runner.REQUEST], [ORCHID], out=out, max_steps=8, top_k=2,
+            measure_noise_floor=False, execute=execute, say=lambda _line: None,
+        )
+        (run,) = out.glob("*/*/rep1")
+        assert (run / "agent_figures" / "map.png").read_bytes() == b"\x89PNGweight=0.5"
+        assert not (run / "priority_map.png").exists()
+
+        dest = tmp_path / f"packets-{workers}"
+        packets.build_packets(out, [runner.REQUEST], dest, tmp_path / f"key-{workers}.json")
+        (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+        assert (folder / "agent_figures" / "map.png").read_bytes() == b"\x89PNGweight=0.5"
 
 
 # -- the ranking or the answer ---------------------------------------------------------------
@@ -759,6 +944,8 @@ def test_packets_from_a_run_written_by_the_batch_runner(tmp_path, monkeypatch):
     assert "## What the agent did" not in report and "## Reliability review" not in report
     assert "HOLD FOR EXPERT REVIEW" not in text
     assert "claude-test" not in text and "anthropic" not in text
+    assert (run / "choice_effects.json").exists(), "the run wrote the file the packet leaves out"
+    assert "choice_effects" not in text and "floor_verdict" not in text
     assert json.loads(key.read_text())["packets"][folder.name]["model"].endswith("claude-test")
     assert [c["name"] for c in json.loads((folder / "choices.json").read_text())] == [
         "weighting"

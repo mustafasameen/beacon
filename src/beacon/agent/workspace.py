@@ -1156,6 +1156,39 @@ class StagedLayer:
         }
 
 
+#: The file types a figure the analysis draws is saved as, matched without regard to case.
+FIGURE_SUFFIXES = (".png", ".jpg", ".jpeg", ".svg", ".pdf")
+
+
+def figure_files(directory: str | Path) -> list[Path]:
+    """The image files the analysis saved at the top of a workspace directory, by name.
+
+    Only the top level is looked at, which is where code run in this directory saves a file it is
+    given a bare name for. A staged layer, as the directory's ``layers.json`` lists them, is never
+    a figure whatever its suffix, and a link is never followed: what is returned is a file that
+    is really there. Read from the directory alone, so it needs no :class:`Workspace` around it.
+    """
+    directory = Path(directory)
+    if not directory.is_dir():
+        return []
+    staged: set[Path] = set()
+    try:
+        index = json.loads((directory / "layers.json").read_text())
+    except (OSError, ValueError):
+        index = {}
+    for entry in index.values() if isinstance(index, dict) else ():
+        recorded = Path(entry.get("path", "")) if isinstance(entry, dict) else Path("")
+        staged.add((recorded if recorded.is_absolute() else directory / recorded).resolve())
+    return sorted(
+        path
+        for path in directory.iterdir()
+        if path.suffix.lower() in FIGURE_SUFFIXES
+        and path.is_file()
+        and not path.is_symlink()
+        and path.resolve() not in staged
+    )
+
+
 class Workspace:
     """The sandbox working directory, and everything staged into or read out of it.
 

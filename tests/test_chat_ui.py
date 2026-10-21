@@ -180,6 +180,45 @@ def test_every_figure_the_run_produced_is_attached(monkeypatch, tmp_path):
     }, f"a figure was dropped: {attached}"
 
 
+def _attached_names(monkeypatch, written, delivered=None):
+    from beacon.ui import chat
+
+    class _Img:
+        def __init__(self, name, path, display):
+            self.name = name
+
+    monkeypatch.setattr(chat.cl, "Image", _Img)
+    monkeypatch.setattr(chat.cl, "File", lambda name, path, mime: None)
+    return [e.name for e in chat._attach_outputs(written, delivered) if isinstance(e, _Img)]
+
+
+def test_a_figure_already_handed_over_is_not_attached_again_from_its_copy(monkeypatch, tmp_path):
+    """The agent's figures are shown with the answer, from where it saved them. The run keeps
+    copies in its own folder, and those arrive under the same names in the second message."""
+    delivered = {str(tmp_path / "risk_map.png"), str(tmp_path / "capacity.png")}
+    written = {
+        "map": tmp_path / "agent_figures" / "risk_map.png",
+        "figure 2": tmp_path / "agent_figures" / "capacity.png",
+        "figure 3": tmp_path / "agent_figures" / "late.png",
+        "frequency_map": tmp_path / "selection_frequency_map.png",
+    }
+
+    attached = _attached_names(monkeypatch, written, delivered)
+
+    assert attached == ["late.png", "selection_frequency_map.png"]
+
+
+def test_the_image_types_the_window_can_show_are_attached_and_a_pdf_is_not(monkeypatch, tmp_path):
+    written = {
+        "map": tmp_path / "agent_figures" / "plot.jpg",
+        "figure 2": tmp_path / "agent_figures" / "outline.svg",
+        "figure 3": tmp_path / "agent_figures" / "vector.pdf",
+        "figure 4": tmp_path / "agent_figures" / "photo.jpeg",
+    }
+
+    assert _attached_names(monkeypatch, written) == ["plot.jpg", "outline.svg", "photo.jpeg"]
+
+
 def test_the_named_primary_figure_is_attached_first():
     """The agent's lead figure should not be reordered behind the sweep diagnostic."""
     from beacon.ui import chat

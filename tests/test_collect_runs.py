@@ -327,6 +327,7 @@ def test_each_choice_joins_its_settlement_its_answerer_its_effect_its_verdict_an
     assert [name for name, row in by_name.items() if row["route"]] == ["population_weight"]
     assert weight["route"] == "ask", "the gate put it to a question after the analysis"
     assert by_name["buffer_distance"]["route"] == "", "no route is recorded for the others"
+    assert {row["effects_source"] for row in rows} == {"recomputed"}, "no choice_effects.json"
 
 
 def test_the_floor_verdict_is_read_from_the_choices_table_and_only_from_there(tmp_path):
@@ -382,11 +383,156 @@ def test_a_batch_run_with_the_fake_client_is_collected_from_the_files_the_runner
         "weighting", "value", "default")
     assert (choice["answered_by"], choice["route"]) == ("batch-default", "ask")
     assert choice["floor_verdict"] == "no floor"
+    assert choice["effects_source"] == "choice_effects.json", "the run wrote the file"
     # Two sets of two units that share one: the movement the report prints as 0.667.
     assert choice["movement"] == pytest.approx(2 / 3)
     assert choice["sobol_first_order"] == pytest.approx(1.0)
     assert choice["sobol_total"] == pytest.approx(1.0)
     assert "| weighting | 0.5 | 0.667 | 1.000 | no floor |" in (run_dir / "report.md").read_text()
+
+
+# -- choice_effects.json ---------------------------------------------------------------------
+
+
+def _effects_entry(name, **values) -> dict:
+    entry = {
+        "name": name, "kind": "technical", "settled_by": "default", "answered_by": None,
+        "movement": None, "first_order": None, "total": None, "floor": 0.18,
+        "floor_standard_error": 0.012, "floor_verdict": "not measured", "route": "settle",
+    }
+    return entry | values
+
+
+def _write_effects(run_dir: Path, entries) -> None:
+    (run_dir / "choice_effects.json").write_text(json.dumps(entries))
+
+
+def test_a_choice_the_run_wrote_down_is_read_from_that_file_and_nothing_is_recomputed(tmp_path):
+    out = tmp_path / "batch"
+    choices = [
+        _choice("buffer_distance", ChoiceKind.TECHNICAL, Settlement.MEASUREMENT),
+        _choice("population_weight", ChoiceKind.VALUE, Settlement.DEFAULT),
+        _choice("aggregation_level", ChoiceKind.VALUE, Settlement.HUMAN),
+        _choice("tie_rule", ChoiceKind.TECHNICAL, Settlement.DEFAULT),
+        _choice("crs_projection", ChoiceKind.RULE, Settlement.RULE),
+    ]
+    # A sweep, a report and a log that all disagree with the file, to show none of them is used.
+    sweep = (
+        ["buffer_distance", "population_weight", "aggregation_level", "tie_rule", "crs_projection",
+         "ok", "top_k"],
+        [[1, 0.5, "tract", "x", "p", True, "a|b"], [2, 0.2, "county", "y", "q", True, "c|d"]],
+    )
+    report = _report_text([(name, "1", "0.900", "0.900", "no") for name in (
+        "buffer_distance", "population_weight", "aggregation_level", "tie_rule", "crs_projection")])
+    run_dir = _write_run(out, "drought-made-up", MODEL, 1, choices=choices, sweep=sweep,
+                         report=report)
+    _write_effects(run_dir, [
+        _effects_entry("buffer_distance", movement=0.31, first_order=0.12, total=0.4,
+                       floor_verdict="above", route="span"),
+        _effects_entry("population_weight", kind="value", answered_by="batch-default",
+                       movement=0.05, first_order=0.01, total=0.02, floor_verdict="inside",
+                       route="ask"),
+        _effects_entry("aggregation_level", kind="value", answered_by="human",
+                       floor_verdict="not measured", route="settle"),
+        _effects_entry("tie_rule", floor_verdict="not varied", route="ask"),
+        _effects_entry("crs_projection", kind="rule", movement=0.0, first_order=0.0, total=0.0,
+                       floor_verdict="no floor", route="settle"),
+    ])
+    _log(out, "drought-made-up", MODEL, 1, questions=[_question("tie_rule", "post_run")])
+
+    _, rows = collect.collect(out)
+    by_name = _by_name(rows)
+
+    assert {row["effects_source"] for row in rows} == {"choice_effects.json"}
+    assert [(r["movement"], r["sobol_first_order"], r["sobol_total"]) for r in rows] == [
+        (0.31, 0.12, 0.4), (0.05, 0.01, 0.02), (None, None, None), (None, None, None),
+        (0.0, 0.0, 0.0),
+    ]
+    assert [r["floor_verdict"] for r in rows] == [
+        "above", "inside", "not measured", "not varied", "no floor"]
+    assert [r["route"] for r in rows] == ["span", "ask", "settle", "ask", "settle"]
+    assert [r["answered_by"] for r in rows] == ["", "batch-default", "human", "", ""]
+    assert by_name["tie_rule"]["answered_by"] == "", "the log's question does not fill the file's"
+    assert (by_name["tie_rule"]["kind"], by_name["tie_rule"]["settled_by"]) == (
+        "technical", "default"), "the kind and the settlement are still the manifest's"
+
+
+def test_the_sweep_and_the_report_are_not_opened_when_the_file_holds_every_choice(
+    tmp_path, monkeypatch,
+):
+    out = tmp_path / "batch"
+    run_dir = _write_run(out, "drought-made-up", MODEL, 1, choices=[
+        _choice("buffer_distance", ChoiceKind.TECHNICAL, Settlement.MEASUREMENT)],
+        sweep=(["buffer_distance", "ok", "top_k"], [[1, True, "a|b"], [2, True, "c|d"]]),
+        report=_report_text([("buffer_distance", "1", "0.5", "0.5", "yes")]))
+    _write_effects(run_dir, [_effects_entry("buffer_distance", movement=0.5, first_order=0.5,
+                                            total=0.5, floor_verdict="above", route="span")])
+    opened: list[str] = []
+    monkeypatch.setattr(collect, "sweep_effects", lambda *_a: opened.append("sweep") or {})
+    monkeypatch.setattr(collect, "floor_verdicts", lambda *_a: opened.append("report") or {})
+
+    (row,) = collect.collect(out)[1]
+
+    assert opened == [] and row["effects_source"] == "choice_effects.json"
+    assert (row["movement"], row["floor_verdict"], row["route"]) == (0.5, "above", "span")
+
+
+def test_a_choice_the_file_does_not_hold_is_recomputed_and_says_so(tmp_path):
+    out = tmp_path / "batch"
+    choices = [
+        _choice("buffer_distance", ChoiceKind.TECHNICAL, Settlement.MEASUREMENT),
+        _choice("tie_rule", ChoiceKind.TECHNICAL, Settlement.DEFAULT),
+    ]
+    sweep = (["tie_rule", "buffer_distance", "ok", "top_k"],
+             [["x", 1, True, "a|b"], ["y", 1, True, "c|d"]])
+    report = _report_text([("tie_rule", "x", "1.000", "1.000", "yes")])
+    run_dir = _write_run(out, "drought-made-up", MODEL, 1, choices=choices, sweep=sweep,
+                         report=report)
+    _write_effects(run_dir, [_effects_entry("buffer_distance", movement=0.2, first_order=0.2,
+                                            total=0.2, floor_verdict="above", route="span")])
+
+    _, rows = collect.collect(out)
+    by_name = _by_name(rows)
+
+    assert by_name["buffer_distance"]["effects_source"] == "choice_effects.json"
+    assert by_name["tie_rule"]["effects_source"] == "recomputed"
+    assert by_name["tie_rule"]["movement"] == pytest.approx(1.0)
+    assert by_name["tie_rule"]["floor_verdict"] == "above"
+
+
+@pytest.mark.parametrize("content", ["{ not json", '{"name": "buffer_distance"}', "[1, 2]", ""],
+                         ids=["not json", "an object", "no entries", "empty"])
+def test_a_file_that_cannot_be_read_as_entries_leaves_the_run_recomputed(tmp_path, content):
+    out = tmp_path / "batch"
+    run_dir = _write_run(
+        out, "drought-made-up", MODEL, 1,
+        choices=[_choice("buffer_distance", ChoiceKind.TECHNICAL, Settlement.MEASUREMENT,
+                         movement=0.31)],
+        report=_report_text([("buffer_distance", "250", "0.310", "0.400", "yes")]))
+    (run_dir / "choice_effects.json").write_text(content)
+
+    (row,) = collect.collect(out)[1]
+
+    assert row["effects_source"] == "recomputed"
+    assert (row["movement"], row["floor_verdict"]) == (0.31, "above")
+
+
+def test_the_table_written_to_disk_names_the_source_of_each_choice(tmp_path):
+    out = tmp_path / "batch"
+    run_dir = _write_run(out, "drought-made-up", MODEL, 1, choices=[
+        _choice("buffer_distance", ChoiceKind.TECHNICAL, Settlement.MEASUREMENT)])
+    _write_effects(run_dir, [_effects_entry("buffer_distance", movement=0.5, floor_verdict="above",
+                                            route="span")])
+    _write_run(out, "drought-made-up", MODEL, 2, choices=[
+        _choice("buffer_distance", ChoiceKind.TECHNICAL, Settlement.MEASUREMENT)])
+
+    assert collect.main([str(out)]) == 0
+
+    with open(out / "choices.csv", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [(r["replicate"], r["effects_source"], r["route"]) for r in rows] == [
+        ("1", "choice_effects.json", "span"), ("2", "recomputed", "")]
+    assert list(rows[0])[-1] == "effects_source"
 
 
 # -- movement and Sobol shares from the sweep ------------------------------------------------
@@ -572,6 +718,7 @@ def test_the_command_writes_both_tables_beside_the_runs_or_where_it_is_told(tmp_
             "run_dir": _key("drought-made-up", MODEL, 1), "name": "buffer_distance",
             "kind": "technical", "settled_by": "default", "answered_by": "", "movement": "0.5",
             "sobol_first_order": "0.1", "sobol_total": "0.6", "floor_verdict": "", "route": "",
+            "effects_source": "recomputed",
         }]
     assert not (tmp_path / "batch" / "elsewhere").exists()
 

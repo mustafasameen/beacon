@@ -37,7 +37,7 @@ from typing import Any, Sequence
 
 import pandas as pd
 
-from beacon.agent.workspace import Workspace
+from beacon.agent.workspace import Workspace, figure_files
 from beacon.errors import BeaconError
 from beacon.manifest import Choice, Manifest
 from beacon.sandbox import ExecutionSandbox
@@ -54,7 +54,8 @@ MAX_CONFIGURATIONS = 1_000
 
 #: The workspace files that describe the answer an analysis delivered: its result files, and the
 #: choices file that selected the configuration it ran under. Every configuration a sweep runs
-#: rewrites them, so :func:`sweep` puts them back when it ends.
+#: rewrites them, so :func:`sweep` puts them back when it ends. The figures the analysis saved
+#: (:func:`~beacon.agent.workspace.figure_files`) are kept and put back with them.
 DELIVERED_STATE_FILES = ("result.csv", "result_meta.json", "objectives.csv", "choices.json")
 
 
@@ -62,26 +63,37 @@ def snapshot_delivered_state(workspace: Workspace) -> dict[str, bytes | None]:
     """The delivered answer's own files, held in memory across a sweep.
 
     Kept as bytes rather than re-derived: the point is to put back exactly what the analysis
-    wrote, not a reconstruction that could differ in a column order or a float's last digit.
+    wrote, not a reconstruction that could differ in a column order or a float's last digit. The
+    result files are there by name, ``None`` for one the answer had not written, and so is every
+    figure the analysis had saved by then, because code that draws from a choice draws something
+    else under each configuration the sweep tries.
     """
     snapshot: dict[str, bytes | None] = {}
     for name in DELIVERED_STATE_FILES:
         path = workspace.directory / name
         snapshot[name] = path.read_bytes() if path.is_file() else None
+    for figure in figure_files(workspace.directory):
+        snapshot[figure.name] = figure.read_bytes()
     return snapshot
 
 
 def restore_delivered_state(workspace: Workspace, snapshot: dict[str, bytes | None]) -> None:
     """Put the delivered answer back, including deleting what it had not written.
 
-    A file absent before the sweep and present after is the sweep's, not the answer's.
+    A file absent before the sweep and present after is the sweep's, not the answer's, and that
+    holds for a figure saved under a name the delivered analysis did not use as it does for a
+    result file. Pass a snapshot taken by :func:`snapshot_delivered_state`: it names every figure
+    the delivered answer has, and any other figure in the workspace is removed.
     """
     for name, blob in snapshot.items():
         path = workspace.directory / name
         if blob is None:
             path.unlink(missing_ok=True)
-        else:
+        elif not (path.is_file() and path.read_bytes() == blob):
             path.write_bytes(blob)
+    for figure in figure_files(workspace.directory):
+        if figure.name not in snapshot:
+            figure.unlink()
 
 
 class ReplayError(BeaconError):

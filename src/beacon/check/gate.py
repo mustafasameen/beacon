@@ -38,7 +38,7 @@ def route_choice(choice: Choice, sensitivity: Sensitivity) -> Decision:
     of size; what only a person can settle is escalated regardless of size; and only in the
     remaining, technically contested case does the measured magnitude decide.
     """
-    effect = _effect_for(choice, sensitivity)
+    effect = effect_for(choice, sensitivity)
     floor = sensitivity.noise_floor
 
     if choice.kind is ChoiceKind.RULE:
@@ -145,7 +145,7 @@ def run(manifest: Manifest, sensitivity: Sensitivity) -> list[Decision]:
     return [route_choice(choice, sensitivity) for choice in manifest.choices]
 
 
-def _effect_for(choice: Choice, sensitivity: Sensitivity) -> float | None:
+def effect_for(choice: Choice, sensitivity: Sensitivity) -> float | None:
     """This choice's movement, in the floor's own units, or ``None`` if it was never measured.
 
     Deliberately not ``total_effect``. That is a Sobol index: a share of this sweep's variance,
