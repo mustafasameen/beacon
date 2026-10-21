@@ -89,6 +89,44 @@ def test_every_dimension_is_reported_even_when_nothing_was_checked():
     assert verdicts["external_evidence"] == "not_checked"
 
 
+
+@pytest.mark.parametrize(
+    ("function", "identifier"),
+    [
+        ("_check_computation", "compute.raised"),
+        ("_check_sentinel_propagation", "data.sentinel_propagation"),
+    ],
+)
+def test_a_check_that_raises_is_reported_as_not_checked(monkeypatch, function, identifier):
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("a made-up failure inside one check")
+
+    monkeypatch.setattr(review, function, broken)
+    manifest = _manifest()
+    _ok_fetch(manifest)
+    ranking = _ranking()
+
+    result = review.run(manifest, ranking=ranking, result_meta=META, layers=LAYERS,
+                        top_k=list(ranking["GEOID"][:20]))
+
+    raised = [c for c in result.checks if c.id == identifier]
+    assert len(raised) == 1 and raised[0].verdict == "not_checked"
+    assert raised[0].finding == "RuntimeError: a made-up failure inside one check"
+    assert _verdict(result, "task.region_matches_prompt") == "pass"   # the rest still ran
+
+
+def test_a_critic_that_raises_does_not_end_the_review(monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise KeyError("made_up_field")
+
+    monkeypatch.setattr(review.legacy_critic, "run", broken)
+
+    result = review.run(_manifest())
+
+    assert _verdict(result, "critic.raised") == "not_checked"
+    assert set(result.dimension_verdicts()) == set(review.DIMENSIONS)
+
+
 # --------------------------------------------------------------------------------------
 # Task alignment
 # --------------------------------------------------------------------------------------

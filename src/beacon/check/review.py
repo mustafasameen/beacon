@@ -1954,7 +1954,8 @@ def run(
     """Review one finished run and recommend what should happen to it.
 
     Every argument but ``manifest`` is optional, and a check whose inputs are missing reports
-    ``not_checked`` rather than passing. That is the difference between this and a check that
+    ``not_checked`` rather than passing. So does a check that raises, with the exception as its
+    finding; the other checks still run. That is the difference between this and a check that
     simply does not run: an expert can see the gap.
 
     ``extra_findings`` folds in problems found elsewhere -- the existing critic's output, and
@@ -1965,14 +1966,36 @@ def run(
     meta = dict(result_meta or {})
     layers = _normalise_layers(layers)
     checks: list[Check] = []
-    checks += _check_task_alignment(manifest, meta, ranking, layers)
-    checks += _check_data_validity(manifest, meta, ranking, layers, state=state)
-    checks += _check_sentinel_propagation(analysis_code, layers, ranking, meta)
-    checks += _check_spatial_consistency(manifest, meta, layers, state)
-    checks += _check_computation(meta, ranking, top_k)
-    checks += _check_uncertainty(manifest, sensitivity)
-    checks += _check_unrecorded_data_handling(analysis_code)
-    checks += _check_external_evidence()
+    checks += _guarded(
+        "task.raised", "task_alignment",
+        lambda: _check_task_alignment(manifest, meta, ranking, layers),
+    )
+    checks += _guarded(
+        "data.raised", "data_validity",
+        lambda: _check_data_validity(manifest, meta, ranking, layers, state=state),
+    )
+    checks += _guarded(
+        "data.sentinel_propagation", "data_validity",
+        lambda: _check_sentinel_propagation(analysis_code, layers, ranking, meta),
+    )
+    checks += _guarded(
+        "spatial.raised", "spatial_consistency",
+        lambda: _check_spatial_consistency(manifest, meta, layers, state),
+    )
+    checks += _guarded(
+        "compute.raised", "computational_correctness",
+        lambda: _check_computation(meta, ranking, top_k),
+    )
+    checks += _guarded(
+        "uncertainty.raised", "uncertainty", lambda: _check_uncertainty(manifest, sensitivity)
+    )
+    checks += _guarded(
+        "uncertainty.unrecorded_data_handling", "uncertainty",
+        lambda: _check_unrecorded_data_handling(analysis_code),
+    )
+    checks += _guarded(
+        "external.triangulation", "external_evidence", _check_external_evidence
+    )
 
     # The existing critic keeps running. It is deterministic, already trusted, and covers
     # provenance and CRS ground this module does not duplicate; its findings arrive here as
@@ -1981,7 +2004,11 @@ def run(
     # Only a check that reported a problem covers one. A check that passed, or that looked at
     # nothing, leaves an inherited finding on the same subject as the only report there is.
     reported = {c.id for c in checks if c.verdict in ("fail", "warning")}
-    inherited = legacy_critic.run(manifest, state, analysis, sensitivity)
+    try:
+        inherited = legacy_critic.run(manifest, state, analysis, sensitivity)
+    except Exception as exc:  # noqa: BLE001 -- one broken check must not end the review
+        inherited = []
+        checks += [_raised("critic.raised", "data_validity", exc)]
     checks += _inherit(inherited, "critic", taken, reported)
     checks += _inherit(list(extra_findings or []), "verify", taken, reported)
 
@@ -1990,6 +2017,32 @@ def run(
     review.summary = _summarise(review)
     review.uncertainty_statement = _uncertainty_statement(sensitivity, review)
     return review
+
+
+def _guarded(identifier: str, dimension: str, check: Any) -> list[Check]:
+    """Run one check, and report it as not checked if it raises.
+
+    A check is code reading a run it has never seen, and the first real run of a new check is
+    where it meets the input its author did not picture. One that raises leaves its subject
+    unexamined, which is what ``not_checked`` says, and every other check still runs. Without
+    this a single exception ended the review, and the run had no review at all.
+    """
+    try:
+        return check()
+    except Exception as exc:  # noqa: BLE001 -- one broken check must not end the review
+        return [_raised(identifier, dimension, exc)]
+
+
+def _raised(identifier: str, dimension: str, exc: Exception) -> Check:
+    return Check(
+        id=identifier,
+        dimension=dimension,
+        title="A check raised an error, so its subject was not examined",
+        verdict="not_checked",
+        finding=f"{type(exc).__name__}: {exc}"[:500],
+        expert_action="Treat this subject as unexamined for this run.",
+        confidence="low",
+    )
 
 
 def _inherit(
