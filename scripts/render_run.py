@@ -118,21 +118,43 @@ _FIGURE_CAPTIONS = {
 }
 
 
+#: What a browser shows in an image tag. A PDF the agent saved is linked rather than shown.
+_SHOWN = (".png", ".jpg", ".jpeg", ".svg")
+_LINKED = (".pdf",)
+
+
+def _agent_figures(run: Path) -> list[Path]:
+    """The figures the agent saved: the copies in ``agent_figures/``, else its workspace's.
+
+    A run written before the copies were made has its figures only in the workspace, where the
+    sweep may have left the last configuration's.
+    """
+    folder = run / "agent_figures"
+    if folder.is_dir():
+        return sorted(
+            p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in _SHOWN + _LINKED
+        )
+    return sorted((run / "workspace").glob("*.png"))
+
+
 def _figures(run: Path) -> str:
     """Every figure the run produced, the system's own first and then the agent's.
 
     The report does not reference them: the system writes its figures beside the report and
-    the agent writes its own into the workspace. A reader looking at the run in a browser
+    the agent's are copied into ``agent_figures/``. A reader looking at the run in a browser
     wants them on the page rather than in two directories.
     """
+    drawn = "Drawn by the agent, which chose this figure."
+    figures = [(p, _FIGURE_CAPTIONS.get(p.name, drawn)) for p in sorted(run.glob("*.png"))]
+    figures += [(p, drawn) for p in _agent_figures(run)]
     blocks = []
-    for path in sorted(run.glob("*.png")) + sorted((run / "workspace").glob("*.png")):
+    for path, caption in figures:
         relative = path.relative_to(run).as_posix()
-        caption = _FIGURE_CAPTIONS.get(path.name, "Drawn by the agent, which chose this figure.")
-        blocks.append(
-            f'<figure><img src="{relative}" alt="{path.stem}" loading="lazy">'
-            f'<figcaption>{caption}</figcaption></figure>'
-        )
+        if path.suffix.lower() in _LINKED:
+            shown = f'<a href="{relative}">{path.name}</a>'
+        else:
+            shown = f'<img src="{relative}" alt="{path.stem}" loading="lazy">'
+        blocks.append(f"<figure>{shown}<figcaption>{caption}</figcaption></figure>")
     if not blocks:
         return ""
     return "<h2>Figures</h2>" + "".join(blocks)

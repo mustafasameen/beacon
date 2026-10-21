@@ -155,7 +155,7 @@ def main() -> int:
 
     from beacon.agent.orchestrate import run_everything, write_outputs
     from beacon.agent.runtime import AgentRuntime
-    from beacon.agent.workspace import Workspace
+    from beacon.agent.workspace import Workspace, figure_files
     from beacon.manifest import Manifest
     from beacon.sandbox import ExecutionSandbox
 
@@ -185,6 +185,9 @@ def main() -> int:
         shutil.copytree(source_workspace, workdir)
         for stale in ("run-state.json", "result.csv", "result_meta.json", "objectives.csv"):
             (workdir / stale).unlink(missing_ok=True)
+        # The figures the recording drew are not the replay's: it draws its own, or none.
+        for figure in figure_files(workdir):
+            figure.unlink()
     else:
         workdir.mkdir()
 

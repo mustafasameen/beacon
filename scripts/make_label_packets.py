@@ -22,7 +22,9 @@ A packet holds, and only holds:
 * ``ranking.csv``, or ``answer.json`` when the run answered with one number rather than a ranking;
 * ``choices.json``, written from the run's manifest with only ``name``, ``kind``, ``taken`` and
   ``alternatives`` for each choice, and ``question`` when there is one;
-* the top-level ``.png`` maps of the run, when it has any.
+* the top-level ``.png`` maps of the run, when it has any;
+* the image files in the run's ``agent_figures`` folder, the figures the agent drew, in an
+  ``agent_figures`` folder of the packet under the names they have there.
 
 The files are named here, not the files that are left out, so a file a later version of the batch
 writes stays out until it is added. ``review.json``, ``review.md``, ``verification.json``,
@@ -34,8 +36,10 @@ and a seed cannot reproduce them. ``--seed`` fixes only the shuffle, which also 
 folders are made in, so file times do not follow the model. Every text file that is copied is
 searched for the model's name, as given, as its directory is named, and without its route, in any
 case and with any separator between its parts. Each match is replaced by ``[model]`` and counted
-in the key file. A map whose name or bytes hold the model's name is left out and listed there.
-Pixels cannot be searched, so a figure that draws the name in its title is not caught.
+in the key file. A map or an agent figure whose name or bytes hold the model's name is left out
+and listed there, the maps under ``maps_left_out`` and the figures under ``agent_figures_left_out``.
+Pixels cannot be searched, and nor can the compressed streams of a PDF, so a figure that draws the
+name in its title is not caught.
 
 Only delivered runs get a packet: ``batch_run.json`` says ``ok``, or there is none and the
 outputs are there. Every other run is listed in the key file and on the screen with its reason.
@@ -58,6 +62,7 @@ for _path in (REPO / "src", Path(__file__).resolve().parent):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+from beacon.agent.workspace import FIGURE_SUFFIXES
 from beacon.routing import ROUTE_KINDS
 from beacon.verify.run_copy import report_for_reading
 from run_batch import DONE_NAME, SPEC_NAME, load_requests, safe_name
@@ -69,6 +74,7 @@ ANSWER_NAME = "answer.json"
 CHOICES_NAME = "choices.json"
 MANIFEST_PATTERN = "manifest-*.json"
 MAP_PATTERN = "*.png"
+FIGURES_NAME = "agent_figures"
 
 #: What each recorded choice keeps; ``question`` is added when the choice has one.
 CHOICE_FIELDS = ("name", "kind", "taken", "alternatives")
@@ -164,6 +170,16 @@ def choice_records(run_dir: Path) -> list[dict[str, Any]] | None:
 def map_files(run_dir: Path) -> list[Path]:
     """The maps at the top of the run directory, whoever drew them."""
     return sorted(p for p in run_dir.glob(MAP_PATTERN) if _regular(run_dir, p))
+
+
+def agent_figure_files(run_dir: Path) -> list[Path]:
+    """The image files the run kept in its ``agent_figures`` folder, which the agent drew."""
+    folder = run_dir / FIGURES_NAME
+    if not folder.is_dir():
+        return []
+    return sorted(
+        p for p in folder.iterdir() if p.suffix.lower() in FIGURE_SUFFIXES and _regular(run_dir, p)
+    )
 
 
 def model_of(run_dir: Path, model_dir: str) -> str:
@@ -285,14 +301,25 @@ def build_packet(run: Run, model: str, packet_dir: Path) -> dict[str, Any]:
         choices, count = redact_value(choices, pattern)
         put(CHOICES_NAME, json.dumps(choices, indent=2, default=str), count)
 
-    for source in map_files(run.path):
+    def copy_image(source: Path, folder: Path) -> bool:
+        """Copy one image into ``folder`` unless its name or its bytes hold the model's name."""
         if names_the_model(source.name.encode("utf-8"), pattern) or names_the_model(
             source.read_bytes(), pattern
         ):
+            return False
+        folder.mkdir(exist_ok=True)
+        shutil.copyfile(source, folder / source.name)
+        files.append((folder / source.name).relative_to(packet_dir).as_posix())
+        return True
+
+    for source in map_files(run.path):
+        if not copy_image(source, packet_dir):
             omitted.append(source.name)
-            continue
-        shutil.copyfile(source, packet_dir / source.name)
-        files.append(source.name)
+
+    figures_omitted: list[str] = []
+    for source in agent_figure_files(run.path):
+        if not copy_image(source, packet_dir / FIGURES_NAME):
+            figures_omitted.append(source.name)
 
     return {
         "model": model,
@@ -305,6 +332,7 @@ def build_packet(run: Run, model: str, packet_dir: Path) -> dict[str, Any]:
         "redactions": redactions,
         "redactions_total": sum(redactions.values()),
         "maps_left_out": omitted,
+        "agent_figures_left_out": figures_omitted,
         "warnings": warnings,
     }
 

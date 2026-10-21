@@ -22,6 +22,7 @@ import math
 import os
 import queue
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,7 +41,7 @@ from beacon.agent.replay import (
 )
 from beacon.agent.runtime import AgentRuntime
 from beacon.agent.verify import VerifiedRun, verify
-from beacon.agent.workspace import Workspace
+from beacon.agent.workspace import FIGURE_SUFFIXES, Workspace, figure_files
 from beacon.check import gate
 from beacon.errors import BeaconError
 from beacon.manifest import Manifest, Settlement
@@ -1895,13 +1896,57 @@ def choice_effects(run: FullRun) -> list[dict[str, Any]]:
     return entries
 
 
+#: Where the figures the agent saved are copied to, inside the run directory.
+AGENT_FIGURES = "agent_figures"
+
+#: The figures this module draws itself into the run directory, by name and by prefix. They are
+#: not the agent's, and they sit among its files when the run directory is the workspace.
+_OWN_FIGURES = ("priority_map.png", "selection_frequency_map.png", "tradeoff_curve.png")
+_OWN_FIGURE_PREFIXES = ("alternatives_",)
+
+
+def _copy_agent_figures(run: FullRun, directory: Path) -> list[Path]:
+    """Copy the image files the agent saved in its workspace into ``directory/agent_figures``.
+
+    The agent's code runs with the workspace as its working directory, so a figure it saves with
+    a bare name is there and not in the run directory. Names are kept. Only the image files
+    :func:`~beacon.agent.workspace.figure_files` finds are copied, so a staged layer or any
+    other file is not. The copies are what the sweep left behind after it put the delivered
+    answer's figures back, so they are the delivered analysis's and not the last configuration's.
+
+    Returns the copies, with a PDF after the images so the first is one that can be shown. A
+    second write into the same directory replaces the folder's figures rather than adding to them.
+    """
+    workspace = getattr(run, "workspace", None)
+    if workspace is None:
+        return []
+    sources = figure_files(workspace.directory)
+    if Path(workspace.directory).resolve() == directory.resolve():
+        sources = [
+            path for path in sources
+            if path.name not in _OWN_FIGURES and not path.name.startswith(_OWN_FIGURE_PREFIXES)
+        ]
+    folder = directory / AGENT_FIGURES
+    if folder.is_dir():
+        for stale in folder.iterdir():
+            if stale.is_file() and stale.suffix.lower() in FIGURE_SUFFIXES:
+                stale.unlink()
+    if not sources:
+        return []
+    folder.mkdir(parents=True, exist_ok=True)
+    copies = [Path(shutil.copy2(path, folder / path.name)) for path in sources]
+    return sorted(copies, key=lambda path: (path.suffix.lower() == ".pdf", path.name))
+
+
 def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -> dict[str, Path]:
     """Write what a person can open without the process that produced it.
 
     The ranking as a table and as geometry, a map, the full sweep record, what each choice did
     and how the gate routed it (``choice_effects.json``), the manifest, and a report in plain
     language. The map is drawn from the geometry the agent already fetched rather than from a
-    fresh request, so it cannot disagree with the numbers it draws.
+    fresh request, so it cannot disagree with the numbers it draws. The figures the agent saved
+    in its workspace are copied to ``agent_figures/``, and the map is drawn only when it saved
+    none.
     """
     directory = Path(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -1953,9 +1998,9 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
     # a ranking, a map and a report, teaches a reader to ignore the field.
     run.manifest.delivered = True
 
-    # Anything already on disk was drawn by the agent: this runs after its loop, and every
-    # figure of ours is written below.
-    drawn_by_agent = sorted(p for p in directory.glob("*.png") if p.is_file())
+    # The agent saves its figures in its workspace, which is not this directory, so they are
+    # copied here. This runs after its loop and before any figure of ours is written below.
+    drawn_by_agent = _copy_agent_figures(run, directory)
 
     # Registered before and outside the geometry branch. Nested inside it, a run whose units
     # could not be matched to a staged layer -- which is a fact about OUR map, not about the
@@ -1969,7 +2014,7 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
         # not be produced", and the agent drawing its own figures is the intended path, not a
         # failure -- filing it there reads as though something went wrong on every good run.
         run.manifest.notes.append(
-            "figures: drawn by the agent for this question -- "
+            f"figures: drawn by the agent for this question, copied to {AGENT_FIGURES}/ -- "
             + ", ".join(p.name for p in drawn_by_agent)
         )
 

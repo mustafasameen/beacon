@@ -752,6 +752,10 @@ def _figures_in(workdir: Path) -> set[Path]:
     return {p for p in Path(workdir).glob("*.png") if p.is_file()}
 
 
+#: The kinds of figure the chat window shows inline. A PDF the agent saved is kept with the run.
+_SHOWN_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".svg")
+
+
 def _attach_outputs(written: dict[str, Path], delivered: set[str] | None = None) -> list[Any]:
     """Every figure the run produced, then the files.
 
@@ -764,11 +768,16 @@ def _attach_outputs(written: dict[str, Path], delivered: set[str] | None = None)
     elements: list[Any] = []
     # Anything already handed over with the answer. The second message carries what the sweep
     # added -- the selection-frequency map, the per-choice alternatives -- and the data files,
-    # not a repeat of the figures the reader has just scrolled past.
+    # not a repeat of the figures the reader has just scrolled past. The agent's figures were
+    # handed over from where it saved them and arrive here as copies in the run's own folder, so
+    # a figure is also taken as handed over when one of that name was.
     seen: set[str] = set(delivered or ())
+    seen_names: set[str] = {Path(path).name for path in seen}
 
     def add_image(path: Any) -> None:
-        if not path or str(path) in seen:
+        if not path or str(path) in seen or Path(path).name in seen_names:
+            return
+        if not str(path).lower().endswith(_SHOWN_IMAGE_SUFFIXES):
             return
         seen.add(str(path))
         elements.append(cl.Image(name=Path(path).name, path=str(path), display="inline"))
@@ -776,9 +785,7 @@ def _attach_outputs(written: dict[str, Path], delivered: set[str] | None = None)
     # The primary figure first when one is named, then everything else in a stable order.
     add_image(written.get("map"))
     for key in sorted(written):
-        path = written.get(key)
-        if path and str(path).lower().endswith(".png"):
-            add_image(path)
+        add_image(written.get(key))
     for key in ("ranking", "geojson", "priority", "sweep", "manifest", "report"):
         path = written.get(key)
         if path:
