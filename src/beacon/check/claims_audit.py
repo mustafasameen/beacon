@@ -17,9 +17,12 @@ The rules, by kind:
   when either side names no kind at all. Never string similarity between label and definition.
 * ``robustness``: the output claimed to be stable must be one the sweep measured: the top-k set
   for a ranking, ``answer_value`` for a single number, or the answer as one recorded choice that
-  the sweep varied moves. Any other output is inconsistent. A measured output that stayed the
-  same in every configuration that ran is consistent; one that moved is undecidable here,
-  because whether it moved too much for the wording is a judgement.
+  the sweep varied moves. A referent that names a known output the sweep did not measure is
+  inconsistent. The known outputs are ``top_k``, ``answer_value``, the columns of
+  ``ranking.csv``, the score columns ``answer.json`` names, and the files in the run directory.
+  A referent that names none of them, and no recorded choice, is undecidable. A measured output
+  that stayed the same in every configuration that ran is consistent; one that moved is
+  undecidable here, because whether it moved too much for the wording is a judgement.
 * ``noise_floor``: a floor computed over top-k sets is inconsistent with a single-number answer,
   and a floor statement quoting a number when no floor was measured is inconsistent. A quoted
   number for a measured floor is compared with it at the report's precision.
@@ -148,6 +151,13 @@ def _json(path: Path) -> Any:
     if not path.exists():
         return None
     return json.loads(path.read_text())
+
+
+def _header(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    with open(path, newline="") as handle:
+        return next(csv.reader(handle), [])
 
 
 def _rows(path: Path) -> list[dict[str, str]] | None:
@@ -333,13 +343,20 @@ _SWEEP_OUTPUTS = ("ok", "top_k", "answer_value")
 def _robustness(run: _Run, claim: LinkedClaim):
     measured = "answer_value" if run.kind == "number" else "top_k"
     described = "the single number" if measured == "answer_value" else "the top-k set"
+    referent = claim.referent
+    measurable = referent in ("answer", measured) or referent in run.choices
+    if not measurable and referent not in _known_outputs(run):
+        return (
+            "undecidable",
+            f"{referent!r} names no output, column or recorded choice",
+            {"measured": measured},
+        )
     if run.sweep is None:
         return "inconsistent", "no sweep.csv was delivered, so no output was measured", {}
     ran = [row for row in run.sweep if _truthy(row.get("ok"))]
     if not ran:
         return "inconsistent", "no configuration of the sweep ran", {"configurations": 0}
 
-    referent = claim.referent
     if referent in ("answer", measured):
         if measured not in ran[0]:
             return (
@@ -357,6 +374,19 @@ def _robustness(run: _Run, claim: LinkedClaim):
         f"the sweep measured {described}; {referent!r} is not an output it measured",
         {"measured": measured},
     )
+
+
+def _known_outputs(run: _Run) -> set[str]:
+    """Every name a robustness claim can use for an output of the run.
+
+    The two outputs a sweep can record, the columns of ``ranking.csv``, the score columns that
+    ``answer.json`` names, and the name of every file delivered in the run directory.
+    """
+    names: set[Any] = {"top_k", "answer_value"}
+    names |= {run.answer.get("score_column"), run.answer.get("source_score_column")}
+    names |= set(_header(run.directory / "ranking.csv"))
+    names |= {path.name for path in run.directory.iterdir() if path.is_file()}
+    return {str(name) for name in names if name}
 
 
 def _stability(outputs: list[Any], described: str, measured: str):

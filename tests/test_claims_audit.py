@@ -250,6 +250,38 @@ def test_stability_of_an_output_the_sweep_never_measured_is_inconsistent(tmp_pat
     assert "top-k set" in result.reason
 
 
+@pytest.mark.parametrize("referent", ["top-20 set", "the map", ""])
+def test_stability_of_something_that_names_no_known_output_is_undecidable(tmp_path, referent):
+    run = _run(tmp_path, sweep=_ranking_sweep(*["U01|U02"] * 6))
+
+    claim = _claim("robustness", referent, "the top-20 set is stable")
+    result = audit_claim(run, claim, DICTIONARY)
+
+    assert result.verdict == "undecidable"
+    assert "names no output, column or recorded choice" in result.reason
+
+
+def test_stability_of_an_output_file_or_column_the_run_delivered_is_inconsistent(tmp_path):
+    run = _run(tmp_path, sweep=_ranking_sweep(*["U01|U02"] * 6), floor=SET_FLOOR)
+    (run / "ranking.csv").write_text("unit,score,extra_col\n")     # a header with no rows
+
+    for referent in ("noise_floor.json", "report.md", "extra_col", "unit"):
+        claim = _claim("robustness", referent, "it is stable")
+        assert _verdict(run, claim) == "inconsistent", referent
+
+    (run / "noise_floor.json").unlink()                              # no longer a delivered file
+    assert _verdict(run, _claim("robustness", "noise_floor.json", "it is stable")) == (
+        "undecidable"
+    )
+
+
+def test_a_referent_that_names_no_output_is_undecidable_even_without_a_sweep(tmp_path):
+    run = _run(tmp_path)
+
+    assert _verdict(run, _claim("robustness", "the map", "the map is stable")) == "undecidable"
+    assert _verdict(run, _claim("robustness", "ranking.csv", "it is stable")) == "inconsistent"
+
+
 def test_a_number_answer_is_measured_by_answer_value_not_by_a_top_set(tmp_path):
     rows = [{"weighting": w, "ok": True, "top_k": "(the answer)", "answer_value": 7.0}
             for w in (0.2, 0.5, 0.8)]
