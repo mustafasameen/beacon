@@ -631,7 +631,7 @@ def test_a_source_that_arrives_after_a_failure_is_marked_recovered(tmp_path):
     tool = make_fetch_tool(workspace, manifest)
     payload = _geojson_payload(source="fema_nri_tract")
 
-    with patch("beacon.sources.base.ArcGISFeatureSource.fetch_all", return_value=payload):
+    with _service(payload):
         tool.handler({"source": "fema_nri_tract", "params": {"where": "STCOFIPS = '06071'"}})
 
     failed = [f for f in manifest.fetches if not f.ok]
