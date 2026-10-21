@@ -76,6 +76,73 @@ def sandbox_exec_available() -> bool:
     return shutil.which("sandbox-exec") is not None
 
 
+def file_isolation_available() -> bool:
+    """True when the operating system can confine a run's file access, which here is macOS.
+
+    Elsewhere the only file guard is the Python-level one the bootstrap installs (see
+    ``_bootstrap.py``), which code that reaches files through native libraries is not stopped by.
+    """
+    return sandbox_exec_available()
+
+
+def confinement_profile(
+    *, allow_network: bool, read_roots: list[str], write_roots: list[str]
+) -> str:
+    """A Seatbelt profile that denies the network and every file outside the given roots.
+
+    Reading a file's contents and writing anything are denied by default and granted back
+    under each root; reading metadata stays allowed, because the interpreter stats every
+    directory on the way to its own files and denying that stops it from starting. This
+    profile is written to the platform's documented rule language but was not exercised on
+    macOS in the environment this module was last changed in.
+    """
+    def paths(roots: list[str]) -> str:
+        quoted = [f'(subpath "{root}")' for root in roots if root]
+        return " ".join(quoted + ['(literal "/dev/null")', '(literal "/dev/urandom")'])
+
+    system = ["/System", "/usr/lib", "/usr/share", "/private/var/db/timezone"]
+    lines = ["(version 1)", "(allow default)"]
+    if not allow_network:
+        lines.append("(deny network*)")
+    lines += [
+        "(deny file-read-data file-write*)",
+        f"(allow file-read-data {paths([*read_roots, *write_roots, *system])})",
+        f"(allow file-write* {paths(write_roots)})",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def wrap_for_sandbox(
+    command: list[str],
+    *,
+    allow_network: bool,
+    scratch_dir: Path,
+    read_roots: list[str] | None = None,
+    write_roots: list[str] | None = None,
+) -> list[str]:
+    """Prefix ``command`` with ``sandbox-exec`` for the network guard and, when roots are
+    given, for file confinement. Unchanged when ``sandbox-exec`` is unavailable or there is
+    nothing to deny."""
+    confine = read_roots is not None or write_roots is not None
+    if allow_network and not confine:
+        return command
+    sandbox_exec = shutil.which("sandbox-exec")
+    if sandbox_exec is None:
+        return command
+    profile_path = scratch_dir / _PROFILE_FILENAME
+    profile = (
+        confinement_profile(
+            allow_network=allow_network,
+            read_roots=list(read_roots or []),
+            write_roots=list(write_roots or []),
+        )
+        if confine
+        else _DENY_NETWORK_PROFILE
+    )
+    profile_path.write_text(profile, encoding="utf-8")
+    return [sandbox_exec, "-f", str(profile_path), *command]
+
+
 def wrap_for_network_guard(
     command: list[str], *, allow_network: bool, scratch_dir: Path
 ) -> list[str]:
