@@ -36,8 +36,11 @@ reported, since the replays would be measuring something other than the input da
 layer but carries estimate and margin pairs, such as American Community Survey estimates with
 their ``...M`` margins, is resampled in the same draw: each estimate from a normal distribution
 with the standard error its 90% margin implies, clipped at zero (and a percentage at 100), with
-negative publisher codes, missing values and missing margins left as published. Every staged
-layer with margins moves in every draw (:func:`floor_from_layers`), and the floor reports which.
+negative publisher codes, missing values and missing margins left as published. Draws within one
+layer are independent per estimate: the covariance between an estimate and its subtotals, such as
+a count and the total it is part of, is not modelled, so the floor is an approximation. Every
+staged layer with margins moves in every draw (:func:`floor_from_layers`), and the floor reports
+which.
 
 **The floor is a lower bound.** Only the layers it perturbs publish margins of error. Expected
 annual loss is modelled from FEMA's National Risk Index and ships none; neither do the FEMA flood
@@ -459,6 +462,10 @@ def perturb_estimates(
     numbers. Columns keep their type: an estimate the API delivered as text comes back as text,
     to the places it was written to. Rows are drawn in the order of their tract identifier, so a
     draw depends only on the seed, the draw index, the layer's stream and the data.
+
+    Draws within one layer are independent per estimate. The covariance between an estimate and
+    its subtotals, such as a count and the total it is part of, is not modelled, so a draw can
+    move a count and its total in ways no real sample would, and the floor is an approximation.
     """
     out = layer.copy()
     order = _row_order(layer)
