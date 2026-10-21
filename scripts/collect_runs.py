@@ -9,8 +9,10 @@ itself unless given. Nothing in a run directory is changed.
 ``runs.csv`` has a row for every run that is in the log or on disk, delivered or not: its ids,
 its status, whether it answered with a ranking or a single number, the noise floor with its
 standard error (or the reason there is none), the sweep's size, how many choices it recorded of
-each kind, and what it spent. A run that was not delivered has its status, its spend and nothing
-else, because nothing it left behind is read.
+each kind, what it spent, how many attempts it took, the seconds each phase took, the phase it
+ended in, and whether every output was written. A run that was not delivered has its status, its
+spend, its attempts, its phase times and what its delivery record says, and nothing else, because
+nothing else it left behind is read.
 
 ``choices.csv`` has a row for every choice a delivered run recorded: the run's ids, the choice's
 name, kind and settlement, who answered it, how far it moved the priority set, its first-order
@@ -22,6 +24,20 @@ Only delivered files are read, and each field comes from the file that records i
 - ``batch_log.jsonl``: request, domain, model, replicate, status, attempts, tokens, cost, and
   the questions the batch answered by default. A run with several attempts takes the status of
   the last one and the sum of what they spent. ``batch_run.json`` stands in for a missing line.
+  ``attempts`` is the number of lines the log holds for the run, or the highest attempt number
+  one of them records when that is larger, so a line lost from the log does not lose the count.
+- ``phase`` and ``seconds_agent``, ``seconds_sweep``, ``seconds_noise_floor``, ``seconds_review``
+  and ``seconds_outputs``: the last attempt's log line, or ``batch_run.json`` when the line
+  holds none. ``phase`` is the phase the run was in when it ended: ``outputs`` for a run that
+  got as far as writing them, and the phase it was killed in for a run that passed its time
+  limit. Such a run leaves no ``batch_run.json``, so only the log has its phases. A phase the
+  run never reached has an empty cell, and so has ``seconds_noise_floor`` when the floor was
+  not measured.
+- ``delivery.json``: ``delivery_complete`` says whether every output was written, and
+  ``failed_parts`` names the parts that were not, joined with ``|`` as ``sweep.csv`` joins its
+  lists, and is empty when none failed. Both are read for a run that failed as well as one that
+  was delivered, but not for a run whose last attempt is recorded as ending before its outputs
+  were written: a file found there is an earlier attempt's.
 - ``manifest-<id>.json``: the choices, their kinds and settlements.
 - ``choice_effects.json``: for each choice, who answered it, its movement, shares, floor verdict
   and route, as the run decided them. Read first (see below).
@@ -51,6 +67,9 @@ settled the choice, and empty when nothing says. The floor verdict is the report
 choice the routing gate put to a question after the analysis: the batch log records those, and
 records no other route, so ``settle`` and ``span`` are left empty rather than worked out again.
 A cell whose source is missing or unreadable is empty. Nothing is filled in from anywhere else.
+
+A run made before phase times and ``delivery.json`` were recorded has an empty cell in each of
+the columns above that come from them, and the rest of its row is unchanged.
 """
 
 from __future__ import annotations
@@ -75,6 +94,9 @@ from run_batch import DONE_NAME, LOG_NAME, safe_name
 
 from beacon.pricing import token_totals
 
+#: The phases of a run, in order, as ``batch_run.json`` and the log name them in ``phases``.
+PHASES = ("agent", "sweep", "noise_floor", "review", "outputs")
+
 RUN_COLUMNS = [
     "request", "domain", "model", "replicate", "run_dir", "answer_kind",
     "floor", "floor_standard_error", "floor_reason",
@@ -82,6 +104,7 @@ RUN_COLUMNS = [
     "choices", "choices_rule", "choices_technical", "choices_value",
     "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
     "model_calls", "unpriced_calls", "cost_usd", "status", "attempts",
+    "phase", *(f"seconds_{phase}" for phase in PHASES), "delivery_complete", "failed_parts",
 ]
 
 CHOICE_COLUMNS = [
@@ -92,6 +115,10 @@ CHOICE_COLUMNS = [
 #: What the run wrote about each of its choices, and the two values ``effects_source`` takes.
 EFFECTS_NAME = "choice_effects.json"
 RECOMPUTED = "recomputed"
+
+#: Which outputs a run wrote and which failed, and the separator ``failed_parts`` joins names with.
+DELIVERY_NAME = "delivery.json"
+LIST_SEPARATOR = "|"
 
 #: The log's token totals and the column each one fills.
 TOKEN_COLUMNS = {
@@ -370,6 +397,52 @@ def spend(
     return totals, (round(sum(costs), 6) if costs else None)
 
 
+def attempt_count(attempts: list[dict[str, Any]]) -> int | None:
+    """How many attempts a run took: its log lines, or the highest attempt number one records.
+
+    A line carries its own attempt number. An older log has none, so its lines are counted, and
+    a log from which a line has been lost still reports the number the last line gives.
+    """
+    numbered = (whole(attempt.get("attempt")) for attempt in attempts)
+    return max([len(attempts), *(n for n in numbered if n is not None)]) or None
+
+
+def phase_facts(
+    last: dict[str, Any], done: dict[str, Any]
+) -> tuple[str | None, dict[str, float | None]]:
+    """The phase a run ended in and each phase's seconds, as its last log line recorded them.
+
+    ``batch_run.json`` stands in when the line holds none. A run killed at its time limit has no
+    ``batch_run.json``, so for it only the log has them. Nothing is recorded for an older run.
+    """
+    phase = text(last.get("phase")) or text(done.get("phase"))
+    recorded = next(
+        (p for p in (last.get("phases"), done.get("phases")) if isinstance(p, dict) and p), {}
+    )
+    return phase or None, {name: number(seconds) for name, seconds in recorded.items()}
+
+
+def delivery_facts(run_dir: Path, phase: str | None) -> dict[str, Any]:
+    """``delivery_complete`` and ``failed_parts`` from the run's ``delivery.json``, if it has one.
+
+    The file is written when the outputs are, so a run recorded as ending in an earlier phase was
+    stopped before it wrote its own and any file in its directory is an earlier attempt's. That
+    is not read. A run with no phase on record, which is every older run, is read as it stands.
+    """
+    delivery = read_dict(run_dir / DELIVERY_NAME)
+    if not delivery or phase not in (None, "outputs"):
+        return {}
+    complete, failed = delivery.get("complete"), delivery.get("failed")
+    names = None
+    if isinstance(failed, list):
+        parts = dict.fromkeys(text(f.get("part")) for f in failed if isinstance(f, dict))
+        names = LIST_SEPARATOR.join(part for part in parts if part)
+    return {
+        "delivery_complete": complete if isinstance(complete, bool) else None,
+        "failed_parts": names,
+    }
+
+
 def question_facts(
     attempts: list[dict[str, Any]], done: dict[str, Any]
 ) -> tuple[dict[str, str], set[str]]:
@@ -408,6 +481,7 @@ def collect_run(
     if not model:
         model = transcript_model(run_dir)
     tokens, cost = spend(attempts, done)
+    phase, phase_seconds = phase_facts(last, done)
     row: dict[str, Any] = dict.fromkeys(RUN_COLUMNS) | {
         "request": text(last.get("request_id")) or parts[0],
         "domain": text(last.get("domain")),
@@ -417,7 +491,10 @@ def collect_run(
         **tokens,
         "cost_usd": cost,
         "status": status,
-        "attempts": len(attempts) or None,
+        "attempts": attempt_count(attempts),
+        "phase": phase,
+        **{f"seconds_{name}": phase_seconds.get(name) for name in PHASES},
+        **delivery_facts(run_dir, phase),
     }
 
     # A run that did not finish has no outputs worth reading: anything it left is partial.

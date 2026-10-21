@@ -67,8 +67,12 @@ def _tokens(inp=1000, out=100, cache_read=0, cache_write=0, calls=3, unpriced=0)
 
 
 def _log(out: Path, request, model, replicate, *, domain="drought", status="ok", attempt=1,
-         tokens=None, cost=0.25, questions=()) -> None:
-    """One attempt line, with the fields the batch runner writes."""
+         tokens=None, cost=0.25, questions=(), phase=None, phases=None) -> None:
+    """One attempt line, with the fields the batch runner writes.
+
+    ``attempt=None`` leaves the number out and a ``phases`` of ``None`` leaves the phase record
+    out, as a log written before either was recorded does.
+    """
     out.mkdir(parents=True, exist_ok=True)
     line = {
         "request_id": request, "domain": domain, "model": model, "replicate": replicate,
@@ -77,6 +81,10 @@ def _log(out: Path, request, model, replicate, *, domain="drought", status="ok",
         "cost_usd": cost, "spent_usd": 1.0, "fetches": 2, "cache_hits": 0,
         "questions": list(questions), "error": None, "finished_at": "2026-01-01T00:00:00+00:00",
     }
+    if attempt is None:
+        del line["attempt"]
+    if phases is not None:
+        line.update({"phase": phase, "phases": phases})
     with open(out / collect.LOG_NAME, "a") as handle:
         handle.write(json.dumps(line) + "\n")
 
@@ -101,7 +109,7 @@ def _report_text(rows, trailing=()) -> str:
 
 def _write_run(out: Path, request: str, model: str, replicate: int, *, choices=None,
                answer=None, floor=None, sweep=None, report=None, transcript=None,
-               done=None) -> Path:
+               done=None, delivery=None) -> Path:
     run_dir = out / _key(request, model, replicate)
     run_dir.mkdir(parents=True, exist_ok=True)
     if choices is not None:
@@ -111,7 +119,7 @@ def _write_run(out: Path, request: str, model: str, replicate: int, *, choices=N
         manifest.delivered = True
         manifest.write(run_dir / f"manifest-{manifest.run_id}.json")
     for name, value in (("answer.json", answer), ("noise_floor.json", floor),
-                        ("batch_run.json", done)):
+                        ("batch_run.json", done), ("delivery.json", delivery)):
         if value is not None:
             (run_dir / name).write_text(json.dumps(value))
     if sweep is not None:
@@ -230,6 +238,275 @@ def test_the_floor_is_read_whole_and_says_why_when_there_is_none(tmp_path):
     assert second["floor"] is None and second["floor_standard_error"] is None
     assert second["floor_reason"] == "no input this run staged publishes a margin"
     assert third["floor"] == 0.3 and third["floor_standard_error"] is None
+
+
+# -- phases, delivery and attempts -----------------------------------------------------------
+
+PHASE_COLUMNS = [f"seconds_{phase}" for phase in collect.PHASES]
+NEW_COLUMNS = ["phase", *PHASE_COLUMNS, "delivery_complete", "failed_parts"]
+OLD_COLUMNS = [
+    "request", "domain", "model", "replicate", "run_dir", "answer_kind",
+    "floor", "floor_standard_error", "floor_reason",
+    "configurations", "configurations_failed",
+    "choices", "choices_rule", "choices_technical", "choices_value",
+    "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+    "model_calls", "unpriced_calls", "cost_usd", "status", "attempts",
+]
+PHASE_SECONDS = {"agent": 41.2, "sweep": 130.5, "noise_floor": 22.0, "review": 3.1, "outputs": 5.4}
+
+
+def _delivery(*failed_parts: str) -> dict:
+    """A delivery record as the runner writes it, with an invented error for each failed part."""
+    return {
+        "complete": not failed_parts,
+        "written": {"ranking": "ranking.csv", "report": "report.md"},
+        "failed": [
+            {"part": part, "error": f"ValueError: {part} was invented", "traceback": "..."}
+            for part in failed_parts
+        ],
+    }
+
+
+def test_the_columns_that_were_there_before_keep_their_order_and_the_new_ones_follow():
+    assert collect.RUN_COLUMNS[:len(OLD_COLUMNS)] == OLD_COLUMNS
+    assert collect.RUN_COLUMNS[len(OLD_COLUMNS):] == NEW_COLUMNS
+    assert PHASE_COLUMNS == ["seconds_agent", "seconds_sweep", "seconds_noise_floor",
+                             "seconds_review", "seconds_outputs"]
+
+
+def test_a_run_that_recorded_its_phases_has_every_seconds_column_and_its_delivery(tmp_path):
+    out = tmp_path / "batch"
+    done = {"status": "ok", "phase": "outputs", "phases": PHASE_SECONDS}
+    _write_run(out, "drought-made-up", MODEL, 1, choices=[], answer={"kind": "ranking"},
+               done=done, delivery=_delivery())
+    _log(out, "drought-made-up", MODEL, 1, phase="outputs", phases=PHASE_SECONDS)
+    # With no log line the phases are read from the run's own record.
+    _write_run(out, "drought-made-up", MODEL, 2, choices=[], answer={"kind": "ranking"},
+               done={**done, "phases": {**PHASE_SECONDS, "agent": 7.5}}, delivery=_delivery())
+    # A floor that was not measured has no phase of its own, and a phase that took no time
+    # at all is zero seconds and not an empty cell.
+    short = {"agent": 12.0, "sweep": 8.5, "review": 0.0, "outputs": 0.0}
+    _write_run(out, "drought-made-up", MODEL, 3, choices=[], delivery=_delivery())
+    _log(out, "drought-made-up", MODEL, 3, phase="outputs", phases=short)
+
+    logged, from_record, no_floor = collect.collect(out)[0]
+
+    assert [logged[c] for c in PHASE_COLUMNS] == [41.2, 130.5, 22.0, 3.1, 5.4]
+    assert logged["phase"] == "outputs"
+    assert logged["delivery_complete"] is True and logged["failed_parts"] == ""
+    assert (from_record["status"], from_record["phase"]) == ("ok", "outputs")
+    assert [from_record[c] for c in PHASE_COLUMNS] == [7.5, 130.5, 22.0, 3.1, 5.4]
+    assert from_record["delivery_complete"] is True
+    assert [no_floor[c] for c in PHASE_COLUMNS] == [12.0, 8.5, None, 0.0, 0.0]
+    assert no_floor["status"] == "ok" and no_floor["attempts"] == 1
+
+
+def test_a_run_killed_in_the_sweep_has_that_phase_and_the_seconds_of_the_phases_it_reached(
+    tmp_path,
+):
+    out = tmp_path / "batch"
+    # A run killed at its time limit leaves no batch_run.json, so the log is all there is. What
+    # it left in its directory is partial and is not read.
+    _write_run(out, "storm-made-up", MODEL, 1, answer={"kind": "ranking"},
+               sweep=(["buffer_distance", "ok"], [["250", True]]))
+    _log(out, "storm-made-up", MODEL, 1, status="timeout", cost=None, phase="sweep",
+         phases={"agent": 55.5, "sweep": 301.2})
+    # Killed before its first phase began.
+    _log(out, "storm-made-up", MODEL, 2, status="timeout", cost=None, phase=None, phases={})
+
+    sweep, early = collect.collect(out)[0]
+
+    assert (sweep["status"], sweep["phase"]) == ("timeout", "sweep")
+    assert (sweep["seconds_agent"], sweep["seconds_sweep"]) == (55.5, 301.2)
+    assert [sweep[c] for c in ("seconds_noise_floor", "seconds_review", "seconds_outputs")] == [
+        None, None, None], "phases it never reached"
+    assert sweep["delivery_complete"] is None and sweep["failed_parts"] is None
+    assert sweep["answer_kind"] is None and sweep["configurations"] is None
+    assert early["status"] == "timeout"
+    assert all(early[c] is None for c in NEW_COLUMNS)
+
+
+def test_a_run_whose_delivery_is_incomplete_lists_the_parts_that_failed(tmp_path):
+    out = tmp_path / "batch"
+    phases = {**PHASE_SECONDS, "outputs": 2.5}
+    # A part that failed twice is named once, in the order it first failed.
+    delivery = _delivery("report", "maps", "report")
+    done = {"status": "failed", "phase": "outputs", "phases": phases,
+            "error": "outputs incomplete: report, maps could not be written"}
+    _write_run(out, "storm-made-up", MODEL, 1, answer={"kind": "ranking"}, done=done,
+               delivery=delivery)
+    _log(out, "storm-made-up", MODEL, 1, status="failed", phase="outputs", phases=phases)
+    _write_run(out, "storm-made-up", MODEL, 2, done={**done, "status": "ok"},
+               delivery=_delivery("review"))
+    _write_run(out, "storm-made-up", MODEL, 3, done={**done, "status": "ok"},
+               delivery=_delivery())
+
+    failed, partial, whole_run = collect.collect(out)[0]
+
+    assert failed["status"] == "failed" and failed["phase"] == "outputs"
+    assert failed["delivery_complete"] is False
+    assert failed["failed_parts"] == "report|maps"
+    assert failed["seconds_outputs"] == 2.5 and failed["seconds_agent"] == 41.2
+    assert failed["answer_kind"] is None, "the outputs of a failed run are still not read"
+    assert (partial["delivery_complete"], partial["failed_parts"]) == (False, "review")
+    assert (whole_run["delivery_complete"], whole_run["failed_parts"]) == (True, "")
+
+
+@pytest.mark.parametrize("content, expected", [
+    ("{", (None, None)),
+    ("[]", (None, None)),
+    ('{"complete": "yes", "failed": "report"}', (None, None)),
+    ('{"complete": true}', (True, None)),
+    ('{"complete": false, "failed": [{"part": ""}, "report", {"error": "x"}]}', (False, "")),
+])
+def test_a_delivery_record_that_cannot_be_read_leaves_empty_cells(tmp_path, content, expected):
+    out = tmp_path / "batch"
+    run_dir = _write_run(out, "storm-made-up", MODEL, 1, answer={"kind": "ranking"})
+    (run_dir / "delivery.json").write_text(content)
+
+    (row,), _ = collect.collect(out)
+
+    assert (row["delivery_complete"], row["failed_parts"]) == expected
+
+
+def test_a_delivery_record_an_earlier_attempt_left_is_not_read_for_a_run_that_never_wrote_one(
+    tmp_path,
+):
+    out = tmp_path / "batch"
+    earlier = {"agent": 30.0, "sweep": 90.0, "noise_floor": 20.0, "review": 3.0, "outputs": 4.0}
+    # The first attempt failed writing its report; the second was killed in the sweep and left
+    # the first one's file where it was.
+    _write_run(out, "storm-made-up", MODEL, 1, delivery=_delivery("report"))
+    _log(out, "storm-made-up", MODEL, 1, status="failed", attempt=1, phase="outputs",
+         phases=earlier)
+    _log(out, "storm-made-up", MODEL, 1, status="timeout", attempt=2, phase="sweep",
+         phases={"agent": 33.0, "sweep": 400.0})
+    # The same file for a run whose last attempt did reach its outputs.
+    _write_run(out, "storm-made-up", MODEL, 2, delivery=_delivery("report"))
+    _log(out, "storm-made-up", MODEL, 2, status="failed", attempt=1, phase="outputs",
+         phases=earlier)
+
+    killed, reached = collect.collect(out)[0]
+
+    assert (killed["status"], killed["phase"], killed["attempts"]) == ("timeout", "sweep", 2)
+    assert killed["delivery_complete"] is None and killed["failed_parts"] is None
+    assert killed["seconds_agent"] == 33.0, "the last attempt's phases, not the first's"
+    assert (reached["delivery_complete"], reached["failed_parts"]) == (False, "report")
+
+
+def test_an_older_run_has_empty_cells_in_every_new_column_and_the_rest_of_its_row_as_before(
+    tmp_path,
+):
+    out = tmp_path / "batch"
+    # Written before phases and delivery.json were recorded: no phase keys in batch_run.json or
+    # in the log, no attempt number in the log, no delivery.json.
+    older_done = {"status": "ok", "error": None, "seconds": 20.0, "usage": [], "questions": []}
+    _write_run(
+        out, "drought-made-up", MODEL, 1,
+        choices=[_choice("buffer_distance", ChoiceKind.VALUE, Settlement.DEFAULT)],
+        answer={"kind": "ranking"}, floor={"floor": 0.18, "standard_error": 0.012},
+        sweep=(["buffer_distance", "ok", "top_k"],
+               [["250", True, "a|b"], ["500", True, "a|c"]]),
+        done=older_done,
+    )
+    _log(out, "drought-made-up", MODEL, 1, attempt=None, tokens=_tokens(5000, 400, 200, 100, 4),
+         cost=0.42)
+    _log(out, "storm-made-up", MODEL, 1, attempt=None, status="timeout", cost=None)
+    _log(out, "storm-made-up", MODEL, 1, attempt=None, status="failed", cost=0.1)
+
+    delivered, retried = collect.collect(out)[0]
+
+    assert {column: delivered[column] for column in OLD_COLUMNS} == {
+        "request": "drought-made-up", "domain": "drought", "model": MODEL, "replicate": 1,
+        "run_dir": _key("drought-made-up", MODEL, 1), "answer_kind": "ranking", "floor": 0.18,
+        "floor_standard_error": 0.012, "floor_reason": "", "configurations": 2,
+        "configurations_failed": 0, "choices": 1, "choices_rule": 0, "choices_technical": 0,
+        "choices_value": 1, "input_tokens": 5000, "output_tokens": 400,
+        "cache_read_tokens": 200, "cache_write_tokens": 100, "model_calls": 4,
+        "unpriced_calls": 0, "cost_usd": 0.42, "status": "ok", "attempts": 1,
+    }
+    assert [(c, delivered[c]) for c in NEW_COLUMNS if delivered[c] is not None] == []
+    assert (retried["status"], retried["attempts"]) == ("failed", 2)
+    assert [(c, retried[c]) for c in NEW_COLUMNS if retried[c] is not None] == []
+
+
+@pytest.mark.parametrize("phases", [
+    [],
+    "slow",
+    {"agent": "n/a", "sweep": None, "review": True, "outputs": float("nan")},
+    {"not_a_phase": 3.0},
+])
+def test_a_phase_record_that_cannot_be_read_leaves_empty_cells(tmp_path, phases):
+    out = tmp_path / "batch"
+    _log(out, "drought-made-up", MODEL, 1, phase="sweep", phases=phases)
+
+    (row,), _ = collect.collect(out)
+
+    assert row["status"] == "ok"
+    assert all(row[column] is None for column in PHASE_COLUMNS)
+
+
+def test_attempts_counts_a_run_tried_twice_under_either_age_of_log(tmp_path):
+    out = tmp_path / "batch"
+    ok = {"phase": "outputs", "phases": PHASE_SECONDS}
+    # A log that numbers its attempts.
+    _log(out, "drought-made-up", MODEL, 1, status="timeout", attempt=1, phase="sweep",
+         phases={"agent": 5.0, "sweep": 9.0})
+    _log(out, "drought-made-up", MODEL, 1, status="ok", attempt=2, **ok)
+    # A log that does not.
+    _log(out, "drought-made-up", MODEL, 2, status="failed", attempt=None)
+    _log(out, "drought-made-up", MODEL, 2, status="ok", attempt=None)
+    # A numbered log that has lost the first attempt's line.
+    _log(out, "drought-made-up", MODEL, 3, status="ok", attempt=2)
+    # An older line followed by a numbered one.
+    _log(out, "drought-made-up", MODEL, 4, status="timeout", attempt=None)
+    _log(out, "drought-made-up", MODEL, 4, status="ok", attempt=2)
+    # One attempt, and a run on disk that the log never mentions.
+    _log(out, "drought-made-up", MODEL, 5, status="ok", attempt=1)
+    _write_run(out, "drought-made-up", MODEL, 6)
+
+    runs, _ = collect.collect(out)
+
+    assert [r["attempts"] for r in runs] == [2, 2, 2, 2, 1, None]
+    assert [r["status"] for r in runs] == ["ok", "ok", "ok", "ok", "ok", ""]
+    assert runs[0]["phase"] == "outputs" and runs[0]["seconds_sweep"] == 130.5
+    assert runs[1]["phase"] is None, "an older log has no phases"
+    assert collect.attempt_count([]) is None
+
+
+def test_a_real_run_has_its_phase_seconds_and_delivery_in_the_row(tmp_path):
+    out = tmp_path / "batch"
+    from tests.test_run_batch import batch
+
+    batch.run_batch(
+        [REQUEST], [MODEL], out=out, execute=_in_process([]), top_k=2, max_steps=8,
+        prices={MODEL: {"input": 10.0, "output": 50.0}},
+    )
+
+    (run,), _ = collect.collect(out)
+
+    (line,) = [json.loads(text) for text in (out / collect.LOG_NAME).read_text().splitlines()]
+    assert run["phase"] == line["phase"] == "outputs"
+    assert [run[column] for column in PHASE_COLUMNS] == [
+        line["phases"][phase] for phase in collect.PHASES]
+    assert all(isinstance(run[column], float) and run[column] >= 0 for column in PHASE_COLUMNS)
+    assert (run["delivery_complete"], run["failed_parts"]) == (True, "")
+    assert run["attempts"] == 1
+
+
+def test_a_real_run_that_did_not_measure_the_floor_has_no_seconds_for_it(tmp_path):
+    out = tmp_path / "batch"
+    from tests.test_run_batch import batch
+
+    batch.run_batch(
+        [REQUEST], [MODEL], out=out, execute=_in_process([]), top_k=2, max_steps=8,
+        prices={MODEL: {"input": 10.0, "output": 50.0}}, measure_noise_floor=False,
+    )
+
+    (run,), _ = collect.collect(out)
+
+    assert run["seconds_noise_floor"] is None
+    assert all(run[c] is not None for c in PHASE_COLUMNS if c != "seconds_noise_floor")
 
 
 # -- choices by kind -------------------------------------------------------------------------
