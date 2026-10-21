@@ -20,13 +20,15 @@ The rules, by kind:
   the sweep varied moves. A referent that is not the answer, a recorded choice or a known output
   is undecidable; the known outputs are ``top_k``, ``answer_value``, the columns of
   ``ranking.csv``, the score columns ``answer.json`` names, and the files in the run directory.
-  Any other referent is inconsistent when nothing was measured: no sweep.csv, no configuration
-  that ran, or a known output the sweep did not measure. A measured output that stayed the same
-  in every configuration that ran is consistent when at least two ran; with one there is nothing
-  to compare, so it is undecidable. A recorded choice the sweep did not vary, because sweep.csv
-  lacks it or it took one level among the configurations that ran, is undecidable. An output
-  that moved is undecidable here, because whether it moved too much for the wording is a
-  judgement.
+  Otherwise the claim is inconsistent when nothing was measured: no sweep.csv, no configuration
+  that ran, a known output the sweep did not measure, or a ranking sweep with no ``top_k``
+  column. A single-number sweep with no ``answer_value`` column was written before that column
+  existed, so the run predates the recorded values and the claim is undecidable, for the answer
+  and for a recorded choice alike. A measured output that stayed the same in every configuration
+  that ran is consistent when at least two ran; with one there is nothing to compare, so it is
+  undecidable. A recorded choice the sweep did not vary, because sweep.csv lacks it or it took
+  one level among the configurations that ran, is undecidable. An output that moved is
+  undecidable here, because whether it moved too much for the wording is a judgement.
 * ``noise_floor``: a statement is read by what it claims. One that quotes a number is compared
   with the floor: a floor computed over top-k sets is inconsistent with a single-number answer,
   a number quoted when no floor was measured is inconsistent, and a number quoted for a measured
@@ -370,12 +372,9 @@ def _robustness(run: _Run, claim: LinkedClaim):
         return "inconsistent", "no configuration of the sweep ran", {"configurations": 0}
 
     if referent in ("answer", measured):
-        if measured not in ran[0]:
-            return (
-                "inconsistent",
-                f"sweep.csv records no {measured}, so {described} was not measured",
-                {"columns": sorted(ran[0])},
-            )
+        unrecorded = _unrecorded(ran, measured, described, {})
+        if unrecorded:
+            return unrecorded
         return _stability([_output(row, measured) for row in ran], described, measured)
 
     if referent in run.choices:
@@ -399,6 +398,24 @@ def _known_outputs(run: _Run) -> set[str]:
     names |= set(_header(run.directory / "ranking.csv"))
     names |= {path.name for path in run.directory.iterdir() if path.is_file()}
     return {str(name) for name in names if name}
+
+
+def _unrecorded(ran: list, measured: str, described: str, evidence: dict):
+    """The verdict when sweep.csv has no column for the output it measures, else ``None``.
+
+    A single number is recorded as ``answer_value``; a sweep written before that column existed
+    has none, which says nothing about the claim, so that case is undecidable.
+    """
+    if measured in ran[0]:
+        return None
+    evidence = {**evidence, "columns": sorted(ran[0])}
+    if measured == "answer_value":
+        return "undecidable", "this run predates the recorded values", evidence
+    return (
+        "inconsistent",
+        f"sweep.csv records no {measured}, so {described} was not measured",
+        evidence,
+    )
 
 
 def _stability(outputs: list[Any], described: str, measured: str):
@@ -440,12 +457,9 @@ def _stable_under(run: _Run, ran: list, choice: str, measured: str, described: s
             f"the sweep did not vary {choice!r}",
             {"choice": choice, "levels": sorted(levels)},
         )
-    if measured not in ran[0]:
-        return (
-            "inconsistent",
-            f"sweep.csv records no {measured}, so {described} was not measured",
-            {"choice": choice},
-        )
+    unrecorded = _unrecorded(ran, measured, described, {"choice": choice})
+    if unrecorded:
+        return unrecorded
     others = [c for c in ran[0] if c not in _SWEEP_OUTPUTS and c != choice]
     groups: dict[tuple, list[Any]] = {}
     for row in ran:

@@ -295,11 +295,25 @@ def test_a_number_answer_is_measured_by_answer_value_not_by_a_top_set(tmp_path):
     assert _verdict(moved, _claim("robustness", "answer", "barely moves")) == "undecidable"
 
 
-def test_a_number_answer_whose_sweep_recorded_no_number_was_not_measured(tmp_path):
+def test_a_number_answer_whose_sweep_predates_the_recorded_values_is_undecidable(tmp_path):
     rows = [{"weighting": w, "ok": True, "top_k": "(the answer)"} for w in (0.2, 0.8)]
-    run = _run(tmp_path, kind="number", value=7.0, sweep=rows)
+    run = _run(tmp_path, kind="number", value=7.0, sweep=rows, choices=[WEIGHTING])
 
-    assert _verdict(run, _claim("robustness", "answer", "the count is stable")) == "inconsistent"
+    for referent in ("answer", "answer_value", "weighting"):
+        result = audit_claim(run, _claim("robustness", referent, "the count is stable"), DICTIONARY)
+        assert result.verdict == "undecidable", referent
+        assert result.reason == "this run predates the recorded values"
+        assert "answer_value" not in result.evidence["columns"]
+
+
+def test_a_ranking_sweep_with_no_top_set_column_did_not_measure_the_top_set(tmp_path):
+    rows = [{"weighting": w, "ok": True} for w in (0.2, 0.8)]
+    run = _run(tmp_path, sweep=rows, choices=[WEIGHTING])
+
+    for referent in ("answer", "top_k", "weighting"):
+        result = audit_claim(run, _claim("robustness", referent, "the set is stable"), DICTIONARY)
+        assert result.verdict == "inconsistent", referent
+        assert "records no top_k" in result.reason
 
 
 def test_no_sweep_or_no_configuration_that_ran_measures_nothing(tmp_path):
