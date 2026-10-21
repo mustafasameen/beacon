@@ -163,18 +163,23 @@ def test_a_thousand_draws_reproduce_the_two_hundred_draw_floor(tmp_path, in_proc
 def test_perturbing_zero_margins_reports_the_verdict_that_flips(tmp_path, in_process):
     # The two leading tracts publish margins of zero, so held at zero nothing can overtake the
     # leader and the floor is 0. Drawn with the column's smallest non-zero margin, 16.45, the
-    # second overtakes the first in about a quarter of the draws.
+    # second overtakes the first in about a quarter of the draws. The last tract's estimate is
+    # controlled, held in both variants and counted in both.
     effects = [
         _effect(CHOICE, 0.1, "above"),
         _effect("made_up_weight", 0.9, "above"),
         _effect("made_up_source", None, "not varied", kind="rule"),
     ]
-    run = _run(tmp_path, _layer([100.5, 90.5, 10.5], [0, 0, 16.45]), effects=effects)
+    run = _run(tmp_path, _layer([100.5, 90.5, 10.5, 5.5], [0, 0, 16.45, -555555555]),
+               effects=effects)
 
     held = _measure(run)
     perturbed = _measure(run, "--zero-margins", "perturb")
 
     assert held["floor"] == 0.0 and held["reproduces_run"] is True
+    assert held["controlled_margins"] == perturbed["controlled_margins"] == {
+        "acs_made_up": {MARGIN: 1}
+    }
     assert held["verdicts_changed"] == []
     assert perturbed["variant"] == "draws200-zeros_perturb-seed0"
     assert 0.15 < perturbed["floor"] < 0.35

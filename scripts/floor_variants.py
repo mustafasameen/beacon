@@ -20,7 +20,9 @@ What a variant changes:
 - ``--zero-margins``: ``hold`` keeps an estimate whose published margin is exactly zero at its
   published value, as a run does. ``perturb`` draws it with the smallest non-zero margin
   published in the same column. Missing margins and negative publisher codes stay as they are,
-  and the analysis still reads the published margins.
+  and the analysis still reads the published margins. An estimate whose margin is the ACS code
+  for a controlled estimate, -555555555, has no sampling error by construction and is held in
+  every variant; each file counts those cells.
 - ``--replicates``: a folder of Census variance replicate tables. Each estimate of the run's ACS
   layers that has replicates for its tract is drawn from them instead of from its margin: draw
   ``i`` takes replicate ``i + 1`` for every such estimate at once, so the estimates move together
@@ -79,6 +81,10 @@ from beacon.sources.census_acs import acs_margin_of
 RUN_DRAWS = 200
 RUN_SEED = 0
 DEFAULT_K = 20
+
+#: The ACS margin of an estimate controlled to have no sampling error, such as a population total
+#: fixed to the official estimate.
+CONTROLLED = -555555555
 
 #: How many variance replicates the Census Bureau publishes for each ACS estimate.
 REPLICATES = 80
@@ -153,6 +159,16 @@ def copy_run(run_dir: Path, copy: Path) -> None:
 
 
 # -- zero margins -----------------------------------------------------------------------------
+
+
+def controlled_margins(frame: pd.DataFrame) -> dict[str, int]:
+    """How many cells of each margin column carry the code for a controlled estimate."""
+    counts = {}
+    for _estimate, margin in estimate_margin_pairs(list(frame.columns)):
+        found = int((_numbers(frame[margin]) == CONTROLLED).sum())
+        if found:
+            counts[margin] = found
+    return counts
 
 
 def widen_zero_margins(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, dict[str, Any]]]:
@@ -499,12 +515,20 @@ def measure_variant(
     # The run's own rule is no redraw at all, so its setting is measured exactly as a run is.
     redraw: Any = perturb_zero_margins if zero_margins == "perturb" else None
     skipped = None
-    if not answer_is_number and (zero_margins == "perturb" or replicates is not None):
+    if not answer_is_number:
         try:
             frames, svi_name = _floor_layers(rebuilt.workspace)
+            result["controlled_margins"] = {
+                layer: counts for layer, frame in sorted(frames.items())
+                if (counts := controlled_margins(frame))
+            }
         except Exception as exc:  # noqa: BLE001 -- measure_run_floor names the same failure
             frames, svi_name = {}, None
-            skipped = f"the staged layers could not be read: {type(exc).__name__}: {exc}"[:300]
+            result["controlled_margins"] = None
+            # The run's own rule goes on to measure_run_floor, which gives its own reason.
+            if zero_margins == "perturb" or replicates is not None:
+                skipped = f"the staged layers could not be read: {type(exc).__name__}: {exc}"
+                skipped = skipped[:300]
         if zero_margins == "perturb":
             result["zero_margins"] = {
                 layer: changed for layer, frame in sorted(frames.items())
