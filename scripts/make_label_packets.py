@@ -15,23 +15,38 @@ each packet id to its model, replicate, request and source run, and which is nev
 expert. It is written outside ``--dest``; a path inside it is refused, and so is a key file that
 already exists, because overwriting one would leave the packets it described unattributable.
 
-A packet holds, and only holds:
+A packet has two stages, each a folder an expert opens at its own step, and holds only this:
 
-* ``report.md``, cut at ``## Reliability review`` with ``## What the agent did`` dropped, by the
-  same function the verifier's copy of a run uses;
-* ``ranking.csv``, or ``answer.json`` when the run answered with one number rather than a ranking;
-* ``choices.json``, written from the run's manifest with only ``name``, ``kind``, ``taken`` and
-  ``alternatives`` for each choice, and ``question`` when there is one;
-* the top-level ``.png`` maps of the run, when it has any, except the maps of a choice's
-  alternatives (``alternatives_<choice>.png``), which are drawn only for the choices the run put
-  to a person and so would tell an expert how each choice was routed;
-* the image files in the run's ``agent_figures`` folder, the figures the agent drew, in an
-  ``agent_figures`` folder of the packet under the names they have there.
+* ``stage1/``, where each choice is labelled. Nothing in it says how the choices behaved or how
+  the agent classed them:
+
+  * ``request.txt``, the request as the batch gave it;
+  * ``ranking.csv``, or ``answer.json`` when the run answered with one number rather than a
+    ranking;
+  * ``report.md``, cut at ``## Reliability review`` and without every section the report writes
+    itself except ``## Which data it chose, and what it passed over``: the agent's account of
+    its work, the five sections on how the choices behaved (what each cost, what the weighting
+    decides, whom the answer serves, how stable it is, what was put to a person), and the notes
+    on figures and on outputs that could not be produced. The agent's own sections stay;
+  * ``agent_figures/``, the figures the agent drew, under the names they have in the run;
+  * ``priority_map.png``, the one system map drawn the same way in every ranking run;
+  * ``choices.json``, each recorded choice with only ``name``, ``taken`` and ``alternatives``.
+
+* ``stage2/``, where the run is read for defects, as delivered:
+
+  * ``report.md``, cut at ``## Reliability review`` and without ``## What the agent did``, by the
+    same function the verifier's copy of a run uses, so its floor statements are all there;
+  * every system map at the top of the run, the maps of a choice's alternatives, the selection
+    frequency map and the trade-off curve included;
+  * ``choices.json`` with ``kind`` added, and ``question`` when the choice has one.
+
+Every heading taken out of each stage's report is listed for that packet in the key file.
 
 The files are named here, not the files that are left out, so a file a later version of the batch
 writes stays out until it is added. ``review.json``, ``review.md``, ``verification.json``,
-``transcript.jsonl``, the batch logs and specs, the manifest itself (its notes and rationales can
-name the model), ``sweep.csv`` and everything else are never copied.
+``choice_effects.json``, ``lineage.json``, ``transcript.jsonl``, the batch logs and specs, the
+manifest itself (its notes and rationales can name the model), ``sweep.csv`` and everything else
+are never copied.
 
 Blindness. Packet ids come from ``secrets``, so nothing about the run can be recovered from an id,
 and a seed cannot reproduce them. ``--seed`` fixes only the shuffle, which also sets the order the
@@ -64,9 +79,10 @@ for _path in (REPO / "src", Path(__file__).resolve().parent):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+from beacon.agent import report_sections as sections
 from beacon.agent.workspace import FIGURE_SUFFIXES
 from beacon.routing import ROUTE_KINDS
-from beacon.verify.run_copy import report_for_reading
+from beacon.verify.run_copy import REVIEW_HEADING, report_for_reading
 from run_batch import DONE_NAME, SPEC_NAME, load_requests, safe_name
 
 INDEX_NAME = "packets.json"
@@ -75,13 +91,21 @@ RANKING_NAME = "ranking.csv"
 ANSWER_NAME = "answer.json"
 CHOICES_NAME = "choices.json"
 MANIFEST_PATTERN = "manifest-*.json"
+REQUEST_NAME = "request.txt"
 MAP_PATTERN = "*.png"
-#: Maps drawn only for choices routed to a person; never copied, since experts are blind to routing.
-ROUTING_MAP_PREFIX = "alternatives_"
+#: The one system map in stage 1: drawn the same way in every ranking run.
+PRIORITY_MAP = "priority_map.png"
 FIGURES_NAME = "agent_figures"
+STAGE1 = "stage1"
+STAGE2 = "stage2"
 
-#: What each recorded choice keeps; ``question`` is added when the choice has one.
-CHOICE_FIELDS = ("name", "kind", "taken", "alternatives")
+#: What each recorded choice keeps, by stage. Stage 2 also keeps ``question`` when there is one.
+STAGE1_CHOICE_FIELDS = ("name", "taken", "alternatives")
+STAGE2_CHOICE_FIELDS = ("name", "kind", "taken", "alternatives")
+
+#: The sections taken out of the stage-1 report beyond the agent's account of its work: every
+#: section the report writes itself except the data it chose.
+STAGE1_DROPPED = tuple(h for h in sections.SYSTEM_SECTIONS if h != sections.DATA_CHOSEN)
 
 #: What replaces the model's name wherever it turns up in copied text.
 REDACTED = "[model]"
@@ -151,8 +175,10 @@ def answer_file(run_dir: Path) -> str | None:
     return None
 
 
-def choice_records(run_dir: Path) -> list[dict[str, Any]] | None:
-    """The run's choices from its manifest, cut to the named fields; ``None`` with no manifest."""
+def choice_records(
+    run_dir: Path, fields: tuple[str, ...], *, with_question: bool
+) -> list[dict[str, Any]] | None:
+    """The run's choices from its manifest, cut to ``fields``; ``None`` with no manifest."""
     manifests = [p for p in run_dir.glob(MANIFEST_PATTERN) if _regular(run_dir, p)]
     if not manifests:
         return None
@@ -163,20 +189,49 @@ def choice_records(run_dir: Path) -> list[dict[str, Any]] | None:
     for choice in manifest["choices"]:
         if not isinstance(choice, dict):
             continue
-        record = {field: choice.get(field) for field in CHOICE_FIELDS}
+        record = {field: choice.get(field) for field in fields}
         question = choice.get("question")
-        if isinstance(question, str) and question.strip():
+        if with_question and isinstance(question, str) and question.strip():
             record["question"] = question
         records.append(record)
     return records
 
 
 def map_files(run_dir: Path) -> list[Path]:
-    """The maps at the top of the run directory, whoever drew them, but no routing map."""
-    return sorted(
-        p for p in run_dir.glob(MAP_PATTERN)
-        if _regular(run_dir, p) and not p.name.startswith(ROUTING_MAP_PREFIX)
-    )
+    """The system maps at the top of the run directory; the agent's figures are in their folder."""
+    return sorted(p for p in run_dir.glob(MAP_PATTERN) if _regular(run_dir, p))
+
+
+def drop_sections(text: str, headings: tuple[str, ...]) -> tuple[str, list[str]]:
+    """``text`` without the ``## `` sections under ``headings``, and the headings taken out."""
+    kept: list[str] = []
+    removed: list[str] = []
+    dropping = False
+    for line in text.splitlines(keepends=True):
+        if line.startswith("## "):
+            heading = line[3:].strip()
+            dropping = heading in headings
+            if dropping:
+                removed.append(heading)
+        if not dropping:
+            kept.append(line)
+    return "".join(kept).rstrip("\n") + "\n", removed
+
+
+def stage_report(text: str, dropped: tuple[str, ...] = ()) -> tuple[str, list[str]]:
+    """The report as one stage reads it, and every heading taken out of it.
+
+    Always cut at the reliability review and without the agent's account of its work, by the
+    function the verifier's copy of a run uses; then also without the sections in ``dropped``.
+    """
+    head, cut, _ = text.partition(REVIEW_HEADING)
+    removed = [sections.RELIABILITY_REVIEW] if cut else []
+    removed += [
+        line[3:].strip() for line in head.splitlines()
+        if line.startswith("## ") and line[3:].strip() == sections.AGENT_DID
+    ]
+    readable, taken_out = drop_sections(report_for_reading(text), dropped)
+    return readable, removed + taken_out
 
 
 def agent_figure_files(run_dir: Path) -> list[Path]:
@@ -273,40 +328,22 @@ def names_the_model(data: bytes, pattern: re.Pattern[str] | None) -> bool:
 
 
 def build_packet(run: Run, model: str, packet_dir: Path) -> dict[str, Any]:
-    """Write one packet and return its entry for the key file."""
+    """Write one packet, both stages, and return its entry for the key file."""
     packet_dir.mkdir(parents=True)
     pattern = model_pattern(model, run.model_dir)
     files: list[str] = []
     redactions: dict[str, int] = {}
     warnings: list[str] = []
-    omitted: list[str] = []
+    maps_omitted: list[str] = []
+    figures_omitted: list[str] = []
+    removed: dict[str, list[str]] = {}
 
-    def put(name: str, text: str, count: int) -> None:
-        (packet_dir / name).write_text(text)
+    def put(path: Path, text: str, count: int) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        name = path.relative_to(packet_dir).as_posix()
         files.append(name)
         redactions[name] = count
-
-    report = (run.path / REPORT_NAME).read_text(errors="replace")
-    put(REPORT_NAME, *redact_text(report_for_reading(report), pattern))
-
-    chosen = answer_file(run.path)
-    text = (run.path / chosen).read_text(errors="replace")
-    if chosen == ANSWER_NAME:
-        data = _read_json(run.path / ANSWER_NAME)
-        if data is None:
-            put(chosen, *redact_text(text, pattern))
-        else:
-            data, count = redact_value(data, pattern)
-            put(chosen, json.dumps(data, indent=2, default=str), count)
-    else:
-        put(chosen, *redact_text(text, pattern))
-
-    choices = choice_records(run.path)
-    if choices is None:
-        warnings.append("no readable manifest, so there is no choices.json")
-    else:
-        choices, count = redact_value(choices, pattern)
-        put(CHOICES_NAME, json.dumps(choices, indent=2, default=str), count)
 
     def copy_image(source: Path, folder: Path) -> bool:
         """Copy one image into ``folder`` unless its name or its bytes hold the model's name."""
@@ -314,19 +351,52 @@ def build_packet(run: Run, model: str, packet_dir: Path) -> dict[str, Any]:
             source.read_bytes(), pattern
         ):
             return False
-        folder.mkdir(exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, folder / source.name)
         files.append((folder / source.name).relative_to(packet_dir).as_posix())
         return True
 
-    for source in map_files(run.path):
-        if not copy_image(source, packet_dir):
-            omitted.append(source.name)
+    def put_choices(folder: Path, fields: tuple[str, ...], with_question: bool) -> None:
+        choices = choice_records(run.path, fields, with_question=with_question)
+        if choices is None:
+            return
+        choices, count = redact_value(choices, pattern)
+        put(folder / CHOICES_NAME, json.dumps(choices, indent=2, default=str), count)
 
-    figures_omitted: list[str] = []
+    report = (run.path / REPORT_NAME).read_text(errors="replace")
+    if choice_records(run.path, STAGE1_CHOICE_FIELDS, with_question=False) is None:
+        warnings.append("no readable manifest, so there is no choices.json")
+
+    # Stage 1: labelled per choice, with nothing about how the choices behaved.
+    first = packet_dir / STAGE1
+    put(first / REQUEST_NAME, *redact_text(str(run.request.get("prompt", "")).strip() + "\n",
+                                          pattern))
+    chosen = answer_file(run.path)
+    text = (run.path / chosen).read_text(errors="replace")
+    data = _read_json(run.path / ANSWER_NAME) if chosen == ANSWER_NAME else None
+    if data is not None:
+        data, count = redact_value(data, pattern)
+        put(first / chosen, json.dumps(data, indent=2, default=str), count)
+    else:
+        put(first / chosen, *redact_text(text, pattern))
+    readable, removed[STAGE1] = stage_report(report, STAGE1_DROPPED)
+    put(first / REPORT_NAME, *redact_text(readable, pattern))
     for source in agent_figure_files(run.path):
-        if not copy_image(source, packet_dir / FIGURES_NAME):
+        if not copy_image(source, first / FIGURES_NAME):
             figures_omitted.append(source.name)
+    for source in map_files(run.path):
+        if source.name == PRIORITY_MAP and not copy_image(source, first):
+            maps_omitted.append(source.name)
+    put_choices(first, STAGE1_CHOICE_FIELDS, with_question=False)
+
+    # Stage 2: read for defects in the run as delivered, its floor statements included.
+    second = packet_dir / STAGE2
+    readable, removed[STAGE2] = stage_report(report)
+    put(second / REPORT_NAME, *redact_text(readable, pattern))
+    for source in map_files(run.path):
+        if not copy_image(source, second) and source.name not in maps_omitted:
+            maps_omitted.append(source.name)
+    put_choices(second, STAGE2_CHOICE_FIELDS, with_question=True)
 
     return {
         "model": model,
@@ -338,7 +408,8 @@ def build_packet(run: Run, model: str, packet_dir: Path) -> dict[str, Any]:
         "files": files,
         "redactions": redactions,
         "redactions_total": sum(redactions.values()),
-        "maps_left_out": omitted,
+        "sections_removed": removed,
+        "maps_left_out": maps_omitted,
         "agent_figures_left_out": figures_omitted,
         "warnings": warnings,
     }

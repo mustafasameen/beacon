@@ -500,9 +500,7 @@ def test_the_report_puts_the_weighting_before_the_statistical_stability(tmp_path
     from beacon.agent import orchestrate
 
     source = inspect.getsource(orchestrate._report)
-    assert source.index("## What the weighting decides") < source.index(
-        "## How stable the answer is"
-    )
+    assert source.index("sections.WEIGHTING") < source.index("sections.STABILITY")
 
 
 def test_the_report_never_says_nobody_was_asked_beside_what_somebody_said():
@@ -538,11 +536,7 @@ def test_the_agent_s_sections_come_before_the_evidence_and_the_evidence_is_fixed
 
     source = inspect.getsource(orchestrate._report)
     agent_sections = source.index('result_meta_of(run).get("sections")')
-    for fixed in (
-        '"## What the agent did"',
-        '"## The choices it made, and what each cost"',
-        '"## What was put to a person, and what they said"',
-    ):
+    for fixed in ("sections.AGENT_DID", "sections.CHOICES_COST", "sections.PUT_TO_A_PERSON"):
         assert source.index(fixed) > agent_sections, (
             f"{fixed} must stay after the agent's own account"
         )
@@ -609,12 +603,12 @@ def test_the_report_names_the_sources_passed_over_and_says_they_were_not_varied(
     from beacon.agent import orchestrate
 
     source = inspect.getsource(orchestrate._report)
-    assert "Which data it chose, and what it passed over" in source
+    assert "sections.DATA_CHOSEN" in source
     assert "Registered and not used" in source
     # It must say plainly that this one is outside the sensitivity analysis.
     assert "does **not** cover" in source
     # And it must come before the choices that were measured, not after them as a footnote.
-    assert source.index("Which data it chose") < source.index("The choices it made")
+    assert source.index("sections.DATA_CHOSEN") < source.index("sections.CHOICES_COST")
 
 
 @pytest.mark.parametrize(

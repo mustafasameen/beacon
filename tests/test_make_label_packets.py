@@ -57,6 +57,7 @@ FORBIDDEN = {
     "workspace/run-state.json": '{"messages": ["LEAK-RUN-STATE"]}',
     "workspace/choices.json": '{"weighting": "LEAK-WORKSPACE-CHOICES"}',
     "workspace/result.csv": "unit,score\nLEAK-WORKSPACE-RESULT,1\n",
+    "lineage.json": '{"derived_kind": "money", "reason": "LEAK-LINEAGE"}',
     "choice_effects.json": json.dumps([{
         "name": "weighting", "kind": "value", "settled_by": "default",
         "answered_by": "LEAK-CHOICE-EFFECTS", "movement": 0.3, "first_order": 0.2, "total": 0.4,
@@ -69,7 +70,17 @@ LEAKS = [re.search(r"LEAK-[A-Z-]+", text).group(0) for text in FORBIDDEN.values(
     "LEAK-ANSWERED-BY",
 ]
 
-ALLOWED_NAMES = {"report.md", "ranking.csv", "answer.json", "choices.json"}
+#: What a packet of an ordinary ranking run holds, by its path in the packet.
+PACKET_FILES = {
+    "stage1/request.txt", "stage1/ranking.csv", "stage1/report.md", "stage1/choices.json",
+    "stage1/priority_map.png", "stage2/report.md", "stage2/choices.json",
+    "stage2/priority_map.png",
+}
+
+SYSTEM_MAPS = (
+    "priority_map.png", "selection_frequency_map.png", "alternatives_weighting.png",
+    "tradeoff_curve.png",
+)
 
 
 def _report(body: str = "") -> str:
@@ -170,6 +181,25 @@ def build(tmp_path: Path, out: Path, name: str = "one", **kwargs) -> tuple[Path,
     return dest, key, summary
 
 
+def full_report() -> str:
+    """A report with the agent's own sections and every section the report writes itself."""
+    from beacon.agent import report_sections as sections
+
+    own = (
+        "# Made-up flood report\n\n**Request.** rank three made-up units\n\n"
+        "## What the answer is\n\nUnit a comes first.\n\n"
+        "## Why the second unit matters\n\nUnit b holds the made-up depot.\n\n"
+    )
+    system = "".join(
+        f"## {heading}\n\nSYSTEM-SECTION {heading}\n\n" for heading in sections.SYSTEM_SECTIONS
+    )
+    return own + system + "## Reliability review\n\nLEAK-REVIEW-SECTION\n"
+
+
+def _stage(folder: Path, stage: int) -> Path:
+    return folder / f"stage{stage}"
+
+
 def packet_files(dest: Path) -> dict[str, list[Path]]:
     return {
         folder.name: sorted(p for p in folder.rglob("*") if p.is_file())
@@ -202,12 +232,8 @@ def test_a_packet_holds_only_the_named_files(tmp_path, batch):
     assert summary["built"] == 8
     folders = packet_files(dest)
     assert len(folders) == 8
-    for files in folders.values():
-        assert {p.name for p in files} <= ALLOWED_NAMES | {"priority_map.png"}
-        assert all(p.parent.name in folders for p in files)  # nothing in a sub-folder
-        assert {"report.md", "ranking.csv", "choices.json", "priority_map.png"} == {
-            p.name for p in files
-        }
+    for packet_id, files in folders.items():
+        assert {p.relative_to(dest / packet_id).as_posix() for p in files} == PACKET_FILES
 
 
 def test_nothing_forbidden_reaches_a_packet(tmp_path, batch):
@@ -234,9 +260,11 @@ def test_the_choice_effects_file_is_never_copied_and_no_route_reaches_a_packet(t
     assert '"route"' not in text and "floor_verdict" not in text
     for folder in dest.iterdir():
         if folder.is_dir():
-            choices = json.loads((folder / "choices.json").read_text())
+            first = json.loads((_stage(folder, 1) / "choices.json").read_text())
+            second = json.loads((_stage(folder, 2) / "choices.json").read_text())
+            assert all(set(c) == {"name", "taken", "alternatives"} for c in first)
             assert all(set(c) <= {"name", "kind", "taken", "alternatives", "question"}
-                       for c in choices)
+                       for c in second)
 
 
 def test_a_stray_file_in_a_run_is_not_copied(tmp_path):
@@ -269,16 +297,21 @@ def test_a_link_out_of_the_run_is_not_followed(tmp_path):
 def test_the_report_is_cut_at_the_review_and_loses_what_the_agent_did(tmp_path, batch):
     dest, _key, _ = build(tmp_path, batch)
 
-    for files in packet_files(dest).values():
-        report = next(p for p in files if p.name == "report.md").read_text()
-        assert "## Reliability review" not in report
-        assert "LEAK-REVIEW-SECTION" not in report
-        assert "## What the agent did" not in report
-        assert "LEAK-AGENT-ACCOUNT" not in report
-        assert "## What the answer is" in report
-        assert "Unit a comes first" in report
-        assert "## How stable the answer is" in report  # after the dropped section, kept
-        assert report.endswith("\n") and not report.endswith("\n\n")
+    for folder in dest.iterdir():
+        if not folder.is_dir():
+            continue
+        for stage in (1, 2):
+            report = (_stage(folder, stage) / "report.md").read_text()
+            assert "## Reliability review" not in report
+            assert "LEAK-REVIEW-SECTION" not in report
+            assert "## What the agent did" not in report
+            assert "LEAK-AGENT-ACCOUNT" not in report
+            assert "## What the answer is" in report
+            assert "Unit a comes first" in report
+            assert report.endswith("\n") and not report.endswith("\n\n")
+        # A section on how the choices behaved, after the dropped one: kept for the defects only.
+        assert "## How stable the answer is" in (_stage(folder, 2) / "report.md").read_text()
+        assert "## How stable the answer is" not in (_stage(folder, 1) / "report.md").read_text()
 
 
 def test_the_report_is_cut_by_the_function_the_verifier_uses(tmp_path):
@@ -289,9 +322,63 @@ def test_the_report_is_cut_by_the_function_the_verifier_uses(tmp_path):
     dest, _key, _ = build(tmp_path, out)
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
-    assert (folder / "report.md").read_text() == report_for_reading(
+    assert (_stage(folder, 2) / "report.md").read_text() == report_for_reading(
         (run / "report.md").read_text()
     )
+
+
+def test_the_first_stage_report_holds_only_the_agents_sections_and_the_data_it_chose(tmp_path):
+    from beacon.agent import report_sections as sections
+
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID, report=full_report())
+    dest, key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    first = (_stage(folder, 1) / "report.md").read_text()
+    second = (_stage(folder, 2) / "report.md").read_text()
+    headings = [line[3:] for line in first.splitlines() if line.startswith("## ")]
+    entry = json.loads(key.read_text())["packets"][folder.name]
+
+    assert headings == [
+        "What the answer is", "Why the second unit matters", sections.DATA_CHOSEN,
+    ]
+    assert first.count("SYSTEM-SECTION") == 1
+    assert "Unit b holds the made-up depot." in first
+    removed_first = [h for h in sections.SYSTEM_SECTIONS if h != sections.DATA_CHOSEN]
+    assert entry["sections_removed"]["stage1"] == [sections.RELIABILITY_REVIEW, *removed_first]
+    assert entry["sections_removed"]["stage2"] == [
+        sections.RELIABILITY_REVIEW, sections.AGENT_DID,
+    ]
+    for heading in sections.CHOICE_BEHAVIOUR:
+        assert f"## {heading}" in second and f"## {heading}" not in first
+    assert "LEAK-REVIEW-SECTION" not in first + second
+
+
+def test_the_report_headings_are_the_ones_the_report_writer_writes():
+    import inspect
+
+    from beacon.agent import orchestrate
+    from beacon.agent import report_sections as sections
+
+    source = inspect.getsource(orchestrate._report)
+    for name in ("AGENT_DID", "DATA_CHOSEN", "CHOICES_COST", "WEIGHTING", "SERVES", "STABILITY",
+                 "FIGURES", "NOT_PRODUCED", "PUT_TO_A_PERSON"):
+        assert f"sections.{name}" in source, name
+    assert len(sections.SYSTEM_SECTIONS) == 9
+    # Every heading is written from a constant or from the agent's own section, never a literal.
+    assert '"## ' not in source.replace('f"## {', "")
+
+
+def test_the_first_stage_holds_the_request_text(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID)
+    dest, _key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+
+    assert (_stage(folder, 1) / "request.txt").read_text() == "rank three made-up units\n"
+    assert not (_stage(folder, 2) / "request.txt").exists()
 
 
 # -- the choices -----------------------------------------------------------------------------
@@ -303,9 +390,15 @@ def test_choices_hold_the_named_fields_and_a_question_when_there_is_one(tmp_path
     dest, _key, _ = build(tmp_path, out)
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
-    choices = json.loads((folder / "choices.json").read_text())
+    first = json.loads((_stage(folder, 1) / "choices.json").read_text())
+    second = json.loads((_stage(folder, 2) / "choices.json").read_text())
 
-    assert choices == [
+    assert first == [
+        {"name": "weighting", "taken": 0.5, "alternatives": [0.2, 0.8]},
+        {"name": "join", "taken": "centroid", "alternatives": ["overlap", "nearest"]},
+    ]
+    assert all(len(c) == 3 for c in first)
+    assert second == [
         {
             "name": "weighting", "kind": "value", "taken": 0.5, "alternatives": [0.2, 0.8],
             "question": "How much should need count?",
@@ -313,9 +406,11 @@ def test_choices_hold_the_named_fields_and_a_question_when_there_is_one(tmp_path
         {"name": "join", "kind": "technical", "taken": "centroid",
          "alternatives": ["overlap", "nearest"]},
     ]
-    text = (folder / "choices.json").read_text()
-    for withheld in ("rationale", "settled_by", "said", "stage", "LEAK-"):
-        assert withheld not in text
+    for stage in (1, 2):
+        text = (_stage(folder, stage) / "choices.json").read_text()
+        for withheld in ("rationale", "settled_by", "said", "answered_by", "LEAK-"):
+            assert withheld not in text
+    assert "question" not in (_stage(folder, 1) / "choices.json").read_text()
 
 
 def test_a_blank_question_is_left_out(tmp_path):
@@ -324,7 +419,7 @@ def test_a_blank_question_is_left_out(tmp_path):
     dest, _key, _ = build(tmp_path, out)
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
-    first = json.loads((folder / "choices.json").read_text())[0]
+    first = json.loads((_stage(folder, 2) / "choices.json").read_text())[0]
 
     assert "question" not in first
 
@@ -338,35 +433,34 @@ def test_a_run_with_no_manifest_still_gets_a_packet_without_choices(tmp_path):
     entry = json.loads(key.read_text())["packets"][folder.name]
 
     assert summary["built"] == 1
-    assert not (folder / "choices.json").exists()
+    assert not list(folder.rglob("choices.json"))
     assert entry["warnings"] and "manifest" in entry["warnings"][0]
 
 
 # -- the maps --------------------------------------------------------------------------------
 
 
-def test_maps_are_copied_when_the_run_has_them(tmp_path):
+def test_every_system_map_is_in_the_second_stage_and_only_the_priority_map_in_the_first(
+    tmp_path,
+):
     out = tmp_path / "runs"
-    names = ("priority_map.png", "selection_frequency_map.png")
-    make_run(out, "flood-made-up", ORCHID, maps=names)
+    make_run(out, "flood-made-up", ORCHID, maps=SYSTEM_MAPS)
     dest, _key, _ = build(tmp_path, out)
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    first = {p.name for p in _stage(folder, 1).glob("*.png")}
+    second = {p.name for p in _stage(folder, 2).glob("*.png")}
 
-    assert {p.name for p in folder.glob("*.png")} == set(names)
-    for name in names:
-        assert (folder / name).read_bytes() == PNG_HEAD + name.encode()
-
-
-def test_a_map_drawn_only_for_a_choice_put_to_a_person_is_never_copied(tmp_path):
-    out = tmp_path / "runs"
-    make_run(out, "flood-made-up", ORCHID, maps=("priority_map.png", "alternatives_weighting.png"))
-    dest, _key, _ = build(tmp_path, out)
-
-    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
-
-    assert {p.name for p in folder.glob("*.png")} == {"priority_map.png"}
-    assert "alternatives_weighting" not in everything_in(dest)
+    assert first == {"priority_map.png"}
+    assert second == set(SYSTEM_MAPS)
+    assert second - first == {
+        "selection_frequency_map.png", "alternatives_weighting.png", "tradeoff_curve.png",
+    }
+    for name in SYSTEM_MAPS:
+        assert (_stage(folder, 2) / name).read_bytes() == PNG_HEAD + name.encode()
+    assert "alternatives_weighting" not in "".join(
+        p.as_posix() for p in _stage(folder, 1).rglob("*")
+    )
 
 
 def test_no_maps_are_made_up_when_the_run_has_none(tmp_path):
@@ -376,8 +470,11 @@ def test_no_maps_are_made_up_when_the_run_has_none(tmp_path):
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
 
-    assert not list(folder.glob("*.png"))
-    assert {p.name for p in folder.iterdir()} == {"report.md", "ranking.csv", "choices.json"}
+    assert not list(folder.rglob("*.png"))
+    assert {p.name for p in _stage(folder, 1).iterdir()} == {
+        "request.txt", "report.md", "ranking.csv", "choices.json",
+    }
+    assert {p.name for p in _stage(folder, 2).iterdir()} == {"report.md", "choices.json"}
 
 
 def test_a_figure_in_the_workspace_is_not_a_map_of_the_run(tmp_path):
@@ -399,7 +496,8 @@ def test_a_map_that_holds_the_model_name_is_left_out_and_listed(tmp_path):
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
     entry = json.loads(key.read_text())["packets"][folder.name]
 
-    assert {p.name for p in folder.glob("*.png")} == {"priority_map.png"}
+    for stage in (1, 2):
+        assert {p.name for p in _stage(folder, stage).glob("*.png")} == {"priority_map.png"}
     assert sorted(entry["maps_left_out"]) == ["orchid-7_map.png", "titled.png"]
 
 
@@ -422,14 +520,16 @@ def test_the_agents_figures_are_copied_into_a_folder_of_the_packet_under_their_n
     make_run(out, "flood-made-up", ORCHID, maps=(), figures=figures)
 
     folder, entry = _packet(tmp_path, out)
+    figures_dir = _stage(folder, 1) / "agent_figures"
 
-    assert sorted(p.name for p in (folder / "agent_figures").iterdir()) == sorted(figures)
+    assert sorted(p.name for p in figures_dir.iterdir()) == sorted(figures)
     for name, data in figures.items():
-        assert (folder / "agent_figures" / name).read_bytes() == data
-    assert sorted(f for f in entry["files"] if f.startswith("agent_figures/")) == sorted(
-        f"agent_figures/{name}" for name in figures)
+        assert (figures_dir / name).read_bytes() == data
+    assert sorted(f for f in entry["files"] if "agent_figures/" in f) == sorted(
+        f"stage1/agent_figures/{name}" for name in figures)
     assert entry["agent_figures_left_out"] == []
-    assert not list(folder.glob("*.png")), "they are not maps"
+    assert not list(_stage(folder, 1).glob("*.png")), "they are not maps"
+    assert not (_stage(folder, 2) / "agent_figures").exists()
 
 
 def test_a_run_without_agent_figures_gets_no_folder_for_them(tmp_path):
@@ -438,7 +538,7 @@ def test_a_run_without_agent_figures_gets_no_folder_for_them(tmp_path):
 
     folder, entry = _packet(tmp_path, out)
 
-    assert not (folder / "agent_figures").exists()
+    assert not list(folder.rglob("agent_figures"))
     assert entry["agent_figures_left_out"] == []
 
 
@@ -493,11 +593,11 @@ def test_a_figure_that_holds_the_model_name_is_left_out_and_listed_as_a_map_is(t
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
     entry = json.loads(key.read_text())["packets"][folder.name]
 
-    assert [p.name for p in (folder / "agent_figures").iterdir()] == ["kept.png"]
+    assert [p.name for p in (_stage(folder, 1) / "agent_figures").iterdir()] == ["kept.png"]
     assert sorted(entry["agent_figures_left_out"]) == [
         "ORCHID_7.pdf", "orchid-7_chart.png", "titled.png", "vector.svg"]
     assert entry["maps_left_out"] == ["titled.png"], "the map list is its own"
-    assert [p.name for p in folder.glob("*.png")] == ["priority_map.png"]
+    assert [p.name for p in _stage(folder, 1).glob("*.png")] == ["priority_map.png"]
     assert "orchid" not in everything_in(dest).lower()
 
 
@@ -554,12 +654,13 @@ def test_agent_figures_from_runs_the_batch_runner_wrote_reach_the_packets_as_del
         )
         (run,) = out.glob("*/*/rep1")
         assert (run / "agent_figures" / "map.png").read_bytes() == b"\x89PNGweight=0.5"
-        assert not (run / "priority_map.png").exists()
 
         dest = tmp_path / f"packets-{workers}"
         packets.build_packets(out, [runner.REQUEST], dest, tmp_path / f"key-{workers}.json")
         (folder,) = [p for p in dest.iterdir() if p.is_dir()]
-        assert (folder / "agent_figures" / "map.png").read_bytes() == b"\x89PNGweight=0.5"
+        assert (_stage(folder, 1) / "agent_figures" / "map.png").read_bytes() == (
+            b"\x89PNGweight=0.5"
+        )
 
 
 # -- the ranking or the answer ---------------------------------------------------------------
@@ -572,8 +673,8 @@ def test_a_ranking_run_gets_its_ranking_and_not_its_answer_file(tmp_path):
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
 
-    assert (folder / "ranking.csv").read_text() == "unit,score\na,0.9\nb,0.5\nc,0.1\n"
-    assert not (folder / "answer.json").exists()
+    assert (_stage(folder, 1) / "ranking.csv").read_text() == "unit,score\na,0.9\nb,0.5\nc,0.1\n"
+    assert not list(folder.rglob("answer.json"))
 
 
 def test_a_number_run_gets_its_answer_and_not_its_one_row_ranking(tmp_path):
@@ -586,8 +687,8 @@ def test_a_number_run_gets_its_answer_and_not_its_one_row_ranking(tmp_path):
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
 
-    assert json.loads((folder / "answer.json").read_text())["value"] == 7
-    assert not (folder / "ranking.csv").exists()
+    assert json.loads((_stage(folder, 1) / "answer.json").read_text())["value"] == 7
+    assert not list(folder.rglob("ranking.csv"))
 
 
 def test_a_run_with_only_an_answer_file_uses_it(tmp_path):
@@ -598,8 +699,8 @@ def test_a_run_with_only_an_answer_file_uses_it(tmp_path):
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
 
-    assert (folder / "answer.json").exists()
-    assert not (folder / "ranking.csv").exists()
+    assert (_stage(folder, 1) / "answer.json").exists()
+    assert not list(folder.rglob("ranking.csv"))
 
 
 # -- the index and the key -------------------------------------------------------------------
@@ -785,19 +886,23 @@ def test_the_model_name_is_replaced_wherever_it_turns_up_and_counted(tmp_path):
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
     entry = json.loads(key.read_text())["packets"][folder.name]
-    report = (folder / "report.md").read_text()
 
     assert "orchid-7" not in everything_in(dest).replace("orchid-70", "")
-    assert "Orchid 7" not in report and "anthropic" not in report
-    assert "It was written by [model] on a made-up day." in report
-    assert "Run folder [model]/rep1 and route [model]." in report
-    assert "An unrelated orchard row, and orchid-70, are not the model." in report
-    assert "zone-[model]" in (folder / "ranking.csv").read_text()
+    for stage in (1, 2):
+        report = (_stage(folder, stage) / "report.md").read_text()
+        assert "Orchid 7" not in report and "anthropic" not in report
+        assert "It was written by [model] on a made-up day." in report
+        assert "Run folder [model]/rep1 and route [model]." in report
+        assert "An unrelated orchard row, and orchid-70, are not the model." in report
+    assert "zone-[model]" in (_stage(folder, 1) / "ranking.csv").read_text()
     assert "Should [model] weight need more than loss?" in (
-        folder / "choices.json"
+        _stage(folder, 2) / "choices.json"
     ).read_text()
-    assert entry["redactions"] == {"report.md": 4, "ranking.csv": 1, "choices.json": 1}
-    assert entry["redactions_total"] == 6
+    assert entry["redactions"] == {
+        "stage1/request.txt": 0, "stage1/ranking.csv": 1, "stage1/report.md": 4,
+        "stage1/choices.json": 0, "stage2/report.md": 4, "stage2/choices.json": 1,
+    }
+    assert entry["redactions_total"] == 10
 
 
 def test_a_run_whose_text_never_names_the_model_counts_none(tmp_path, batch):
@@ -820,12 +925,13 @@ def test_the_model_name_is_replaced_inside_the_answer_file_and_it_stays_valid_js
     dest, key, _ = build(tmp_path, out)
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
-    answer = json.loads((folder / "answer.json").read_text())
+    answer = json.loads((_stage(folder, 1) / "answer.json").read_text())
+    entry = json.loads(key.read_text())["packets"][folder.name]
 
     assert answer["headline"] == "[model] counts seven"
     assert answer["sections"][0]["heading"] == "By [model]"
     assert answer["value"] == 7
-    assert json.loads(key.read_text())["packets"][folder.name]["redactions"]["answer.json"] == 2
+    assert entry["redactions"]["stage1/answer.json"] == 2
 
 
 def test_the_name_is_found_when_only_the_folder_is_known(tmp_path):
@@ -835,11 +941,11 @@ def test_the_name_is_found_when_only_the_folder_is_known(tmp_path):
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
     entry = json.loads(key.read_text())["packets"][folder.name]
-    report = (folder / "report.md").read_text()
+    report = (_stage(folder, 1) / "report.md").read_text()
 
     assert entry["model"] == "anthropic_orchid-7"
     assert "[model]" in report and "Orchid 7" not in report
-    assert entry["redactions"]["report.md"] == 4
+    assert entry["redactions"]["stage1/report.md"] == 4
 
 
 def test_a_model_name_of_one_run_is_not_taken_out_of_another_runs_text(tmp_path):
@@ -849,7 +955,7 @@ def test_a_model_name_of_one_run_is_not_taken_out_of_another_runs_text(tmp_path)
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
 
-    assert "orchid-7" in (folder / "report.md").read_text()
+    assert "orchid-7" in (_stage(folder, 1) / "report.md").read_text()
     assert json.loads(key.read_text())["packets"][folder.name]["redactions_total"] == 0
 
 
@@ -948,19 +1054,23 @@ def test_packets_from_a_run_written_by_the_batch_runner(tmp_path, monkeypatch):
     summary = packets.build_packets(out, [runner.REQUEST], dest, key)
 
     (folder,) = [p for p in dest.iterdir() if p.is_dir()]
-    report = (folder / "report.md").read_text()
     text = everything_in(dest)
     assert summary["built"] == 1
-    assert {p.name for p in folder.iterdir()} == {"report.md", "ranking.csv", "choices.json"}
-    assert "## What the agent did" not in report and "## Reliability review" not in report
+    assert {p.name for p in _stage(folder, 1).iterdir()} == {
+        "request.txt", "report.md", "ranking.csv", "choices.json",
+    }
+    assert {p.name for p in _stage(folder, 2).iterdir()} == {"report.md", "choices.json"}
+    for stage in (1, 2):
+        report = (_stage(folder, stage) / "report.md").read_text()
+        assert "## What the agent did" not in report and "## Reliability review" not in report
     assert "HOLD FOR EXPERT REVIEW" not in text
     assert "claude-test" not in text and "anthropic" not in text
     assert (run / "choice_effects.json").exists(), "the run wrote the file the packet leaves out"
     assert "choice_effects" not in text and "floor_verdict" not in text
     assert json.loads(key.read_text())["packets"][folder.name]["model"].endswith("claude-test")
-    assert [c["name"] for c in json.loads((folder / "choices.json").read_text())] == [
-        "weighting"
-    ]
+    for stage in (1, 2):
+        choices = json.loads((_stage(folder, stage) / "choices.json").read_text())
+        assert [c["name"] for c in choices] == ["weighting"]
 
 
 # -- the command line ------------------------------------------------------------------------

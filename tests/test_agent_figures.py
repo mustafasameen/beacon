@@ -122,7 +122,7 @@ def test_the_image_files_the_agent_saved_are_copied_with_their_names_and_nothing
     assert not list((tmp_path / "out").glob("a.png"))
     assert "tracts.parquet" not in _names(folder)
     assert (tmp_path / "tracts.parquet").exists()
-    assert written["map"].parent == folder
+    assert written["figure 1"].parent == folder
 
 
 def test_a_staged_layer_with_an_image_suffix_and_a_link_are_not_figures(tmp_path):
@@ -156,7 +156,7 @@ def test_the_first_figure_registered_is_one_that_can_be_shown_and_a_pdf_comes_af
     run = _run(tmp_path, code)
     written = write_outputs(run, tmp_path / "out", model="a-model")
 
-    assert written["map"].name == "z_plot.png"
+    assert written["figure 1"].name == "z_plot.png"
     assert written["figure 2"].name == "a_vector.pdf"
 
 
@@ -169,16 +169,21 @@ def test_the_report_says_where_the_figures_went(tmp_path):
     assert "copied to agent_figures/ -- weights.png" in report
 
 
-def test_the_default_map_is_drawn_only_when_the_agent_drew_nothing(tmp_path):
+def test_the_default_map_is_drawn_in_every_ranking_run_and_the_agents_figures_go_beside_it(
+    tmp_path,
+):
     drew = _run(tmp_path / "drew", FIXED_NAME)
-    write_outputs(drew, tmp_path / "drew-out", model="a-model")
+    drew_written = write_outputs(drew, tmp_path / "drew-out", model="a-model")
     drew_nothing = _run(tmp_path / "none", ANALYSIS)
     written = write_outputs(drew_nothing, tmp_path / "none-out", model="a-model")
 
-    assert (tmp_path / "drew-out" / AGENT_FIGURES / "weights.png").is_file()
-    assert not (tmp_path / "drew-out" / "priority_map.png").exists()
+    assert drew_written["map"] == tmp_path / "drew-out" / "priority_map.png"
+    assert drew_written["map"].is_file()
+    assert drew_written["figure 1"] == tmp_path / "drew-out" / AGENT_FIGURES / "weights.png"
+    assert drew_written["figure 1"].is_file()
     assert not (tmp_path / "none-out" / AGENT_FIGURES).exists()
     assert written["map"] == tmp_path / "none-out" / "priority_map.png"
+    assert not [key for key in written if key.startswith("figure")]
 
 
 def test_a_second_write_replaces_the_folders_figures_instead_of_adding_to_them(tmp_path):

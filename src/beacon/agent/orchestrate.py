@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from beacon.agent.analyst import ANSWER_CALLS, result_meta_of, AnalystRun, run_analyst
+from beacon.agent import report_sections as sections
 from beacon.agent.replay import (
     DELIVERED_STATE_FILES,
     Sweep,
@@ -1371,7 +1372,7 @@ def _report(run: FullRun) -> str:
             lines += [f"## {heading}", "", body, ""]
 
     lines += [
-        "## What the agent did",
+        f"## {sections.AGENT_DID}",
         "",
     ]
     # A count per kind of work, not a line per call. The previous version printed the raw
@@ -1428,7 +1429,7 @@ def _report(run: FullRun) -> str:
         except Exception:  # noqa: BLE001
             available = []
         unused = [n for n in available if n not in used]
-        lines += ["", "## Which data it chose, and what it passed over", ""]
+        lines += ["", f"## {sections.DATA_CHOSEN}", ""]
         lines.append(f"Used: {', '.join(used)}.")
         if unused:
             lines.append("")
@@ -1440,7 +1441,7 @@ def _report(run: FullRun) -> str:
                 "here could move the answer by more than anything that was measured."
             )
 
-    lines += ["", "## The choices it made, and what each cost", ""]
+    lines += ["", f"## {sections.CHOICES_COST}", ""]
     effects = {e.choice: e for e in v.sensitivity.effects}
     floor = v.sensitivity.noise_floor
     # Three different things used to print as "0.000 / no": a choice measured and found inert, a
@@ -1553,16 +1554,16 @@ def _report(run: FullRun) -> str:
     if trade is not None and getattr(trade, "objectives", None):
         from beacon.agent import tradeoffs
 
-        lines += ["", "## What the weighting decides", ""]
+        lines += ["", f"## {sections.WEIGHTING}", ""]
         lines += tradeoffs.summarise(trade, unit_word=_unit_word(run))
 
     if run.equity:
-        lines += ["", "## Who the answer serves", ""]
+        lines += ["", f"## {sections.SERVES}", ""]
         lines += _equity_lines(run.equity)
 
     lines += [
         "",
-        "## How stable the answer is",
+        f"## {sections.STABILITY}",
         "",
         f"Across {v.configurations} configuration(s) of the agent's own alternatives:",
         "",
@@ -1604,17 +1605,17 @@ def _report(run: FullRun) -> str:
     # there was.
     figure_notes = [n for n in run.manifest.notes if n.startswith("figures:")]
     if figure_notes:
-        lines += ["", "## Figures", ""]
+        lines += ["", f"## {sections.FIGURES}", ""]
         for note in figure_notes:
             lines.append(f"- {note[len('figures:'):].strip()}")
 
     map_notes = [n for n in run.manifest.notes if n.startswith("map:")]
     if map_notes:
-        lines += ["", "## Outputs that could not be produced", ""]
+        lines += ["", f"## {sections.NOT_PRODUCED}", ""]
         for note in map_notes:
             lines.append(f"- {note[len('map:'):].strip()}")
 
-    lines += ["", "## What was put to a person, and what they said", ""]
+    lines += ["", f"## {sections.PUT_TO_A_PERSON}", ""]
     # Both routes, not one. A person reaches this system two ways: the agent stops mid-run
     # through ask_person when the request itself leaves something open (checkpoints 1 and 2,
     # before anything is measured), and the gate escalates a measured choice afterwards
@@ -1944,9 +1945,9 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
     The ranking as a table and as geometry, a map, the full sweep record, what each choice did
     and how the gate routed it (``choice_effects.json``), the manifest, and a report in plain
     language. The map is drawn from the geometry the agent already fetched rather than from a
-    fresh request, so it cannot disagree with the numbers it draws. The figures the agent saved
-    in its workspace are copied to ``agent_figures/``, and the map is drawn only when it saved
-    none.
+    fresh request, so it cannot disagree with the numbers it draws, and it is drawn in every
+    ranking run, so every run has one system map that looks the same. The figures the agent saved
+    in its workspace are copied to ``agent_figures/`` and registered beside it.
     """
     directory = Path(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -2031,16 +2032,17 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
         written["priority"] = tj
 
         try:
-            # Only when the agent drew nothing itself. It was asked to draw what answers the
-            # question; a fixed choropleth produced regardless is the harness deciding the
-            # output, which is the thing this run is supposed to demonstrate the agent doing.
-            # The fallback stays because a run must never end with no figure at all.
-            if not drawn_by_agent:
-                png = _write_map(
-                    joined, directory / "priority_map.png", run.manifest.prompt, run.verified.k
-                )
-                if png:
-                    written["map"] = png
+            # Also when the agent drew figures of its own. Runs are read and compared side by
+            # side, and that needs one map drawn the same way in every run; the agent's figures
+            # are what it chose to show for this question, and they go beside this one, under
+            # "figure 1" onwards, rather than instead of it.
+            png = _write_map(
+                joined, directory / "priority_map.png", run.manifest.prompt, run.verified.k
+            )
+            if png:
+                if drawn_by_agent:
+                    written["figure 1"] = drawn_by_agent[0]
+                written["map"] = png
         except Exception as exc:  # noqa: BLE001 -- a missing figure must not lose the run's data
             # Recorded, not swallowed. Silently, this left the run shipping the sweep's
             # frequency map as its only figure, which reads as though the diagnostic were the
