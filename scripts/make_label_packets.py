@@ -22,7 +22,9 @@ A packet holds, and only holds:
 * ``ranking.csv``, or ``answer.json`` when the run answered with one number rather than a ranking;
 * ``choices.json``, written from the run's manifest with only ``name``, ``kind``, ``taken`` and
   ``alternatives`` for each choice, and ``question`` when there is one;
-* the top-level ``.png`` maps of the run, when it has any;
+* the top-level ``.png`` maps of the run, when it has any, except the maps of a choice's
+  alternatives (``alternatives_<choice>.png``), which are drawn only for the choices the run put
+  to a person and so would tell an expert how each choice was routed;
 * the image files in the run's ``agent_figures`` folder, the figures the agent drew, in an
   ``agent_figures`` folder of the packet under the names they have there.
 
@@ -74,6 +76,8 @@ ANSWER_NAME = "answer.json"
 CHOICES_NAME = "choices.json"
 MANIFEST_PATTERN = "manifest-*.json"
 MAP_PATTERN = "*.png"
+#: Maps drawn only for choices routed to a person; never copied, since experts are blind to routing.
+ROUTING_MAP_PREFIX = "alternatives_"
 FIGURES_NAME = "agent_figures"
 
 #: What each recorded choice keeps; ``question`` is added when the choice has one.
@@ -168,8 +172,11 @@ def choice_records(run_dir: Path) -> list[dict[str, Any]] | None:
 
 
 def map_files(run_dir: Path) -> list[Path]:
-    """The maps at the top of the run directory, whoever drew them."""
-    return sorted(p for p in run_dir.glob(MAP_PATTERN) if _regular(run_dir, p))
+    """The maps at the top of the run directory, whoever drew them, but no routing map."""
+    return sorted(
+        p for p in run_dir.glob(MAP_PATTERN)
+        if _regular(run_dir, p) and not p.name.startswith(ROUTING_MAP_PREFIX)
+    )
 
 
 def agent_figure_files(run_dir: Path) -> list[Path]:

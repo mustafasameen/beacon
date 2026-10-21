@@ -347,7 +347,7 @@ def test_a_run_with_no_manifest_still_gets_a_packet_without_choices(tmp_path):
 
 def test_maps_are_copied_when_the_run_has_them(tmp_path):
     out = tmp_path / "runs"
-    names = ("priority_map.png", "selection_frequency_map.png", "alternatives_weighting.png")
+    names = ("priority_map.png", "selection_frequency_map.png")
     make_run(out, "flood-made-up", ORCHID, maps=names)
     dest, _key, _ = build(tmp_path, out)
 
@@ -356,6 +356,17 @@ def test_maps_are_copied_when_the_run_has_them(tmp_path):
     assert {p.name for p in folder.glob("*.png")} == set(names)
     for name in names:
         assert (folder / name).read_bytes() == PNG_HEAD + name.encode()
+
+
+def test_a_map_drawn_only_for_a_choice_put_to_a_person_is_never_copied(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID, maps=("priority_map.png", "alternatives_weighting.png"))
+    dest, _key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+
+    assert {p.name for p in folder.glob("*.png")} == {"priority_map.png"}
+    assert "alternatives_weighting" not in everything_in(dest)
 
 
 def test_no_maps_are_made_up_when_the_run_has_none(tmp_path):
