@@ -120,6 +120,10 @@ class Choice:
     #: and the run has no record of it. So the value taken falls back to the recommendation and
     #: their words are kept here, where the report and the agent can both read them.
     said: str = ""
+    #: The label of the automatic answerer that picked this value in place of a person, such as
+    #: ``batch-default``. Empty when a person settled it (``settled_by`` says so), when nobody
+    #: was asked, and when nothing recorded who answered.
+    answered_by: str = ""
     #: Populated by the measurement stage: how far the priority set moves when this
     #: choice alone is varied, and how far it moves including its interactions.
     first_order: float | None = None
@@ -239,6 +243,15 @@ class Manifest:
                             f"({attempted.kind.value}, alternatives {attempted.alternatives!r}) "
                             "was not applied, and the person's answer stands"
                         )
+                # An automatic answer is kept the same way when the same value is recorded again
+                # without it, so the record still says who picked the value.
+                if (
+                    existing.answered_by
+                    and not choice.answered_by
+                    and choice.settled_by is not Settlement.HUMAN
+                    and str(choice.taken) == str(existing.taken)
+                ):
+                    choice = replace(choice, answered_by=existing.answered_by)
                 self.choices[index] = choice
                 return choice
 

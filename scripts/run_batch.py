@@ -41,7 +41,9 @@ Questions. Nobody can answer during a batch, so ``ask_person`` is answered by ``
 the option the agent proposed, or the first option when it proposed none. The choice is recorded
 as a default, never as a person's answer. Questions the routing gate raises after the analysis
 are settled the same way, by the agent's recommendation, recorded as defaults. Every question,
-its options and the choice are logged, with ``stage`` saying which of the two it was.
+its options and the choice are logged, with ``stage`` saying which of the two it was. Each choice
+the batch answered carries ``batch-default`` as ``answered_by`` in the manifest and in the run's
+``choice_effects.json``.
 """
 
 from __future__ import annotations
@@ -295,6 +297,8 @@ def _settle_by_default(run: Any) -> list[dict[str, Any]]:
     settled = []
     for record in summary.records:
         choice = recorded.get(record.choice)
+        if choice is not None:
+            choice.answered_by = BATCH_DEFAULT
         options = [choice.taken, *choice.alternatives] if choice is not None else []
         settled.append({
             "stage": "post_run",

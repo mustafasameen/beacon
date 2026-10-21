@@ -57,10 +57,16 @@ FORBIDDEN = {
     "workspace/run-state.json": '{"messages": ["LEAK-RUN-STATE"]}',
     "workspace/choices.json": '{"weighting": "LEAK-WORKSPACE-CHOICES"}',
     "workspace/result.csv": "unit,score\nLEAK-WORKSPACE-RESULT,1\n",
+    "choice_effects.json": json.dumps([{
+        "name": "weighting", "kind": "value", "settled_by": "default",
+        "answered_by": "LEAK-CHOICE-EFFECTS", "movement": 0.3, "first_order": 0.2, "total": 0.4,
+        "floor": 0.1, "floor_standard_error": 0.01, "floor_verdict": "above", "route": "ask",
+    }]),
 }
 LEAKS = [re.search(r"LEAK-[A-Z-]+", text).group(0) for text in FORBIDDEN.values()] + [
     "LEAK-BATCH-RUN", "LEAK-BATCH-SPEC", "LEAK-BATCH-LOG", "LEAK-MANIFEST-NOTE",
     "LEAK-RATIONALE", "LEAK-REVIEW-SECTION", "LEAK-AGENT-ACCOUNT", "LEAK-WORKSPACE-MAP",
+    "LEAK-ANSWERED-BY",
 ]
 
 ALLOWED_NAMES = {"report.md", "ranking.csv", "answer.json", "choices.json"}
@@ -91,6 +97,7 @@ def _manifest(path: Path, question: str = "How much should need count?") -> None
         stage="analysis", name="weighting", taken=0.5, alternatives=[0.2, 0.8],
         kind=ChoiceKind.VALUE, settled_by=Settlement.DEFAULT,
         rationale="LEAK-RATIONALE", question=question, said="LEAK-RATIONALE said",
+        answered_by="LEAK-ANSWERED-BY",
     ))
     manifest.record_choice(Choice(
         stage="analysis", name="join", taken="centroid", alternatives=["overlap", "nearest"],
@@ -211,6 +218,21 @@ def test_nothing_forbidden_reaches_a_packet(tmp_path, batch):
         assert forbidden not in names, forbidden
     assert not list(dest.rglob("manifest-*"))
     assert not list(dest.rglob("sweep.csv"))
+
+
+def test_the_choice_effects_file_is_never_copied_and_no_route_reaches_a_packet(tmp_path, batch):
+    """The file says how each choice was routed, and an expert labels without knowing."""
+    dest, _key, _ = build(tmp_path, batch)
+
+    assert not list(dest.rglob("choice_effects*"))
+    text = everything_in(dest)
+    assert "LEAK-CHOICE-EFFECTS" not in text
+    assert '"route"' not in text and "floor_verdict" not in text
+    for folder in dest.iterdir():
+        if folder.is_dir():
+            choices = json.loads((folder / "choices.json").read_text())
+            assert all(set(c) <= {"name", "kind", "taken", "alternatives", "question"}
+                       for c in choices)
 
 
 def test_a_stray_file_in_a_run_is_not_copied(tmp_path):
@@ -759,6 +781,8 @@ def test_packets_from_a_run_written_by_the_batch_runner(tmp_path, monkeypatch):
     assert "## What the agent did" not in report and "## Reliability review" not in report
     assert "HOLD FOR EXPERT REVIEW" not in text
     assert "claude-test" not in text and "anthropic" not in text
+    assert (run / "choice_effects.json").exists(), "the run wrote the file the packet leaves out"
+    assert "choice_effects" not in text and "floor_verdict" not in text
     assert json.loads(key.read_text())["packets"][folder.name]["model"].endswith("claude-test")
     assert [c["name"] for c in json.loads((folder / "choices.json").read_text())] == [
         "weighting"

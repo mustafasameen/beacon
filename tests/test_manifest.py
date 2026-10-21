@@ -226,3 +226,50 @@ def test_an_agent_default_does_not_get_promoted_to_human():
         kind=ChoiceKind.VALUE, settled_by=Settlement.DEFAULT, rationale="my own pick"))
 
     assert manifest.choices[0].settled_by is Settlement.DEFAULT
+
+
+def _asked(name, *, taken="a", answered_by="", settled_by=Settlement.DEFAULT):
+    return Choice(
+        stage="analyst", name=name, taken=taken, alternatives=["b"], kind=ChoiceKind.VALUE,
+        settled_by=settled_by, rationale="made up", answered_by=answered_by,
+    )
+
+
+def test_who_answered_a_choice_is_written_to_the_manifest_and_defaults_to_nobody(tmp_path):
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(_asked("weighting", answered_by="batch-default"))
+    manifest.record_choice(_asked("tie_rule"))
+
+    written = json.loads(manifest.write(tmp_path / "manifest.json").read_text())
+
+    assert [c["answered_by"] for c in written["choices"]] == ["batch-default", ""]
+
+
+def test_an_automatic_answer_survives_the_same_value_being_recorded_again_by_the_agent():
+    """The agent re-records, under the name its code binds, a value an answerer picked."""
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(_asked("asked_how_much_weight", answered_by="batch-default"))
+    manifest.record_choice(_asked("weighting"))
+
+    (only,) = manifest.choices
+    assert only.name == "weighting" and only.answered_by == "batch-default"
+
+    manifest.record_choice(_asked("weighting"))
+    assert manifest.choices[0].answered_by == "batch-default", "the same name, the same value"
+
+
+def test_an_automatic_answer_is_not_kept_for_a_value_the_agent_changed():
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(_asked("weighting", taken="a", answered_by="batch-default"))
+    manifest.record_choice(_asked("weighting", taken="b"))
+
+    assert manifest.choices[0].taken == "b" and manifest.choices[0].answered_by == ""
+
+
+def test_a_person_settling_a_choice_does_not_inherit_an_automatic_label():
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(_asked("weighting", answered_by="batch-default"))
+    manifest.record_choice(_asked("weighting", settled_by=Settlement.HUMAN))
+
+    only = manifest.choices[0]
+    assert only.settled_by is Settlement.HUMAN and only.answered_by == ""

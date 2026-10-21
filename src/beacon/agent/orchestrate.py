@@ -18,6 +18,7 @@ Design lineage: The entry point. Runs the agent, then stages 7-10 around it.
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import re
@@ -40,6 +41,7 @@ from beacon.agent.replay import (
 from beacon.agent.runtime import AgentRuntime
 from beacon.agent.verify import VerifiedRun, verify
 from beacon.agent.workspace import Workspace
+from beacon.check import gate
 from beacon.errors import BeaconError
 from beacon.manifest import Manifest, Settlement
 from beacon.sources.cdc_svi import SocialVulnerabilityIndex
@@ -1807,12 +1809,99 @@ def sweep_table_rows(results: list[Any], k: int) -> list[dict[str, Any]]:
     return rows
 
 
+#: How the gate's comparison of a movement with the floor reads in ``choice_effects.json``. The
+#: gate separates a movement at the floor, within the floor's own uncertainty, from one below it;
+#: the file keeps one word for both, since neither clears the floor.
+_FLOOR_VERDICT_WORDS = {
+    "above": "above",
+    "at the floor": "inside",
+    "below": "inside",
+    "no floor": "no floor",
+    "not measured": "not measured",
+}
+
+
+def _finite(value: Any) -> float | None:
+    """``value`` as a float, or ``None`` when it is missing, not a number or not finite."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def choice_effects(run: FullRun) -> list[dict[str, Any]]:
+    """One entry per recorded choice: what it is, how far it moved the answer, and how it routed.
+
+    Everything is read from what the run already holds. The route is the gate's decision for the
+    choice as verification left it, never worked out again. The movement is the one the gate
+    compared with the floor (:func:`beacon.check.gate.effect_for`), and ``floor_verdict`` is that
+    comparison made by :meth:`~beacon.contracts.Sensitivity.floor_verdict`, which uses the same
+    two tests the gate does: ``above`` when the movement clears the floor and its uncertainty,
+    ``inside`` when it does not, ``no floor`` when the run measured none. The comparison is made
+    for every kind of choice, though the gate acts on it only for a technical one, and it is made
+    on the exact movement, where the report's table rounds both sides to three decimals first.
+
+    A choice with no movement has ``null`` for it, and the verdict says why. ``not measured`` is
+    the word :meth:`~beacon.contracts.Sensitivity.floor_verdict` gives a missing movement, such as
+    any choice under a single-number answer, which has no distance to compare. ``not varied`` is
+    the report's word for a choice the sweep never ran at a second level; its shares are ``null``
+    too, because the zeros the decomposition reports for it say nothing was tried.
+
+    ``floor`` and ``floor_standard_error`` repeat the run's measured floor on every entry, and are
+    ``null`` when none was measured (routing then compared against zero). ``answered_by`` is
+    ``human`` for a choice a person settled, the automatic answerer's label (``batch-default``)
+    for one it answered, and ``null`` when nobody was asked or nothing recorded who answered.
+    """
+    sensitivity = run.verified.sensitivity
+    effects = {e.choice: e for e in sensitivity.effects}
+    decisions: dict[str, Any] = {}
+    for decision in run.verified.decisions:
+        decisions.setdefault(decision.choice, decision)
+    tested = _levels_actually_run(run.sweep)
+    measured = bool(sensitivity.noise_floor_measured)
+    floor = _finite(sensitivity.noise_floor) if measured else None
+    floor_se = _finite(sensitivity.noise_floor_se) if measured else None
+
+    entries: list[dict[str, Any]] = []
+    for choice in run.manifest.choices:
+        levels = tested.get(choice.name)
+        never_varied = levels is not None and len(levels) < 2
+        movement = None if never_varied else _finite(gate.effect_for(choice, sensitivity))
+        effect = effects.get(choice.name)
+        first_order = effect.first_order if effect is not None else choice.first_order
+        total = effect.total_effect if effect is not None else choice.total_effect
+        if never_varied:
+            first_order = total = None
+            verdict = "not varied"
+        else:
+            verdict = _FLOOR_VERDICT_WORDS[sensitivity.floor_verdict(movement)]
+        decision = decisions.get(choice.name)
+        entries.append({
+            "name": choice.name,
+            "kind": choice.kind.value,
+            "settled_by": choice.settled_by.value,
+            "answered_by": (
+                "human" if choice.settled_by is Settlement.HUMAN else (choice.answered_by or None)
+            ),
+            "movement": movement,
+            "first_order": _finite(first_order),
+            "total": _finite(total),
+            "floor": floor,
+            "floor_standard_error": floor_se,
+            "floor_verdict": verdict,
+            "route": decision.route if decision is not None else None,
+        })
+    return entries
+
+
 def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -> dict[str, Path]:
     """Write what a person can open without the process that produced it.
 
-    The ranking as a table and as geometry, a map, the full sweep record, the manifest, and a
-    report in plain language. The map is drawn from the geometry the agent already fetched
-    rather than from a fresh request, so it cannot disagree with the numbers it draws.
+    The ranking as a table and as geometry, a map, the full sweep record, what each choice did
+    and how the gate routed it (``choice_effects.json``), the manifest, and a report in plain
+    language. The map is drawn from the geometry the agent already fetched rather than from a
+    fresh request, so it cannot disagree with the numbers it draws.
     """
     directory = Path(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -1965,6 +2054,18 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
     sweep_path = directory / "sweep.csv"
     pd.DataFrame(sweep_rows).to_csv(sweep_path, index=False)
     written["sweep"] = sweep_path
+
+    # What each choice did and how the gate routed it, for whoever reads the run afterwards. Read
+    # back instead of worked out again from the sweep and the report, which can disagree with the
+    # gate. Never part of what an expert is shown: it says how the run was routed.
+    try:
+        effects_path = directory / "choice_effects.json"
+        effects_path.write_text(json.dumps(choice_effects(run), indent=2))
+        written["choice_effects"] = effects_path
+    except Exception as exc:  # noqa: BLE001 -- a finished run must not be lost to this record
+        run.manifest.notes.append(
+            f"choice_effects: could not be written ({type(exc).__name__}: {exc})"
+        )
 
     manifest_path = directory / f"manifest-{run.manifest.run_id}.json"
     manifest_path.write_text(json.dumps(run.manifest.to_dict(), indent=2, default=str))
