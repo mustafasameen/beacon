@@ -15,6 +15,7 @@ import pytest
 
 from beacon.check.claims_audit import (
     LinkedClaim,
+    audit_choice_labels,
     audit_claim,
     column_kinds,
     label_kinds,
@@ -213,6 +214,82 @@ def test_label_rules_are_explicit_words_not_similarity():
 )
 def test_harm_to_people_names_people(label):
     assert label_kinds(label) == {"people"}
+
+
+# -- labels a recorded choice gives the column it took ---------------------------------------
+
+
+def _metric_choice(name: str, taken, alternatives, **extra) -> dict:
+    return {
+        "name": name, "taken": taken, "alternatives": alternatives, "kind": "value",
+        "settled_by": "default", "rationale": "", "question": "", "stage": "ask", **extra,
+    }
+
+
+def test_a_choice_named_for_people_that_took_a_money_column_is_inconsistent(tmp_path):
+    run = _run(tmp_path, fetched=("made_up_hazard",), choices=[
+        _metric_choice("life_safety_metric", "LOSS_X", ["LOSS_SCORE", "VULN_IDX"]),
+    ])
+
+    [result] = audit_choice_labels(run, DICTIONARY)
+
+    assert result.claim_id == "choice.life_safety_metric"
+    assert result.verdict == "inconsistent"
+    assert result.evidence["label"] == "life safety metric"
+    assert result.evidence["alternative_matches_label"] is False
+    assert "no offered alternative is a people column" in result.reason
+    assert [a["column"] for a in result.evidence["alternatives"]] == ["LOSS_SCORE", "VULN_IDX"]
+
+
+def test_an_offered_alternative_of_the_labelled_kind_is_reported(tmp_path):
+    run = _run(tmp_path, fetched=("made_up_hazard",), choices=[
+        _metric_choice("life_safety_metric", "LOSS_X", ["POP_N"]),
+    ])
+
+    [result] = audit_choice_labels(run, DICTIONARY)
+
+    assert result.verdict == "inconsistent"
+    assert result.evidence["alternative_matches_label"] is True
+    assert result.evidence["alternatives"][0]["verdict"] == "consistent"
+    assert "the alternatives POP_N hold people" in result.reason
+
+
+def test_a_choice_named_for_the_columns_kind_is_consistent(tmp_path):
+    run = _run(tmp_path, fetched=("made_up_hazard",), choices=[
+        _metric_choice("loss_measure", "LOSS_X", ["LOSS_SCORE"]),
+    ])
+
+    [result] = audit_choice_labels(run, DICTIONARY)
+
+    assert result.verdict == "consistent"
+
+
+def test_only_choices_that_took_a_column_of_a_fetched_source_are_audited(tmp_path):
+    run = _run(tmp_path, fetched=("made_up_survey",), choices=[
+        _metric_choice("life_safety_metric", "LOSS_X", ["POP_N"]),    # not fetched here
+        _metric_choice("loss_weight", 0.5, [0.3]),                    # not a column
+        _metric_choice("fill_rule", "drop", ["zero"]),                # not documented
+    ])
+
+    assert audit_choice_labels(run, DICTIONARY) == []
+
+
+def test_the_question_is_read_only_when_a_person_was_asked(tmp_path):
+    asked = "Which column measures dollar loss?"
+    run = _run(tmp_path, fetched=("made_up_hazard",), choices=[
+        _metric_choice("life_safety_metric", "LOSS_X", ["POP_N"], question=asked,
+                       settled_by="human", rationale="residents are what matters"),
+        _metric_choice("harm_metric", "LOSS_X", ["POP_N"], question=asked,
+                       rationale="dollar loss is what matters"),
+    ])
+
+    asked_result, unasked_result = audit_choice_labels(run, DICTIONARY)
+
+    assert asked_result.evidence["label"] == f"life safety metric. {asked}"
+    assert set(asked_result.evidence["label_kinds"]) == {"money", "people"}
+    assert asked_result.verdict == "consistent"
+    assert unasked_result.evidence["label"] == "harm metric"            # no question, no rationale
+    assert unasked_result.verdict == "undecidable"
 
 
 # -- robustness ------------------------------------------------------------------------------
