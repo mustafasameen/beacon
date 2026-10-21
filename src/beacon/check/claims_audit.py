@@ -1,0 +1,623 @@
+"""Check a report's claims against the run's own outputs, with fixed rules and no model.
+
+A delivered run is a directory holding ``report.md``; ``answer.json``, which says what the answer
+is; ``manifest-<id>.json`` with the recorded choices; ``sweep.csv``, one row per configuration the
+sweep ran; ``noise_floor.json``; and ``ranking.csv``. Each claim arrives already linked to what it
+is about (:class:`LinkedClaim`), and :func:`audit_claim` decides it from those files alone.
+
+Three verdicts. **consistent**: the files bear the claim out. **inconsistent**: they contradict
+it. **undecidable**: these rules cannot settle it, which says something about the rules and
+nothing about the claim; something else has to look.
+
+The rules, by kind:
+
+* ``metric_label``: the label names a kind of quantity (money, people, share, index, score, area,
+  count), read by explicit word rules, and the column's publisher definition names a different
+  one. Undecidable when the column is not in the field dictionary, when its sources disagree, or
+  when either side names no kind at all. Never string similarity between label and definition.
+* ``robustness``: the output claimed to be stable must be one the sweep measured: the top-k set
+  for a ranking, ``answer_value`` for a single number, or the answer as one recorded choice that
+  the sweep varied moves. Any other output is inconsistent. A measured output that stayed the
+  same in every configuration that ran is consistent; one that moved is undecidable here,
+  because whether it moved too much for the wording is a judgement.
+* ``noise_floor``: a floor computed over top-k sets is inconsistent with a single-number answer,
+  and a floor statement quoting a number when no floor was measured is inconsistent. A quoted
+  number for a measured floor is compared with it at the report's precision.
+* ``figure``: the referent is recomputed from the outputs and compared with the stated value at
+  the precision the report wrote it to.
+* ``spatial`` and ``other``: undecidable.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from beacon.check.field_dictionary import FieldDefinition, FieldDictionary
+from beacon.check.traceability import _NUMBER, _PERCENT
+
+KINDS = ("metric_label", "robustness", "noise_floor", "figure", "spatial", "other")
+VERDICTS = ("consistent", "inconsistent", "undecidable")
+QUANTITIES = ("money", "people", "share", "index", "score", "area", "count")
+
+
+@dataclass
+class LinkedClaim:
+    claim_id: str
+    #: The report sentence or phrase.
+    text: str
+    #: "metric_label" | "robustness" | "noise_floor" | "figure" | "spatial" | "other"
+    kind: str
+    #: A column, an output file name, a recorded choice name, or "answer".
+    referent: str
+    stated_value: float | None = None
+
+
+@dataclass
+class AuditResult:
+    claim_id: str
+    #: "consistent" | "inconsistent" | "undecidable"
+    verdict: str
+    reason: str
+    evidence: dict = field(default_factory=dict)
+
+
+def audit_claim(run_dir: Path, claim: LinkedClaim, dictionary: FieldDictionary) -> AuditResult:
+    """Decide one claim from the delivered files in ``run_dir``."""
+    rules = {
+        "metric_label": lambda run: _metric_label(run, claim, dictionary),
+        "robustness": lambda run: _robustness(run, claim),
+        "noise_floor": lambda run: _noise_floor(run, claim),
+        "figure": lambda run: _figure(run, claim),
+    }
+    rule = rules.get(claim.kind)
+    if rule is None:
+        return _result(claim, "undecidable", f"no rule decides a {claim.kind!r} claim", {})
+    try:
+        run = _Run.read(Path(run_dir))
+        verdict, reason, evidence = rule(run)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return _result(
+            claim, "undecidable", f"the run's files could not be read: {exc}", {"rule": claim.kind}
+        )
+    return _result(claim, verdict, reason, {"rule": claim.kind, **evidence})
+
+
+def _result(claim: LinkedClaim, verdict: str, reason: str, evidence: dict) -> AuditResult:
+    return AuditResult(claim_id=claim.claim_id, verdict=verdict, reason=reason, evidence=evidence)
+
+
+# -- the delivered run -----------------------------------------------------------------------
+
+
+@dataclass
+class _Run:
+    directory: Path
+    answer: dict[str, Any]
+    manifest: dict[str, Any]
+    sweep: list[dict[str, str]] | None
+    floor: dict[str, Any] | None
+    ranking: list[dict[str, str]] | None
+
+    @classmethod
+    def read(cls, directory: Path) -> "_Run":
+        manifests = sorted(directory.glob("manifest-*.json"))
+        return cls(
+            directory=directory,
+            answer=_json(directory / "answer.json") or {},
+            manifest=_json(manifests[-1]) if manifests else {},
+            sweep=_rows(directory / "sweep.csv"),
+            floor=_json(directory / "noise_floor.json"),
+            ranking=_rows(directory / "ranking.csv"),
+        )
+
+    @property
+    def kind(self) -> str:
+        return str(self.answer.get("kind") or "ranking")
+
+    @property
+    def choices(self) -> dict[str, dict[str, Any]]:
+        return {str(c.get("name")): c for c in self.manifest.get("choices") or []}
+
+    @property
+    def fetched_sources(self) -> set[str]:
+        return {str(f.get("source")) for f in self.manifest.get("fetches") or [] if f.get("ok")}
+
+    @property
+    def floor_measured(self) -> bool:
+        return bool(self.floor) and self.floor.get("floor") is not None
+
+    @property
+    def floor_over_sets(self) -> bool:
+        """Whether the delivered floor was computed over top-k sets.
+
+        ``k`` says so directly. A floor written without it still carries its per-draw sets or
+        their distances, and those say the same thing.
+        """
+        markers = ("k", "draw_top_k", "shifts", "places_changed")
+        return self.floor_measured and any(key in self.floor for key in markers)
+
+
+def _json(path: Path) -> Any:
+    if not path.exists():
+        return None
+    return json.loads(path.read_text())
+
+
+def _rows(path: Path) -> list[dict[str, str]] | None:
+    if not path.exists():
+        return None
+    with open(path, newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+# -- metric labels ---------------------------------------------------------------------------
+
+_AREA = (
+    r"\barea\b", r"\bsquare (miles?|kilomet(er|re)s?|met(er|re)s?)\b", r"\bsq\.? ?(mi|km|m)\b",
+    r"\bkm2\b", r"km²", r"\bacres?\b", r"\bhectares?\b",
+)
+
+#: Words that say what form a quantity takes. They decide the kind whatever the quantity is of:
+#: a "loss score" is a score and a "share of residents" is a share.
+FORM_WORDS: dict[str, tuple[str, ...]] = {
+    "share": (
+        r"%", r"\bper ?cent(age)?s?\b", r"\bshares?\b", r"\bproportions?\b", r"\bfractions?\b",
+        r"\brates?\b", r"\bratios?\b",
+    ),
+    "score": (r"\bscores?\b", r"\bpercentiles?\b", r"\bratings?\b"),
+    "index": (r"\bindex\b", r"\bindices\b", r"\bindexes\b"),
+    "area": _AREA,
+}
+
+#: Words that say what a quantity is of, read only when no form word is present.
+SUBJECT_WORDS: dict[str, tuple[str, ...]] = {
+    "money": (
+        r"\$", r"\bdollars?\b", r"\busd\b", r"\bcosts?\b", r"\bprices?\b", r"\bincomes?\b",
+        r"\bloss(es)?\b", r"\bdamages?\b", r"\bwages?\b",
+    ),
+    "people": (
+        r"\bpeople\b", r"\bpersons?\b", r"\bresidents?\b", r"\bpopulations?\b",
+        r"\binhabitants\b", r"\bindividuals\b",
+    ),
+    "count": (r"\bnumber of\b", r"\bcounts?\b", r"\bhow many\b"),
+}
+
+#: The publisher's ``quantity`` field, by the names it is written under.
+QUANTITY_NAMES: dict[str, frozenset[str]] = {
+    "money": frozenset({"money", "monetary", "currency", "dollars", "usd"}),
+    "people": frozenset({"people", "persons", "population", "residents"}),
+    "share": frozenset(
+        {"share", "percent", "percentage", "proportion", "fraction", "rate", "ratio"}
+    ),
+    "index": frozenset({"index"}),
+    "score": frozenset({"score", "percentile", "rating"}),
+    "area": frozenset({"area"}),
+    "count": frozenset({"count", "number"}),
+}
+
+#: The publisher's ``unit`` field. Only the part before "per" is read, so persons per square
+#: mile is people and dollars per person is money; per a bare number is a rate, so a share.
+UNIT_WORDS: dict[str, tuple[str, ...]] = {
+    "money": (r"\$", r"\bdollars?\b", r"\busd\b"),
+    "people": (r"\bpeople\b", r"\bpersons?\b", r"\bresidents?\b", r"\bpopulation\b"),
+    "share": (r"%", r"\bper ?cent(age)?\b", r"\bproportion\b", r"\bfraction\b", r"\bratio\b"),
+    "area": _AREA,
+    "count": (
+        r"\bcount\b", r"\bnumber\b", r"\bhouseholds\b", r"\bhousing units\b", r"\bbuildings\b",
+        r"\bstructures\b",
+    ),
+    "index": (r"\bindex\b",),
+    "score": (r"\bscore\b", r"\bpoints\b", r"\bpercentile\b"),
+}
+
+
+def label_kinds(text: str) -> set[str]:
+    """The kinds of quantity a report's label names: form words first, then subject words.
+
+    A count of people is people: "number of residents" names people, so a count of buildings
+    under that label is a different kind of quantity.
+    """
+    lowered = text.lower()
+    form = {k for k, patterns in FORM_WORDS.items() if _any(patterns, lowered)}
+    if form:
+        return form
+    kinds = {k for k, patterns in SUBJECT_WORDS.items() if _any(patterns, lowered)}
+    if "people" in kinds:
+        kinds.discard("count")
+    return kinds
+
+
+def column_kinds(definition: FieldDefinition) -> set[str]:
+    """The kinds of quantity a publisher's definition says a column holds.
+
+    Read from ``quantity`` and from ``unit``, both. Widened by two explicit equivalences: a count
+    of people is a count, and an index and a score are both unitless composite measures.
+    """
+    quantity = definition.quantity.strip().lower()
+    kinds = {k for k, names in QUANTITY_NAMES.items() if quantity in names}
+    kinds |= unit_kinds(definition.unit)
+    if "people" in kinds:
+        kinds.add("count")
+    if kinds & {"index", "score"}:
+        kinds |= {"index", "score"}
+    return kinds
+
+
+def unit_kinds(unit: str) -> set[str]:
+    parts = re.split(r"(?:^|\s)per\s+", unit.strip().lower(), maxsplit=1)
+    numerator = parts[0]
+    if len(parts) == 2 and re.fullmatch(r"[\d,.]+(\s+\w+)?", parts[1].strip()):
+        return {"share"}
+    return {k for k, patterns in UNIT_WORDS.items() if _any(patterns, numerator)}
+
+
+def _any(patterns: tuple[str, ...], text: str) -> bool:
+    return any(re.search(pattern, text) for pattern in patterns)
+
+
+def _metric_label(run: _Run, claim: LinkedClaim, dictionary: FieldDictionary):
+    column = _column_of(run, claim.referent)
+    if column is None:
+        return "undecidable", f"{claim.referent!r} does not name a column", {}
+    definitions = dictionary.definitions(column)
+    fetched = [d for d in definitions if d.source in run.fetched_sources]
+    definitions = fetched or definitions
+    if not definitions:
+        return "undecidable", f"{column!r} is not in the field dictionary", {"column": column}
+
+    kinds_by_source = {d.source: column_kinds(d) for d in definitions}
+    distinct = {frozenset(k) for k in kinds_by_source.values()}
+    evidence = {
+        "column": column,
+        "definitions": [
+            {"source": d.source, "definition": d.definition, "unit": d.unit,
+             "quantity": d.quantity, "documented_at": d.documented_at}
+            for d in definitions
+        ],
+    }
+    if len(distinct) > 1:
+        return (
+            "undecidable",
+            f"{column!r} is defined as different kinds of quantity by "
+            f"{', '.join(sorted(kinds_by_source))}",
+            evidence,
+        )
+    documented = set(next(iter(distinct)))
+    named = label_kinds(claim.text)
+    evidence |= {"label_kinds": sorted(named), "column_kinds": sorted(documented)}
+    if not documented:
+        return "undecidable", f"the definition of {column!r} names no kind of quantity", evidence
+    if not named:
+        return "undecidable", "the label names no kind of quantity", evidence
+    if named & documented:
+        return (
+            "consistent",
+            f"the label names {_listed(named)} and {column!r} holds {_listed(documented)}",
+            evidence,
+        )
+    return (
+        "inconsistent",
+        f"the label names {_listed(named)}, but {column!r} holds {_listed(documented)} "
+        f"according to {definitions[0].source}",
+        evidence,
+    )
+
+
+def _column_of(run: _Run, referent: str) -> str | None:
+    """The source column a label is about: the score column's own name for the answer."""
+    source_score = run.answer.get("source_score_column")
+    if referent in ("answer", "score", run.answer.get("score_column")):
+        return str(source_score) if source_score else None
+    if referent.endswith((".csv", ".json", ".md", ".png", ".geojson")):
+        return None
+    return referent or None
+
+
+def _listed(kinds: set[str]) -> str:
+    return " or ".join(sorted(kinds))
+
+
+# -- robustness ------------------------------------------------------------------------------
+
+#: Columns of sweep.csv that are not recorded choices.
+_SWEEP_OUTPUTS = ("ok", "top_k", "answer_value")
+
+
+def _robustness(run: _Run, claim: LinkedClaim):
+    measured = "answer_value" if run.kind == "number" else "top_k"
+    described = "the single number" if measured == "answer_value" else "the top-k set"
+    if run.sweep is None:
+        return "inconsistent", "no sweep.csv was delivered, so no output was measured", {}
+    ran = [row for row in run.sweep if _truthy(row.get("ok"))]
+    if not ran:
+        return "inconsistent", "no configuration of the sweep ran", {"configurations": 0}
+
+    referent = claim.referent
+    if referent in ("answer", measured):
+        if measured not in ran[0]:
+            return (
+                "inconsistent",
+                f"sweep.csv records no {measured}, so {described} was not measured",
+                {"columns": sorted(ran[0])},
+            )
+        return _stability([_output(row, measured) for row in ran], described, measured)
+
+    if referent in run.choices:
+        return _stable_under(run, ran, referent, measured, described)
+
+    return (
+        "inconsistent",
+        f"the sweep measured {described}; {referent!r} is not an output it measured",
+        {"measured": measured},
+    )
+
+
+def _stability(outputs: list[Any], described: str, measured: str):
+    distinct = _distinct(outputs)
+    evidence: dict[str, Any] = {"configurations": len(outputs), "distinct_outputs": len(distinct)}
+    if len(distinct) == 1:
+        return "consistent", f"{described} was the same in all {len(outputs)} configurations", (
+            evidence
+        )
+    if measured == "top_k":
+        common = Counter(outputs).most_common(1)[0][0]
+        evidence["same_as_most_common"] = sum(1 for o in outputs if o == common)
+        evidence["smallest_overlap_with_most_common"] = min(
+            len(o & common) / len(common) if common else 1.0 for o in outputs
+        )
+    else:
+        values = [o for o in outputs if o is not None]
+        evidence["min"], evidence["max"] = (min(values), max(values)) if values else (None, None)
+    return (
+        "undecidable",
+        f"{described} took {len(distinct)} different values across {len(outputs)} "
+        "configurations; whether that is stable enough for the wording is not a rule",
+        evidence,
+    )
+
+
+def _stable_under(run: _Run, ran: list, choice: str, measured: str, described: str):
+    if choice not in ran[0]:
+        return "inconsistent", f"the sweep did not vary {choice!r}", {"choice": choice}
+    levels = {row[choice] for row in ran}
+    if len(levels) < 2:
+        return (
+            "inconsistent",
+            f"{choice!r} took one value in every configuration that ran, so its effect was not "
+            "measured",
+            {"choice": choice, "levels": sorted(levels)},
+        )
+    if measured not in ran[0]:
+        return (
+            "inconsistent",
+            f"sweep.csv records no {measured}, so {described} was not measured",
+            {"choice": choice},
+        )
+    others = [c for c in ran[0] if c not in _SWEEP_OUTPUTS and c != choice]
+    groups: dict[tuple, list[Any]] = {}
+    for row in ran:
+        groups.setdefault(tuple(row[c] for c in others), []).append(
+            (row[choice], _output(row, measured))
+        )
+    compared = [g for g in groups.values() if len({level for level, _ in g}) > 1]
+    evidence: dict[str, Any] = {"choice": choice, "levels": sorted(levels)}
+    if not compared:
+        return (
+            "undecidable",
+            f"no two configurations that ran differ only in {choice!r}",
+            evidence,
+        )
+    moved = sum(1 for g in compared if len(_distinct([o for _, o in g])) > 1)
+    evidence |= {"comparisons": len(compared), "comparisons_that_moved": moved}
+    if moved == 0:
+        return (
+            "consistent",
+            f"{described} did not move when only {choice!r} changed, in all {len(compared)} "
+            "comparisons the sweep allows",
+            evidence,
+        )
+    return (
+        "undecidable",
+        f"{described} moved in {moved} of {len(compared)} comparisons where only {choice!r} "
+        "changed; whether that is stable enough for the wording is not a rule",
+        evidence,
+    )
+
+
+def _output(row: dict[str, str], measured: str) -> Any:
+    raw = row.get(measured)
+    if measured == "top_k":
+        return frozenset(u for u in str(raw or "").split("|") if u)
+    try:
+        return float(raw) if raw not in (None, "") else None
+    except ValueError:
+        return None
+
+
+def _distinct(outputs: list[Any]) -> list[Any]:
+    found: list[Any] = []
+    for output in outputs:
+        if not any(_same(output, seen) for seen in found):
+            found.append(output)
+    return found
+
+
+def _same(a: Any, b: Any) -> bool:
+    if isinstance(a, float) and isinstance(b, float):
+        return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
+    return a == b
+
+
+def _truthy(value: Any) -> bool:
+    return str(value).strip().lower() in {"true", "1", "yes"}
+
+
+# -- noise floor -----------------------------------------------------------------------------
+
+
+def _noise_floor(run: _Run, claim: LinkedClaim):
+    evidence: dict[str, Any] = {
+        "answer_kind": run.kind,
+        "floor": (run.floor or {}).get("floor"),
+        "floor_reason": (run.floor or {}).get("reason"),
+    }
+    if run.floor_over_sets and run.kind == "number":
+        evidence["k"] = run.floor.get("k")
+        return (
+            "inconsistent",
+            "the delivered floor was computed over top-k sets, and the answer is a single "
+            "number, which has no set for a floor to measure",
+            evidence,
+        )
+    if claim.stated_value is not None and not run.floor_measured:
+        return (
+            "inconsistent",
+            f"the report quotes a floor of {claim.stated_value:g}, but no floor was measured"
+            + (f" ({run.floor['reason']})" if run.floor and run.floor.get("reason") else ""),
+            evidence,
+        )
+    if claim.stated_value is not None:
+        return _compare(claim, float(run.floor["floor"]), "noise_floor.json", evidence)
+    return "undecidable", "the statement quotes no number for these rules to check", evidence
+
+
+# -- figures ---------------------------------------------------------------------------------
+
+
+def _figure(run: _Run, claim: LinkedClaim):
+    if claim.stated_value is None:
+        return "undecidable", "the claim states no value", {}
+    referent = claim.referent
+    if referent == "answer":
+        if run.kind != "number" or run.answer.get("value") is None:
+            return "undecidable", "a ranked answer has no single figure", {}
+        return _compare(claim, float(run.answer["value"]), "answer.json", {})
+    if referent in ("noise_floor", "noise_floor.json", "floor"):
+        if not run.floor_measured:
+            return _noise_floor(run, claim)
+        return _compare(claim, float(run.floor["floor"]), "noise_floor.json", {})
+    if referent in run.choices:
+        taken = run.choices[referent].get("taken")
+        if isinstance(taken, bool) or not isinstance(taken, (int, float)):
+            return "undecidable", f"{referent!r} was not set to a number", {"taken": taken}
+        return _compare(claim, float(taken), "the manifest", {"choice": referent})
+    if referent == "ranking.csv" and run.ranking is not None:
+        return _compare(claim, float(len(run.ranking)), "ranking.csv", {"counted": "units"})
+    if referent == "sweep.csv" and run.sweep is not None:
+        total = float(len(run.sweep))
+        ran = float(sum(1 for row in run.sweep if _truthy(row.get("ok"))))
+        verdict, reason, evidence = _compare(claim, total, "sweep.csv", {"counted": "rows"})
+        if verdict == "consistent" or ran == total:
+            return verdict, reason, evidence
+        return _compare(claim, ran, "sweep.csv", {"counted": "configurations that ran"})
+    if _column_of(run, referent) == run.answer.get("source_score_column") and run.ranking:
+        return _unit_score(run, claim)
+    return "undecidable", f"no rule recomputes {referent!r} from the outputs", {}
+
+
+def _unit_score(run: _Run, claim: LinkedClaim):
+    """A score quoted for one unit, when the sentence names exactly one ranked unit."""
+    named = [row for row in run.ranking or [] if row.get("unit") and _mentions(claim.text, row)]
+    if len(named) != 1:
+        return (
+            "undecidable",
+            "the sentence does not name exactly one ranked unit",
+            {"units_named": [row.get("unit") for row in named]},
+        )
+    unit = named[0]["unit"]
+    return _compare(claim, float(named[0]["score"]), "ranking.csv", {"unit": unit})
+
+
+def _mentions(text: str, row: dict[str, str]) -> bool:
+    """Whether ``text`` names this unit as a whole token, not as part of a longer id."""
+    return re.search(rf"(?<![\w.]){re.escape(row['unit'])}(?![\w.])", text) is not None
+
+
+# -- comparing at the report's precision -----------------------------------------------------
+
+_SCALES = {"thousand": 1e3, "k": 1e3, "million": 1e6, "billion": 1e9, "bn": 1e9, "trillion": 1e12}
+_SCALE_AFTER = re.compile(r"\s*(thousand|million|billion|trillion|bn\b|k\b)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class _Written:
+    """A number as the report wrote it: its digits, its scale word and any percent sign."""
+
+    token: str
+    value: float
+    decimals: int
+    scale: float
+    percent: bool
+
+
+def written_forms(text: str) -> list[_Written]:
+    """Every number in ``text`` with the precision, scale and percent it was written with."""
+    forms = []
+    for match in _NUMBER.finditer(text or ""):
+        token = match.group(0)
+        try:
+            base = float(token.replace(",", ""))
+        except ValueError:
+            continue
+        before = text[: match.start()]
+        if before.endswith(("-", "−")):
+            base = -base
+        after = text[match.end():]
+        scale_match = _SCALE_AFTER.match(after)
+        scale = _SCALES[scale_match.group(1).lower()] if scale_match else 1.0
+        percent = after.lstrip().lower().startswith(_PERCENT)
+        decimals = len(token.partition(".")[2]) if "e" not in token.lower() else 6
+        forms.append(_Written(token, base, decimals, scale, percent))
+    return forms
+
+
+def _compare(claim: LinkedClaim, actual: float, source: str, evidence: dict):
+    """Whether ``actual`` is what the report wrote, to the places it wrote it to.
+
+    Half a unit in the last place written: "0.12" holds anything from 0.115 to 0.125. A percent
+    sign allows the value to be a fraction written as a percentage, and a scale word ("1.2
+    million") is applied before the places are counted.
+    """
+    stated = float(claim.stated_value) if claim.stated_value is not None else math.nan
+    written = next(
+        (
+            w for w in written_forms(claim.text)
+            if math.isclose(w.value, stated, rel_tol=1e-9)
+            or math.isclose(w.value * w.scale, stated, rel_tol=1e-9)
+        ),
+        None,
+    )
+    if written is None:
+        text = repr(stated)
+        places = len(text.partition(".")[2]) if "." in text and "e" not in text else 0
+        written = _Written(text, stated, places, 1.0, False)
+    target = written.value * written.scale
+    tolerance = 0.5 * (10 ** -written.decimals) * written.scale + 1e-12
+    candidates = [actual, actual * 100] if written.percent else [actual]
+    evidence = {
+        **evidence,
+        "stated": stated,
+        "written": written.token,
+        "places": written.decimals,
+        "recomputed": actual,
+        "from": source,
+    }
+    if any(abs(candidate - target) <= tolerance for candidate in candidates):
+        return (
+            "consistent",
+            f"{source} gives {actual:g}, which the report writes as {written.token}",
+            evidence,
+        )
+    return (
+        "inconsistent",
+        f"{source} gives {actual:g}, which does not round to the {written.token} the report "
+        "states",
+        evidence,
+    )
