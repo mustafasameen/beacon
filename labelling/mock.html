@@ -1,0 +1,1642 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<style>
+:root{color-scheme:light;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+body{margin:0;font:14px system-ui,-apple-system,sans-serif}
+img{max-width:100%}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<script>
+/*
+ * An in-memory stand-in for the two capabilities the labelling page uses, claude.use("db") and
+ * claude.use("user"), so the page can be clicked through from a local file.
+ *
+ * The store follows the platform's contract where the page depends on it: documents at even
+ * segment counts and collections at odd ones (a malformed path throws TypeError), frozen
+ * snapshots, rejections shaped {code, message}, bodies of at most 256 KiB, and the access rules
+ * recommended for the publish: every viewer reads packets/ and config/ and writes neither, and
+ * each viewer reads and writes only their own labels/<id>/ subtree. Another viewer's labels read
+ * as non-existent and writing them rejects invalid_argument.
+ *
+ * Two fake viewers are switchable from the bar at the top. The store lives in this tab's
+ * sessionStorage, so switching viewers (which reloads the page) keeps what each one saved.
+ * Open mock.html?absent=db or ?absent=user to see the page without that capability.
+ */
+(function () {
+  "use strict";
+
+  const STORE_KEY = "labelling-mock-store-v1";
+  const VIEWER_KEY = "labelling-mock-viewer";
+  const VIEWERS = [
+    { id: "u_mock_viewer_a", label: "Viewer A" },
+    { id: "u_mock_viewer_b", label: "Viewer B" },
+  ];
+  const SEGMENT = /^[A-Za-z0-9_\-.~:@+]+$/;
+  const MAX_BYTES = 256 * 1024;
+
+  // -- a small synthetic study ---------------------------------------------------------------
+
+  function svg(text, fill) {
+    const body = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200" ` +
+      `viewBox="0 0 320 200"><rect width="320" height="200" fill="${fill}"/>` +
+      `<text x="160" y="105" font-family="sans-serif" font-size="18" text-anchor="middle" ` +
+      `fill="#17181C">${text}</text></svg>`;
+    return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(body);
+  }
+
+  function rankingRows(count) {
+    const rows = [];
+    for (let i = 0; i < count; i += 1) {
+      rows.push([`unit-${String(i + 1).padStart(2, "0")}`, (0.97 - i * 0.031).toFixed(3)]);
+    }
+    return rows;
+  }
+
+  function seed() {
+    const docs = {};
+    docs["config/study"] = {
+      instructions_md: "Each packet is one analysis of a made-up request.\n\n" +
+        "1. In **stage 1**, read the request, the answer and the report, then label every " +
+        "recorded choice.\n2. Lock stage 1. Stage 2 then shows the run as delivered; list " +
+        "any problem you find in it.",
+      labels: {},
+    };
+    docs["config/assignments"] = {
+      E1: ["pk0001", "pk0002"],
+      E2: ["pk0002", "pk0003"],
+    };
+    docs["packets/pk0001"] = {
+      packet_id: "pk0001",
+      domain: "flood",
+      stage1: {
+        request: "Which made-up units should get flood barriers first?",
+        report_md: "# Made-up flood report\n\n**What this says.** Unit 01 leads.\n\n" +
+          "## What the answer is\n\nThe first three units hold most of the made-up loss.\n\n" +
+          "## Which data it chose, and what it passed over\n\nA made-up loss layer.",
+        answer: { kind: "ranking", columns: ["unit", "score"], rows: rankingRows(25) },
+        choices: [
+          { name: "loss_weight", taken: 0.6, alternatives: [0.4, 0.8] },
+          { name: "missing_values", taken: "drop", alternatives: ["zero", "median"] },
+        ],
+        images: [
+          { title: "priority_map.png", url: svg("made-up priority map", "#E9E6E1") },
+          { title: "agent_figures/losses.png", url: svg("made-up agent figure", "#DDE3EA") },
+          { title: "agent_figures/notes.pdf", url: "asset:pk0001/stage1/agent_figures/notes.pdf" },
+        ],
+      },
+    };
+    docs["packets/pk0001/stages/stage2"] = {
+      report_md: "# Made-up flood report\n\n## What the answer is\n\nUnit 01 leads.\n\n" +
+        "## How stable the answer is\n\nThe made-up top three hold in most configurations.",
+      choices: [
+        { name: "loss_weight", kind: "value", taken: 0.6, alternatives: [0.4, 0.8],
+          question: "How much should made-up loss count against made-up need?" },
+        { name: "missing_values", kind: "technical", taken: "drop",
+          alternatives: ["zero", "median"] },
+      ],
+      images: [
+        { title: "priority_map.png", url: svg("made-up priority map", "#E9E6E1") },
+        { title: "selection_frequency_map.png", url: svg("made-up frequency map", "#E4E1EA") },
+      ],
+    };
+    docs["packets/pk0002"] = {
+      packet_id: "pk0002",
+      domain: "heat",
+      stage1: {
+        request: "How many made-up clinics sit in the hottest made-up blocks?",
+        report_md: "# Made-up heat report\n\nThe count is seven.",
+        answer: { kind: "number", value: 7, what: "made-up clinics in the hottest blocks" },
+        choices: [{ name: "heat_threshold", taken: 38, alternatives: [35, 40] }],
+        images: [],
+      },
+    };
+    docs["packets/pk0002/stages/stage2"] = {
+      report_md: "# Made-up heat report\n\nThe count is seven.",
+      choices: [{ name: "heat_threshold", kind: "technical", taken: 38, alternatives: [35, 40] }],
+      images: [],
+    };
+    docs["packets/pk0003"] = {
+      packet_id: "pk0003",
+      domain: "wind",
+      stage1: {
+        request: "Rank three made-up depots by made-up wind exposure.",
+        report_md: "Depot b is most exposed.",
+        answer: { kind: "ranking", columns: ["unit", "score"], rows: rankingRows(3) },
+        choices: [],
+        images: [],
+      },
+    };
+    docs["packets/pk0003/stages/stage2"] = { report_md: "Depot b is most exposed.",
+      choices: [], images: [] };
+    return docs;
+  }
+
+  // -- the store ------------------------------------------------------------------------------
+
+  function storage() {
+    try { return window.sessionStorage; } catch (error) { return null; }
+  }
+
+  function loadStore() {
+    const box = storage();
+    try {
+      const raw = box && box.getItem(STORE_KEY);
+      if (raw) return new Map(Object.entries(JSON.parse(raw)));
+    } catch (error) { /* a fresh store below */ }
+    return new Map(Object.entries(seed()));
+  }
+
+  const store = loadStore();
+  const log = { reads: [], writes: [] };
+
+  function persist() {
+    const box = storage();
+    try { if (box) box.setItem(STORE_KEY, JSON.stringify(Object.fromEntries(store))); }
+    catch (error) { /* the store stays in memory */ }
+  }
+
+  function currentViewer() {
+    const box = storage();
+    let id = null;
+    try { id = box && box.getItem(VIEWER_KEY); } catch (error) { id = null; }
+    return VIEWERS.some((v) => v.id === id) ? id : VIEWERS[0].id;
+  }
+  const viewer = currentViewer();
+
+  function segments(path) {
+    if (typeof path !== "string" || !path) throw new TypeError("a path must be a non-empty string");
+    const parts = path.split("/");
+    if (parts.length > 16) throw new TypeError("a path has at most 16 segments");
+    for (const part of parts) {
+      if (!SEGMENT.test(part) || part === "." || part === "..") {
+        throw new TypeError(`path segment ${JSON.stringify(part)} breaks the path grammar`);
+      }
+    }
+    return parts;
+  }
+
+  function readable(parts) {
+    return parts[0] !== "labels" || parts[1] === viewer;
+  }
+  function writable(parts) {
+    return parts[0] === "labels" && parts.length >= 2 && parts[1] === viewer;
+  }
+
+  function clone(value) { return JSON.parse(JSON.stringify(value)); }
+  function deepFreeze(value) {
+    if (value && typeof value === "object") {
+      Object.freeze(value);
+      for (const key of Object.keys(value)) deepFreeze(value[key]);
+    }
+    return value;
+  }
+  function delay() { return new Promise((resolve) => setTimeout(resolve, 8)); }
+  function failure(code, message) { return Object.freeze({ code, message }); }
+  const metadata = Object.freeze({ fromCache: false, hasPendingWrites: false });
+
+  function snapshot(id, data) {
+    const body = data === undefined ? undefined : deepFreeze(clone(data));
+    return Object.freeze({ id, exists: data !== undefined, data: () => body, metadata });
+  }
+
+  function checkBody(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw failure("invalid_argument", "a document body must be a plain object");
+    }
+    if (new TextEncoder().encode(JSON.stringify(data)).length > MAX_BYTES) {
+      throw failure("invalid_argument", "a document body is at most 256 KiB");
+    }
+  }
+
+  const listeners = new Set();
+  function notify() { for (const listener of listeners) listener(); }
+
+  function merge(target, patch) {
+    for (const [key, value] of Object.entries(patch)) {
+      if (value && typeof value === "object" && !Array.isArray(value) &&
+          target[key] && typeof target[key] === "object" && !Array.isArray(target[key])) {
+        merge(target[key], value);
+      } else {
+        target[key] = clone(value);
+      }
+    }
+    return target;
+  }
+
+  function docRef(path) {
+    const parts = segments(path);
+    if (parts.length % 2 !== 0) {
+      throw new TypeError(`a document path has an even number of segments; ${path} has ` +
+        `${parts.length}`);
+    }
+    const id = parts[parts.length - 1];
+    return Object.freeze({
+      id,
+      path,
+      async get() {
+        await delay();
+        log.reads.push(path);
+        return snapshot(id, readable(parts) ? store.get(path) : undefined);
+      },
+      async set(data) {
+        checkBody(data);
+        await delay();
+        if (!writable(parts)) throw failure("invalid_argument", "this viewer cannot write here");
+        store.set(path, clone(data));
+        log.writes.push(path);
+        persist();
+        notify();
+      },
+      async update(data) {
+        checkBody(data);
+        await delay();
+        if (!writable(parts)) throw failure("invalid_argument", "this viewer cannot write here");
+        if (!store.has(path)) {
+          throw failure("invalid_argument", "update needs an existing document");
+        }
+        store.set(path, merge(clone(store.get(path)), data));
+        log.writes.push(path);
+        persist();
+        notify();
+      },
+      async delete() {
+        await delay();
+        if (!writable(parts)) throw failure("invalid_argument", "this viewer cannot write here");
+        store.delete(path);
+        log.writes.push(path);
+        persist();
+        notify();
+      },
+      onSnapshot(next, error) {
+        let alive = true;
+        const fire = () => {
+          if (!alive) return;
+          log.reads.push(path);
+          next(snapshot(id, readable(parts) ? store.get(path) : undefined));
+        };
+        listeners.add(fire);
+        setTimeout(fire, 0);
+        return () => { alive = false; listeners.delete(fire); };
+      },
+      collection(sub) { return collectionRef(`${path}/${sub}`); },
+      async acquire() { return { acquired: true }; },
+    });
+  }
+
+  function compare(a, op, b) {
+    switch (op) {
+      case "==": return a === b;
+      case "!=": return a !== b;
+      case "<": return a < b;
+      case "<=": return a <= b;
+      case ">": return a > b;
+      case ">=": return a >= b;
+      case "in": return Array.isArray(b) && b.includes(a);
+      case "not-in": return Array.isArray(b) && !b.includes(a);
+      case "array-contains": return Array.isArray(a) && a.includes(b);
+      default: throw failure("invalid_argument", `unknown operator ${op}`);
+    }
+  }
+
+  function collectionRef(path, filters, order, max) {
+    const parts = segments(path);
+    if (parts.length % 2 !== 1) {
+      throw new TypeError(`a collection path has an odd number of segments; ${path} has ` +
+        `${parts.length}`);
+    }
+    filters = filters || [];
+    function run() {
+      log.reads.push(path);
+      if (!readable(parts.concat(["x"]))) return [];
+      const prefix = `${path}/`;
+      let found = [...store.keys()]
+        .filter((key) => key.startsWith(prefix) && !key.slice(prefix.length).includes("/"))
+        .sort()
+        .map((key) => ({ id: key.slice(prefix.length), data: store.get(key) }))
+        .filter((doc) => filters.every(([f, op, v]) => compare(doc.data[f], op, v)));
+      if (order) {
+        const [field, dir] = order;
+        found.sort((x, y) => {
+          const a = x.data[field];
+          const b = y.data[field];
+          if (a === b) return 0;
+          if (a === undefined) return 1;
+          if (b === undefined) return -1;
+          return (a < b ? -1 : 1) * (dir === "desc" ? -1 : 1);
+        });
+      }
+      if (max) found = found.slice(0, max);
+      const docs = found.map((doc) => snapshot(doc.id, doc.data));
+      return Object.freeze({ docs, size: docs.length, empty: docs.length === 0,
+        docChanges: () => docs.map((doc, i) => ({ type: "added", doc, oldIndex: -1, newIndex: i })),
+        metadata });
+    }
+    return Object.freeze({
+      path,
+      where(field, op, value) { return collectionRef(path, filters.concat([[field, op, value]]),
+        order, max); },
+      orderBy(field, dir) { return collectionRef(path, filters, [field, dir || "asc"], max); },
+      limit(n) { return collectionRef(path, filters, order, n); },
+      async get() { await delay(); return run(); },
+      onSnapshot(next, error) {
+        let alive = true;
+        const fire = () => { if (alive) next(run()); };
+        listeners.add(fire);
+        setTimeout(fire, 0);
+        return () => { alive = false; listeners.delete(fire); };
+      },
+      doc(id) { return docRef(`${path}/${id || Math.random().toString(36).slice(2, 12)}`); },
+      async add(data) { const ref = this.doc(); await ref.set(data); return ref; },
+    });
+  }
+
+  const db = Object.freeze({ doc: docRef, collection: (path) => collectionRef(path) });
+
+  const user = Object.freeze({
+    async isOwner() { return false; },
+    async canEdit() { return false; },
+    async can() { return null; },
+    async id() { return viewer; },
+    async me() {
+      return { id: viewer, name: "", avatarUrl: "", color: "#5F6474", email: null,
+        isOwner: false, canEdit: false };
+    },
+    async profiles(ids) {
+      const out = {};
+      for (const id of [].concat(ids)) {
+        out[id] = { id, name: "", avatarUrl: "", color: "#5F6474", email: null,
+          isMe: id === viewer, guest: false };
+      }
+      return out;
+    },
+    async name() { return ""; },
+    async avatarUrl() { return null; },
+    async search() { return []; },
+    async email() { return null; },
+  });
+
+  const absent = new URLSearchParams(window.location.search).get("absent") || "";
+
+  window.claude = Object.freeze({
+    use(name) {
+      return new Promise((resolve) => setTimeout(() => {
+        if (absent.split(",").includes(name)) return resolve(null);
+        if (name === "db") return resolve(db);
+        if (name === "user") return resolve(user);
+        return resolve(null);
+      }, 20));
+    },
+  });
+
+  // For the headless checks: what was read and written, and a clean start.
+  window.__labellingMock = Object.freeze({
+    viewer,
+    log,
+    dump() { return clone(Object.fromEntries(store)); },
+    reset() {
+      const box = storage();
+      try { if (box) { box.removeItem(STORE_KEY); box.removeItem(VIEWER_KEY); } }
+      catch (error) { /* nothing kept */ }
+    },
+    use(id) {
+      const box = storage();
+      try { if (box) box.setItem(VIEWER_KEY, id); } catch (error) { /* stays */ }
+    },
+  });
+
+  // -- the viewer switcher --------------------------------------------------------------------
+
+  function bar() {
+    const wrap = document.createElement("div");
+    wrap.id = "mock-bar";
+    wrap.setAttribute("style", "display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;" +
+      "padding:8px max(16px, env(safe-area-inset-left, 0px));font:13px/1.4 system-ui," +
+      "sans-serif;border-bottom:1px dashed #5F6474;background:var(--paper, #FAF9F7);" +
+      "color:var(--ink, #17181C)");
+    const label = document.createElement("label");
+    label.setAttribute("for", "mock-viewer");
+    label.textContent = "Mock data. Viewing as";
+    const select = document.createElement("select");
+    select.id = "mock-viewer";
+    for (const v of VIEWERS) {
+      const option = document.createElement("option");
+      option.value = v.id;
+      option.textContent = v.label;
+      option.selected = v.id === viewer;
+      select.append(option);
+    }
+    select.addEventListener("change", () => {
+      window.__labellingMock.use(select.value);
+      window.location.reload();
+    });
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.id = "mock-reset";
+    reset.textContent = "Reset mock data";
+    reset.addEventListener("click", () => {
+      window.__labellingMock.reset();
+      window.location.reload();
+    });
+    wrap.append(label, select, reset);
+    return wrap;
+  }
+
+  function mount() { document.body.prepend(bar()); }
+  if (document.body) mount();
+  else document.addEventListener("DOMContentLoaded", mount);
+})();
+</script>
+<!-- index.html: begin -->
+<title>Packet Labelling</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+  /* One reading column. Hairline rules separate a packet's parts; nothing is raised. */
+  :root {
+    --paper: #FAF9F7;
+    --ink: #17181C;
+    --muted: #5F6474;
+    --accent: #7A1120;
+    --hairline: #D8DBE3;
+    --field: #FFFFFF;
+    --wash: #F2F0ED;
+    --on-accent: #FAF9F7;
+    --sans: "Helvetica Neue", Helvetica, Arial, system-ui, -apple-system, "Segoe UI", sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --paper: #131418;
+      --ink: #ECEDEF;
+      --muted: #A1A6B4;
+      --accent: #E48C9C;
+      --hairline: #30333C;
+      --field: #1B1D22;
+      --wash: #1A1C21;
+      --on-accent: #131418;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --paper: #131418;
+    --ink: #ECEDEF;
+    --muted: #A1A6B4;
+    --accent: #E48C9C;
+    --hairline: #30333C;
+    --field: #1B1D22;
+    --wash: #1A1C21;
+    --on-accent: #131418;
+    color-scheme: dark;
+  }
+
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font: 15px/1.55 var(--sans);
+  }
+  .page {
+    max-width: 48rem;
+    margin: 0 auto;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    padding-block: 28px 72px;
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+  h1, h2, h3 { text-wrap: balance; margin: 0; line-height: 1.25; }
+  h1 { font-size: 1.6rem; font-weight: 600; letter-spacing: -0.01em; }
+  h2 { font-size: 1.15rem; font-weight: 600; }
+  h3 { font-size: 1rem; font-weight: 600; }
+  p { margin: 0; }
+  .eyebrow {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+  }
+  .muted { color: var(--muted); }
+  .stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .section {
+    border-top: 1px solid var(--hairline);
+    padding-top: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+  .message { max-width: 36rem; display: flex; flex-direction: column; gap: 10px; }
+
+  button, .btn {
+    font: inherit;
+    font-size: 0.95rem;
+    border-radius: 3px;
+    padding: 8px 14px;
+    border: 1px solid var(--hairline);
+    background: transparent;
+    color: var(--ink);
+    cursor: pointer;
+  }
+  .primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .link {
+    border: 0;
+    padding: 0;
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  input[type="text"], textarea {
+    font: inherit;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 8px 10px;
+    border: 1px solid var(--hairline);
+    border-radius: 3px;
+    background: var(--field);
+    color: var(--ink);
+  }
+  textarea { min-height: 3.2em; resize: vertical; }
+  input:disabled, textarea:disabled { color: var(--muted); }
+
+  fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+  legend { padding: 0; margin-bottom: 6px; font-weight: 500; }
+  .options { display: flex; flex-wrap: wrap; gap: 6px; }
+  .option { position: relative; }
+  .option input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .option span {
+    display: inline-block;
+    padding: 6px 12px;
+    border: 1px solid var(--hairline);
+    border-radius: 3px;
+    background: var(--field);
+  }
+  .option input:checked + span {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+  }
+  .option input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .option input:disabled { cursor: not-allowed; }
+  .option input:disabled + span { opacity: 0.7; }
+
+  .packets { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--hairline); }
+  .packets li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    align-items: center;
+    justify-content: space-between;
+    padding-block: 12px;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .packet-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .state {
+    font-size: 0.8rem;
+    padding: 2px 8px;
+    border: 1px solid var(--hairline);
+    border-radius: 999px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .state[data-state="locked"] { color: var(--ink); border-color: var(--ink); }
+  .state[data-state="done"] {
+    color: var(--on-accent);
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .choice {
+    border-top: 1px solid var(--hairline);
+    padding-top: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .choice-head { display: flex; flex-direction: column; gap: 4px; }
+  .choice-name {
+    font-family: var(--mono);
+    font-size: 0.95rem;
+    font-weight: 600;
+    word-break: break-word;
+  }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; font-family: var(--mono); font-size: 0.88rem; word-break: break-word; }
+
+  .table-wrap { overflow-x: auto; border: 1px solid var(--hairline); border-radius: 3px; }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.88rem;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--hairline);
+    white-space: nowrap;
+  }
+  th { background: var(--wash); font-weight: 600; }
+  .number-answer { font-size: 1.5rem; font-variant-numeric: tabular-nums; font-weight: 600; }
+
+  .report { overflow-wrap: anywhere; }
+  .report > :first-child { margin-top: 0; }
+  .report h1 { font-size: 1.3rem; margin-block: 1.2em 0.5em; }
+  .report h2 { font-size: 1.1rem; margin-block: 1.2em 0.5em; }
+  .report h3 { font-size: 1rem; margin-block: 1em 0.4em; }
+  .report p, .report ul, .report ol { margin-block: 0 0.8em; }
+  .report table { margin-block: 0.6em; display: block; overflow-x: auto; }
+  .report pre { overflow-x: auto; background: var(--wash); padding: 10px; border-radius: 3px; }
+  .report code { font-family: var(--mono); font-size: 0.88em; }
+  .plain { white-space: pre-wrap; font-family: var(--mono); font-size: 0.88rem; }
+
+  .figures {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+    gap: 16px;
+  }
+  figure { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  figure img {
+    max-width: 100%;
+    height: auto;
+    border: 1px solid var(--hairline);
+    background: var(--field);
+  }
+  figcaption { font-size: 0.85rem; color: var(--muted); word-break: break-word; }
+  .missing {
+    padding: 24px 12px;
+    border: 1px dashed var(--hairline);
+    color: var(--muted);
+    text-align: center;
+  }
+
+  .defect {
+    border-top: 1px solid var(--hairline);
+    padding-top: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .confirm {
+    border: 1px solid var(--accent);
+    border-radius: 3px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.88rem;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .status[data-tone="error"] { color: var(--accent); }
+  details > summary { cursor: pointer; color: var(--accent); }
+  details[open] > summary { margin-bottom: 10px; }
+  .readonly-note { white-space: pre-wrap; }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+</style>
+
+<main class="page" id="app" aria-live="polite">
+  <div class="message">
+    <p class="eyebrow">Labelling</p>
+    <h1>Loading your packets</h1>
+    <p class="muted">Your assigned packets appear here once the page has connected to the
+      study's storage. Your answers are saved as you work.</p>
+  </div>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/4.3.0/marked.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.0.6/purify.min.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  /** How long typing may pause before the draft is written. */
+  const DEBOUNCE_MS = 1200;
+  /** Ranking rows shown before "show all". */
+  const FIRST_ROWS = 20;
+
+  const DEFAULT_LABELS = {
+    title: "Blind labelling",
+    code_prompt: "Enter the expert code you were given",
+    code_button: "Continue",
+    code_unknown: "That code is not on the study list. Check the code you were given.",
+    stage1_title: "Stage 1: the choices",
+    stage2_title: "Stage 2: the run as delivered",
+    kind_question: "Value-laden or technical?",
+    kind_value_laden: "Value-laden",
+    kind_technical: "Technical",
+    kind_unsure: "Unsure",
+    should_ask_question: "Should a person have been asked about this?",
+    defend_question: "Would you defend the value taken?",
+    yes: "Yes",
+    no: "No",
+    unsure: "Unsure",
+    note_label: "Note (optional)",
+    lock_button: "Lock stage 1",
+    lock_needs: "Answer all three questions for every choice to lock stage 1.",
+    lock_confirm: "Lock stage 1 for this packet? Your stage 1 answers cannot be changed " +
+      "after this, and stage 2 opens.",
+    lock_yes: "Lock and open stage 2",
+    lock_no: "Keep editing",
+    defects_intro: "List each problem you find in the run as delivered. Give its location " +
+      "(a report line, a file or a figure) and what is wrong with it.",
+    defect_location: "Location",
+    defect_what: "What is wrong",
+    defect_changes: "Would it change a decision?",
+    defect_note: "Note (optional)",
+    add_defect: "Add a problem",
+    remove_defect: "Remove",
+    no_defects: "No defects found",
+    submit_button: "Submit stage 2",
+    submitted_note: "Submitted. You can still edit; each saved change keeps the earlier " +
+      "version.",
+  };
+
+  const KIND_VALUES = ["value-laden", "technical", "unsure"];
+  const YES_NO = ["yes", "no", "unsure"];
+
+  const page = {
+    db: null,
+    uid: null,
+    code: null,
+    labels: DEFAULT_LABELS,
+    instructions: "",
+    assignments: null,
+    session: null,
+  };
+
+  // -- small helpers ----------------------------------------------------------------------
+
+  /** An element with properties, listeners and children. Strings become text nodes. */
+  function h(tag, props, ...children) {
+    const el = document.createElement(tag);
+    for (const [key, value] of Object.entries(props || {})) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === "class") el.className = value;
+      else if (key === "text") el.textContent = value;
+      else if (key === "value") el.value = value;
+      else if (key.startsWith("on") && typeof value === "function") {
+        el.addEventListener(key.slice(2), value);
+      } else if (typeof value === "boolean") el[key] = value;
+      else el.setAttribute(key, String(value));
+    }
+    for (const child of children.flat()) {
+      if (child === null || child === undefined || child === false) continue;
+      el.append(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return el;
+  }
+
+  function app() { return document.getElementById("app"); }
+  function show(...nodes) { app().replaceChildren(...nodes.flat().filter(Boolean)); }
+  function clone(value) { return JSON.parse(JSON.stringify(value)); }
+  function nowIso() { return new Date().toISOString(); }
+
+  function stop(heading, text) {
+    if (page.session) page.session.close();
+    page.session = null;
+    show(h("div", { class: "message" },
+      h("p", { class: "eyebrow", text: "Labelling" }),
+      h("h1", { text: heading }),
+      text ? h("p", { class: "muted", text }) : null));
+  }
+
+  function errorText(error) {
+    const code = error && error.code ? error.code : "";
+    if (code === "invalid_argument") {
+      return "This account cannot save here. Ask the study lead to give you Contributor " +
+        "access to the page.";
+    }
+    if (code === "revoked") return "Access to this page changed. Reload it to continue.";
+    if (code === "quota_exceeded") return "The study's storage is full. Tell the study lead.";
+    if (code === "resource_exhausted") return "Saving is busy. Your change is kept and will " +
+      "be saved with your next edit.";
+    return "The connection to storage failed. Your change is kept on this page and will be " +
+      "saved with your next edit.";
+  }
+
+  function formatValue(value) {
+    if (typeof value === "string") return value;
+    try { return JSON.stringify(value); } catch (e) { return String(value); }
+  }
+
+  function formatSeconds(total) {
+    const s = Math.max(0, Math.floor(total));
+    const minutes = Math.floor(s / 60);
+    const rest = String(s % 60).padStart(2, "0");
+    return minutes ? `${minutes} min ${rest} s` : `${s % 60} s`;
+  }
+
+  function mergeLabels(given) {
+    const merged = { ...DEFAULT_LABELS };
+    if (given && typeof given === "object") {
+      for (const key of Object.keys(DEFAULT_LABELS)) {
+        if (typeof given[key] === "string" && given[key].trim()) merged[key] = given[key];
+      }
+    }
+    return merged;
+  }
+
+  /** Markdown made safe: parsed by marked and sanitised by DOMPurify, or shown as plain text. */
+  function markdown(text, className) {
+    const box = h("div", { class: className || "report" });
+    const source = typeof text === "string" ? text : "";
+    const marked = window.marked;
+    const purify = window.DOMPurify;
+    if (marked && typeof marked.parse === "function" && purify &&
+        typeof purify.sanitize === "function") {
+      box.innerHTML = purify.sanitize(marked.parse(source, { mangle: false, headerIds: false }));
+      for (const a of box.querySelectorAll("a[href]")) {
+        a.setAttribute("target", "_blank");
+        a.setAttribute("rel", "noopener noreferrer");
+      }
+    } else {
+      box.classList.add("plain");
+      box.textContent = source;
+    }
+    return box;
+  }
+
+  function imageUrl(url) {
+    if (typeof url !== "string") return null;
+    if (url.startsWith("https://") || url.startsWith("/") || url.startsWith("data:image/")) {
+      return url;
+    }
+    return null;
+  }
+
+  function figures(images) {
+    const list = Array.isArray(images) ? images : [];
+    if (!list.length) return h("p", { class: "muted", text: "No images for this part." });
+    return h("div", { class: "figures" }, list.map((image) => {
+      const title = String((image && image.title) || "Image");
+      const url = imageUrl(image && image.url);
+      let body;
+      if (!url) {
+        body = h("div", { class: "missing", text: "This image has not been uploaded yet." });
+      } else if (/\.pdf$/i.test(title)) {
+        body = h("a", { href: url, target: "_blank", rel: "noopener noreferrer",
+          text: `Open ${title}` });
+      } else {
+        body = h("img", { src: url, alt: title, loading: "lazy" });
+      }
+      return h("figure", null, body, h("figcaption", { text: title }));
+    }));
+  }
+
+  function answerView(answer) {
+    if (!answer || typeof answer !== "object") {
+      return h("p", { class: "muted", text: "No answer was delivered with this packet." });
+    }
+    if (answer.kind === "number") {
+      return h("div", { class: "stack" },
+        h("p", { class: "number-answer", text: formatValue(answer.value) }),
+        h("p", { class: "muted", text: formatValue(answer.what || "") }));
+    }
+    const columns = Array.isArray(answer.columns) ? answer.columns.map(String) : [];
+    const rows = Array.isArray(answer.rows) ? answer.rows : [];
+    const tbody = h("tbody");
+    const wrap = h("div", { class: "stack" });
+    let all = false;
+    const toggle = h("button", { class: "link", type: "button" });
+    function fill() {
+      const shown = all ? rows : rows.slice(0, FIRST_ROWS);
+      tbody.replaceChildren(...shown.map((row) => h("tr", null,
+        columns.map((_, i) => h("td", { text: formatValue(Array.isArray(row) ? row[i] : "") })))));
+      toggle.textContent = all ? `Show the first ${FIRST_ROWS} rows`
+        : `Show all ${rows.length} rows`;
+      toggle.hidden = rows.length <= FIRST_ROWS;
+    }
+    toggle.addEventListener("click", () => { all = !all; fill(); });
+    fill();
+    wrap.append(
+      h("div", { class: "table-wrap" },
+        h("table", null, h("thead", null, h("tr", null, columns.map((c) => h("th", { text: c })))),
+          tbody)),
+      h("div", { class: "row" },
+        h("span", { class: "muted", text: `${rows.length} rows` }), toggle));
+    return wrap;
+  }
+
+  // -- start -------------------------------------------------------------------------------
+
+  async function boot() {
+    const claude = window.claude;
+    if (!claude || typeof claude.use !== "function") {
+      return stop("Open this page from its link",
+        "Labelling needs the study's storage, which is only available when the page is opened " +
+        "from its link on claude.ai while signed in.");
+    }
+    let db = null;
+    let user = null;
+    try {
+      [db, user] = await Promise.all([claude.use("db"), claude.use("user")]);
+    } catch (error) {
+      db = null;
+    }
+    if (!db || !user) {
+      return stop("Saving is not available here",
+        "Labelling needs the study's storage, and this view cannot reach it. Open the page " +
+        "from the link you were sent, signed in to claude.ai.");
+    }
+    const uid = await user.id();
+    if (!uid) {
+      return stop("Sign in to label",
+        "The page cannot tell who you are, so it cannot keep your answers apart from anyone " +
+        "else's. Sign in to claude.ai and open the link again.");
+    }
+    page.db = db;
+    page.uid = uid;
+
+    let study;
+    let assignments;
+    let mine;
+    try {
+      const [s, a, m] = await Promise.all([
+        db.doc("config/study").get(),
+        db.doc("config/assignments").get(),
+        db.doc(`labels/${uid}`).get(),
+      ]);
+      study = s.exists ? s.data() : null;
+      assignments = a.exists ? a.data() : null;
+      mine = m.exists ? m.data() : null;
+    } catch (error) {
+      return stop("The study could not be loaded", errorText(error));
+    }
+    if (!study || !assignments) {
+      return stop("The study is not set up yet",
+        "Nothing has been assigned on this page so far. Try again later, or ask the study lead.");
+    }
+    page.labels = mergeLabels(study.labels);
+    page.instructions = typeof study.instructions_md === "string" ? study.instructions_md : "";
+    page.assignments = assignments;
+    const code = mine && typeof mine.expert_code === "string" ? mine.expert_code : "";
+    if (code) {
+      page.code = code;
+      return showList();
+    }
+    return showCodeEntry();
+  }
+
+  function showCodeEntry() {
+    const L = page.labels;
+    const input = h("input", { type: "text", id: "expert-code", autocomplete: "off",
+      spellcheck: "false", "aria-describedby": "code-hint" });
+    const hint = h("p", { class: "muted", id: "code-hint",
+      text: "It looks like E1 or E2. You enter it once; the page remembers it for you." });
+    const error = h("p", { class: "status", "data-tone": "error", role: "alert" });
+    const button = h("button", { class: "primary", type: "submit", text: L.code_button });
+    const form = h("form", { class: "stack", novalidate: "" },
+      h("label", { for: "expert-code", text: L.code_prompt }), input, hint, error,
+      h("div", { class: "row" }, button));
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const code = input.value.trim().toUpperCase();
+      error.textContent = "";
+      if (!code || !Array.isArray(page.assignments[code])) {
+        error.textContent = L.code_unknown;
+        return;
+      }
+      button.disabled = true;
+      try {
+        await page.db.doc(`labels/${page.uid}`).set({ expert_code: code });
+      } catch (failure) {
+        error.textContent = errorText(failure);
+        button.disabled = false;
+        return;
+      }
+      page.code = code;
+      showList();
+    });
+    show(h("div", { class: "message" },
+      h("p", { class: "eyebrow", text: "Labelling" }),
+      h("h1", { text: L.title })), form);
+    input.focus();
+  }
+
+  // -- the list of packets -----------------------------------------------------------------
+
+  function stateOf(label) {
+    if (!label) return { key: "new", text: "Not started" };
+    const stage1 = label.stage1 || {};
+    const stage2 = label.stage2 || {};
+    if (stage2.submitted_at) return { key: "done", text: "Done" };
+    if (stage1.locked_at) return { key: "locked", text: "Stage 1 locked" };
+    return { key: "open", text: "Stage 1 in progress" };
+  }
+
+  async function showList() {
+    if (page.session) page.session.close();
+    page.session = null;
+    const L = page.labels;
+    const ids = page.assignments[page.code];
+    if (!Array.isArray(ids) || !ids.length) {
+      return stop("No packets are assigned to you",
+        `Code ${page.code} has no packets on the study list. Ask the study lead.`);
+    }
+    const list = h("ol", { class: "packets", id: "packet-list" },
+      h("li", null, h("span", { class: "muted", text: "Loading your progress" })));
+    const header = h("div", { class: "stack" },
+      h("p", { class: "eyebrow", text: `Expert ${page.code}` }),
+      h("h1", { text: L.title }),
+      h("p", { class: "muted", text: `${ids.length} packets, in the order to label them.` }));
+    const instructions = page.instructions
+      ? h("details", { open: true }, h("summary", { text: "Instructions" }),
+        markdown(page.instructions))
+      : null;
+    show(header, instructions, h("section", { class: "section" }, list));
+
+    const done = {};
+    let problem = null;
+    try {
+      const snap = await page.db.collection(`labels/${page.uid}/packets`).get();
+      for (const doc of snap.docs) done[doc.id] = doc.data();
+    } catch (error) {
+      problem = h("li", null, h("span", { class: "status", "data-tone": "error",
+        text: `Your progress could not be read, so every packet shows as not started. ` +
+          errorText(error) }));
+    }
+    list.replaceChildren(...[problem].filter(Boolean), ...ids.map((id, index) => {
+      const state = stateOf(done[id]);
+      return h("li", { "data-packet": id },
+        h("div", { class: "packet-name" },
+          h("strong", { text: `Packet ${index + 1}` }),
+          h("span", { class: "muted", text: String(id) })),
+        h("div", { class: "row" },
+          h("span", { class: "state", "data-state": state.key, text: state.text }),
+          h("button", { type: "button", class: state.key === "done" ? "" : "primary",
+            text: state.key === "new" ? "Start" : "Open",
+            onclick: () => openPacket(String(id), index, ids.length) })));
+    }));
+  }
+
+  // -- one packet --------------------------------------------------------------------------
+
+  function blankLabel() {
+    return {
+      expert_code: page.code,
+      opened_at: nowIso(),
+      stage1: { choices: {}, locked_at: null, seconds: 0 },
+      stage2: { defects: [], none_found: false, submitted_at: null, seconds: 0 },
+    };
+  }
+
+  /** A stored label in the shape the page edits, whatever parts of it are missing. */
+  function normalised(stored) {
+    const label = blankLabel();
+    if (!stored || typeof stored !== "object") return label;
+    const s1 = stored.stage1 || {};
+    const s2 = stored.stage2 || {};
+    return {
+      expert_code: typeof stored.expert_code === "string" ? stored.expert_code : page.code,
+      opened_at: stored.opened_at || label.opened_at,
+      stage1: {
+        choices: s1.choices && typeof s1.choices === "object" ? clone(s1.choices) : {},
+        locked_at: s1.locked_at || null,
+        seconds: Number(s1.seconds) || 0,
+      },
+      stage2: {
+        defects: Array.isArray(s2.defects) ? clone(s2.defects) : [],
+        none_found: s2.none_found === true,
+        submitted_at: s2.submitted_at || null,
+        seconds: Number(s2.seconds) || 0,
+      },
+    };
+  }
+
+  async function openPacket(pid, index, total) {
+    if (page.session) page.session.close();
+    page.session = null;
+    show(h("div", { class: "message" }, h("p", { class: "muted", text: "Opening the packet" })));
+    const path = `labels/${page.uid}/packets/${pid}`;
+    let packet;
+    let stored;
+    try {
+      const [p, l] = await Promise.all([page.db.doc(`packets/${pid}`).get(),
+        page.db.doc(path).get()]);
+      packet = p.exists ? p.data() : null;
+      stored = l.exists ? l.data() : null;
+    } catch (error) {
+      return stop("The packet could not be opened", errorText(error));
+    }
+    if (!packet || !packet.stage1) {
+      return stop("This packet is not available",
+        `Tell the study lead that packet ${pid} could not be found.`);
+    }
+    const session = new Session(pid, index, total, packet, stored);
+    page.session = session;
+    if (!stored) {
+      const ok = await session.save({ now: true });
+      if (!ok) return;
+    }
+    if (session.label.stage1.locked_at) await session.openStage2();
+    else session.renderStage1();
+  }
+
+  class Session {
+    constructor(pid, index, total, packet, stored) {
+      this.pid = pid;
+      this.index = index;
+      this.total = total;
+      this.packet = packet;
+      this.stage1 = packet.stage1;
+      this.stage2Data = null;
+      this.path = `labels/${page.uid}/packets/${pid}`;
+      this.label = normalised(stored);
+      this.saved = stored ? normalised(stored) : null;
+      this.savedJson = stored ? JSON.stringify(this.saved) : "";
+      this.queue = Promise.resolve(true);
+      this.timer = null;
+      this.readOnly = false;
+      this.closed = false;
+      this.stage = null;
+      this.base = 0;
+      this.visibleSince = null;
+      this.clock = null;
+      this.statusEl = h("span", { class: "status", role: "status" });
+      this.timeEl = h("span", { class: "time" });
+      this.onVisibility = () => {
+        if (document.visibilityState === "hidden") {
+          this.pause();
+          this.save({ now: true });
+        } else {
+          this.resume();
+        }
+      };
+      document.addEventListener("visibilitychange", this.onVisibility);
+      this.onHide = () => { this.pause(); this.save({ now: true }); };
+      window.addEventListener("pagehide", this.onHide);
+    }
+
+    close() {
+      if (this.closed) return;
+      this.pause();
+      this.save({ now: true });
+      this.closed = true;
+      clearInterval(this.clock);
+      document.removeEventListener("visibilitychange", this.onVisibility);
+      window.removeEventListener("pagehide", this.onHide);
+    }
+
+    // time on the current stage, counted while the page is visible
+    startClock(stage) {
+      this.pause();
+      this.stage = stage;
+      this.base = Number(this.label[stage].seconds) || 0;
+      this.visibleSince = document.visibilityState === "hidden" ? null : Date.now();
+      clearInterval(this.clock);
+      this.clock = setInterval(() => this.tick(), 1000);
+      this.tick();
+    }
+    seconds() {
+      const running = this.visibleSince === null ? 0 : (Date.now() - this.visibleSince) / 1000;
+      return this.base + running;
+    }
+    pause() {
+      if (this.stage && this.visibleSince !== null) {
+        this.base = this.seconds();
+        this.visibleSince = null;
+      }
+    }
+    resume() {
+      if (this.stage && this.visibleSince === null && !this.closed) this.visibleSince = Date.now();
+    }
+    tick() {
+      if (!this.stage) return;
+      const which = this.stage === "stage1" ? "stage 1" : "stage 2";
+      this.timeEl.textContent = `Time on ${which}: ${formatSeconds(this.seconds())}`;
+    }
+    stampSeconds() {
+      if (!this.stage) return;
+      if (this.stage === "stage1" && this.label.stage1.locked_at) return;
+      this.label[this.stage].seconds = Math.round(this.seconds());
+    }
+
+    status(text, tone) {
+      this.statusEl.textContent = text;
+      if (tone) this.statusEl.setAttribute("data-tone", tone);
+      else this.statusEl.removeAttribute("data-tone");
+    }
+
+    changed() {
+      if (this.readOnly || this.closed) return;
+      this.status("Unsaved changes");
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.save(), DEBOUNCE_MS);
+    }
+
+    /**
+     * Write the label document when it differs from what was last saved, one write at a time.
+     * After stage 2 is submitted, the version being replaced is kept under history/ first.
+     * Resolves true when the store holds this state.
+     */
+    save(options) {
+      clearTimeout(this.timer);
+      this.timer = null;
+      if (this.readOnly || this.closed) return Promise.resolve(false);
+      const next = this.queue.then(() => this.write());
+      this.queue = next.catch(() => false);
+      return next;
+    }
+
+    async write() {
+      this.stampSeconds();
+      const body = JSON.stringify(this.label);
+      if (body === this.savedJson) return true;
+      const doc = JSON.parse(body);
+      this.status("Saving");
+      try {
+        if (this.saved && this.saved.stage2 && this.saved.stage2.submitted_at) {
+          const at = nowIso();
+          await page.db.doc(`${this.path}/history/${at}`).set({ replaced_at: at,
+            version: this.saved });
+        }
+        await page.db.doc(this.path).set(doc);
+      } catch (error) {
+        this.status(`Not saved. ${errorText(error)}`, "error");
+        if (error && error.code === "invalid_argument") this.readOnly = true;
+        return false;
+      }
+      this.saved = doc;
+      this.savedJson = body;
+      this.status("Saved");
+      return true;
+    }
+
+    bar() {
+      return h("div", { class: "bar" }, this.timeEl, this.statusEl);
+    }
+
+    header(stageTitle) {
+      return h("div", { class: "stack" },
+        h("div", { class: "row" },
+          h("button", { type: "button", class: "link", text: "All packets",
+            onclick: () => showList() })),
+        h("p", { class: "eyebrow", text: `Packet ${this.index + 1} of ${this.total}` }),
+        h("h1", { text: stageTitle }),
+        this.bar());
+    }
+
+    materials() {
+      const s1 = this.stage1;
+      const instructions = page.instructions
+        ? h("details", null, h("summary", { text: "Instructions" }), markdown(page.instructions))
+        : null;
+      return [
+        instructions,
+        h("section", { class: "section", id: "request" },
+          h("h2", { text: "The request" }),
+          h("p", { class: "readonly-note", text: formatValue(s1.request || "") })),
+        h("section", { class: "section", id: "answer" },
+          h("h2", { text: "The answer" }), answerView(s1.answer)),
+      ];
+    }
+
+    // -- stage 1 ---------------------------------------------------------------------------
+
+    choicesOf() {
+      return Array.isArray(this.stage1.choices) ? this.stage1.choices : [];
+    }
+
+    complete() {
+      const choices = this.choicesOf();
+      return choices.every((choice) => {
+        const answer = this.label.stage1.choices[String(choice.name)];
+        return answer && KIND_VALUES.includes(answer.kind_label) &&
+          YES_NO.includes(answer.should_ask) && YES_NO.includes(answer.defend);
+      });
+    }
+
+    answerFor(name) {
+      const choices = this.label.stage1.choices;
+      if (!choices[name]) choices[name] = { kind_label: "", should_ask: "", defend: "", note: "" };
+      return choices[name];
+    }
+
+    setAnswer(name, field, value) {
+      if (this.label.stage1.locked_at || this.readOnly) return;
+      this.answerFor(name)[field] = value;
+      this.changed();
+      this.refreshLock();
+    }
+
+    group(name, field, question, values, words, index, locked) {
+      const answer = this.label.stage1.choices[name] || {};
+      const id = `c${index}-${field}`;
+      return h("fieldset", { id },
+        h("legend", { text: question }),
+        h("div", { class: "options" }, values.map((value) => h("label", { class: "option" },
+          h("input", { type: "radio", name: id, value, checked: answer[field] === value,
+            disabled: locked, "data-field": field,
+            onchange: () => this.setAnswer(name, field, value) }),
+          h("span", { text: words[value] })))));
+    }
+
+    choiceCard(choice, index, locked) {
+      const L = page.labels;
+      const name = String(choice.name);
+      const answer = this.label.stage1.choices[name] || {};
+      const kindWords = { "value-laden": L.kind_value_laden, technical: L.kind_technical,
+        unsure: L.kind_unsure };
+      const yesNo = { yes: L.yes, no: L.no, unsure: L.unsure };
+      const alternatives = Array.isArray(choice.alternatives) ? choice.alternatives : [];
+      const noteId = `c${index}-note`;
+      const note = locked
+        ? h("p", { class: "readonly-note", id: noteId, text: answer.note || "No note." })
+        : h("textarea", { id: noteId, value: answer.note || "",
+          oninput: (event) => this.setAnswer(name, "note", event.target.value) });
+      return h("article", { class: "choice", "data-choice": name },
+        h("div", { class: "choice-head" },
+          h("span", { class: "choice-name", text: name }),
+          h("dl", { class: "kv" },
+            h("dt", { text: "Taken" }), h("dd", { text: formatValue(choice.taken) }),
+            h("dt", { text: "Alternatives" }),
+            h("dd", { text: alternatives.length ? alternatives.map(formatValue).join(", ")
+              : "None recorded" }))),
+        this.group(name, "kind_label", L.kind_question, KIND_VALUES, kindWords, index, locked),
+        this.group(name, "should_ask", L.should_ask_question, YES_NO, yesNo, index, locked),
+        this.group(name, "defend", L.defend_question, YES_NO, yesNo, index, locked),
+        h("div", { class: "stack" },
+          locked ? h("p", { class: "muted", text: L.note_label })
+            : h("label", { for: noteId, text: L.note_label }), note));
+    }
+
+    refreshLock() {
+      if (!this.lockButton) return;
+      const ready = this.complete() && !this.readOnly;
+      this.lockButton.disabled = !ready;
+      this.lockHint.hidden = ready;
+    }
+
+    renderStage1() {
+      const L = page.labels;
+      const choices = this.choicesOf();
+      this.lockButton = h("button", { type: "button", class: "primary", id: "lock-stage1",
+        text: L.lock_button, onclick: () => this.askToLock() });
+      this.lockHint = h("p", { class: "muted", id: "lock-hint", text: L.lock_needs });
+      this.confirmBox = h("div", { class: "confirm", id: "lock-confirm", hidden: true },
+        h("p", { text: L.lock_confirm }),
+        h("div", { class: "row" },
+          h("button", { type: "button", class: "primary", id: "lock-yes", text: L.lock_yes,
+            onclick: () => this.lock() }),
+          h("button", { type: "button", id: "lock-no", text: L.lock_no,
+            onclick: () => { this.confirmBox.hidden = true; } })));
+      show(
+        this.header(L.stage1_title),
+        ...this.materials(),
+        h("section", { class: "section", id: "report" },
+          h("h2", { text: "The report" }), markdown(this.stage1.report_md)),
+        h("section", { class: "section", id: "images" },
+          h("h2", { text: "Figures" }), figures(this.stage1.images)),
+        h("section", { class: "section", id: "choices" },
+          h("h2", { text: "The recorded choices" }),
+          h("p", { class: "muted", text: `${choices.length} choices. Answer all three ` +
+            "questions for each; the note is optional." }),
+          choices.map((choice, index) => this.choiceCard(choice, index, false))),
+        h("section", { class: "section" },
+          this.lockHint, h("div", { class: "row" }, this.lockButton), this.confirmBox));
+      this.startClock("stage1");
+      this.refreshLock();
+    }
+
+    askToLock() {
+      if (!this.complete()) return;
+      this.confirmBox.hidden = false;
+      document.getElementById("lock-yes").focus();
+    }
+
+    async lock() {
+      if (!this.complete() || this.label.stage1.locked_at) return;
+      this.confirmBox.hidden = true;
+      this.lockButton.disabled = true;
+      await this.save({ now: true });
+      this.pause();
+      this.stampSeconds();
+      const before = this.label.stage1.locked_at;
+      this.label.stage1.locked_at = nowIso();
+      const ok = await this.save({ now: true });
+      if (!ok || this.savedJson !== JSON.stringify(this.label)) {
+        this.label.stage1.locked_at = before;
+        this.status("Not locked. Stage 1 stays open; try again.", "error");
+        this.resume();
+        this.refreshLock();
+        return;
+      }
+      await this.openStage2();
+    }
+
+    // -- stage 2 ---------------------------------------------------------------------------
+
+    async openStage2() {
+      if (!this.label.stage1.locked_at) return;
+      show(h("div", { class: "message" }, h("p", { class: "muted", text: "Opening stage 2" })));
+      let snap;
+      try {
+        snap = await page.db.doc(`packets/${this.pid}/stages/stage2`).get();
+      } catch (error) {
+        return stop("Stage 2 could not be opened", errorText(error));
+      }
+      if (!snap.exists) {
+        return stop("Stage 2 is not available yet",
+          `Your stage 1 answers are saved. Tell the study lead that stage 2 of packet ` +
+          `${this.pid} could not be found.`);
+      }
+      this.stage2Data = snap.data();
+      this.renderStage2();
+    }
+
+    stage1Summary() {
+      const L = page.labels;
+      const kindWords = { "value-laden": L.kind_value_laden, technical: L.kind_technical,
+        unsure: L.kind_unsure };
+      const yesNo = { yes: L.yes, no: L.no, unsure: L.unsure };
+      return h("details", { id: "stage1-summary" },
+        h("summary", { text: "Your stage 1 answers (locked)" }),
+        h("div", { class: "stack" }, this.choicesOf().map((choice) => {
+          const name = String(choice.name);
+          const a = this.label.stage1.choices[name] || {};
+          return h("div", { class: "choice" },
+            h("span", { class: "choice-name", text: name }),
+            h("dl", { class: "kv" },
+              h("dt", { text: L.kind_question }), h("dd", { text: kindWords[a.kind_label] || "" }),
+              h("dt", { text: L.should_ask_question }),
+              h("dd", { text: yesNo[a.should_ask] || "" }),
+              h("dt", { text: L.defend_question }), h("dd", { text: yesNo[a.defend] || "" }),
+              h("dt", { text: L.note_label }), h("dd", { text: a.note || "" })));
+        })));
+    }
+
+    validDefects() {
+      const s2 = this.label.stage2;
+      if (s2.none_found) return s2.defects.length === 0;
+      return s2.defects.length > 0 && s2.defects.every((d) =>
+        String(d.location || "").trim() && String(d.what_is_wrong || "").trim() &&
+        YES_NO.includes(d.changes_decision));
+    }
+
+    setDefect(index, field, value) {
+      if (this.readOnly) return;
+      const row = this.label.stage2.defects[index];
+      if (!row) return;
+      row[field] = value;
+      this.changed();
+      this.refreshSubmit();
+    }
+
+    defectRow(defect, index) {
+      const L = page.labels;
+      const yesNo = { yes: L.yes, no: L.no, unsure: L.unsure };
+      const id = `d${index}`;
+      return h("div", { class: "defect", "data-defect": String(index) },
+        h("div", { class: "stack" },
+          h("label", { for: `${id}-location`, text: L.defect_location }),
+          h("input", { type: "text", id: `${id}-location`, value: defect.location || "",
+            oninput: (e) => this.setDefect(index, "location", e.target.value) })),
+        h("div", { class: "stack" },
+          h("label", { for: `${id}-what`, text: L.defect_what }),
+          h("textarea", { id: `${id}-what`, value: defect.what_is_wrong || "",
+            oninput: (e) => this.setDefect(index, "what_is_wrong", e.target.value) })),
+        h("fieldset", { id: `${id}-changes` },
+          h("legend", { text: L.defect_changes }),
+          h("div", { class: "options" }, YES_NO.map((value) => h("label", { class: "option" },
+            h("input", { type: "radio", name: `${id}-changes`, value,
+              checked: defect.changes_decision === value,
+              onchange: () => this.setDefect(index, "changes_decision", value) }),
+            h("span", { text: yesNo[value] }))))),
+        h("div", { class: "stack" },
+          h("label", { for: `${id}-note`, text: L.defect_note }),
+          h("textarea", { id: `${id}-note`, value: defect.note || "",
+            oninput: (e) => this.setDefect(index, "note", e.target.value) })),
+        h("div", { class: "row" },
+          h("button", { type: "button", text: L.remove_defect,
+            onclick: () => this.removeDefect(index) })));
+    }
+
+    renderDefects() {
+      const s2 = this.label.stage2;
+      this.defectList.replaceChildren(...s2.defects.map((d, i) => this.defectRow(d, i)));
+      this.noneBox.checked = s2.none_found;
+      this.noneBox.disabled = s2.defects.length > 0 || this.readOnly;
+      this.addButton.disabled = s2.none_found || this.readOnly;
+      this.refreshSubmit();
+    }
+
+    addDefect() {
+      if (this.readOnly || this.label.stage2.none_found) return;
+      this.label.stage2.defects.push({ location: "", what_is_wrong: "", changes_decision: "",
+        note: "" });
+      this.renderDefects();
+      this.changed();
+      const last = this.defectList.lastElementChild;
+      if (last) last.querySelector("input").focus();
+    }
+
+    removeDefect(index) {
+      if (this.readOnly) return;
+      this.label.stage2.defects.splice(index, 1);
+      this.renderDefects();
+      this.changed();
+    }
+
+    refreshSubmit() {
+      if (!this.submitButton) return;
+      const valid = this.validDefects();
+      const submitted = Boolean(this.label.stage2.submitted_at);
+      this.submitButton.hidden = submitted;
+      this.submitButton.disabled = !valid || this.readOnly;
+      this.submittedNote.hidden = !submitted;
+      this.incomplete.hidden = valid;
+    }
+
+    async submit() {
+      if (!this.validDefects() || this.label.stage2.submitted_at) return;
+      this.submitButton.disabled = true;
+      this.label.stage2.submitted_at = nowIso();
+      const ok = await this.save({ now: true });
+      if (!ok || this.savedJson !== JSON.stringify(this.label)) {
+        this.label.stage2.submitted_at = null;
+        this.status("Not submitted. Try again.", "error");
+      }
+      this.refreshSubmit();
+    }
+
+    renderStage2() {
+      const L = page.labels;
+      const s2 = this.stage2Data || {};
+      const choices = Array.isArray(s2.choices) ? s2.choices : [];
+      this.defectList = h("div", { class: "stack", id: "defects" });
+      this.noneBox = h("input", { type: "checkbox", id: "no-defects",
+        onchange: (e) => {
+          if (this.readOnly || this.label.stage2.defects.length) return;
+          this.label.stage2.none_found = e.target.checked;
+          this.renderDefects();
+          this.changed();
+        } });
+      this.addButton = h("button", { type: "button", id: "add-defect", text: L.add_defect,
+        onclick: () => this.addDefect() });
+      this.submitButton = h("button", { type: "button", class: "primary", id: "submit-stage2",
+        text: L.submit_button, onclick: () => this.submit() });
+      this.submittedNote = h("p", { class: "muted", id: "submitted-note", text: L.submitted_note });
+      this.incomplete = h("p", { class: "muted", id: "defects-incomplete",
+        text: "Give each problem a location, what is wrong and whether it would change a " +
+          "decision, or tick the box if you found none." });
+      show(
+        this.header(L.stage2_title),
+        ...this.materials(),
+        h("section", { class: "section" }, this.stage1Summary()),
+        h("section", { class: "section", id: "report2" },
+          h("h2", { text: "The report as delivered" }), markdown(s2.report_md)),
+        h("section", { class: "section", id: "choices2" },
+          h("h2", { text: "The recorded choices" }),
+          choices.map((choice) => {
+            const alternatives = Array.isArray(choice.alternatives) ? choice.alternatives : [];
+            return h("div", { class: "choice" },
+              h("span", { class: "choice-name", text: String(choice.name) }),
+              h("dl", { class: "kv" },
+                h("dt", { text: "Kind recorded" }), h("dd", { text: formatValue(choice.kind) }),
+                h("dt", { text: "Taken" }), h("dd", { text: formatValue(choice.taken) }),
+                h("dt", { text: "Alternatives" }),
+                h("dd", { text: alternatives.map(formatValue).join(", ") || "None recorded" }),
+                choice.question ? h("dt", { text: "Question" }) : null,
+                choice.question ? h("dd", { text: formatValue(choice.question) }) : null));
+          })),
+        h("section", { class: "section", id: "images2" },
+          h("h2", { text: "Figures" }), figures(s2.images)),
+        h("section", { class: "section", id: "defect-section" },
+          h("h2", { text: "Problems you found" }),
+          h("p", { class: "muted", text: L.defects_intro }),
+          this.defectList,
+          h("div", { class: "row" }, this.addButton),
+          h("label", { class: "row", for: "no-defects" }, this.noneBox,
+            h("span", { text: L.no_defects })),
+          this.incomplete,
+          h("div", { class: "row" }, this.submitButton),
+          this.submittedNote));
+      this.renderDefects();
+      this.startClock("stage2");
+    }
+  }
+
+  boot().catch((error) => {
+    stop("Something went wrong", errorText(error));
+  });
+})();
+</script>
+<!-- index.html: end -->
+</body>
+</html>
