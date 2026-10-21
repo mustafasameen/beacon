@@ -204,6 +204,17 @@ def test_label_rules_are_explicit_words_not_similarity():
     assert column_kinds(definition) == {"people", "count"}
 
 
+@pytest.mark.parametrize(
+    "label",
+    [
+        "life safety", "lives lost", "expected fatalities", "deaths per year",
+        "injuries from flooding", "casualties", "a fatality", "one death", "an injury",
+    ],
+)
+def test_harm_to_people_names_people(label):
+    assert label_kinds(label) == {"people"}
+
+
 # -- robustness ------------------------------------------------------------------------------
 
 

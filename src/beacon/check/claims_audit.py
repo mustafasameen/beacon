@@ -208,7 +208,8 @@ SUBJECT_WORDS: dict[str, tuple[str, ...]] = {
     ),
     "people": (
         r"\bpeople\b", r"\bpersons?\b", r"\bresidents?\b", r"\bpopulations?\b",
-        r"\binhabitants\b", r"\bindividuals\b",
+        r"\binhabitants\b", r"\bindividuals\b", r"\blife safety\b", r"\blives\b",
+        r"\bfatalit(y|ies)\b", r"\bdeaths?\b", r"\binjur(y|ies)\b", r"\bcasualt(y|ies)\b",
     ),
     "count": (r"\bnumber of\b", r"\bcounts?\b", r"\bhow many\b"),
 }
