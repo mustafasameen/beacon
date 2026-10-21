@@ -23,9 +23,17 @@ The rules, by kind:
   A referent that names none of them, and no recorded choice, is undecidable. A measured output
   that stayed the same in every configuration that ran is consistent; one that moved is
   undecidable here, because whether it moved too much for the wording is a judgement.
-* ``noise_floor``: a floor computed over top-k sets is inconsistent with a single-number answer,
-  and a floor statement quoting a number when no floor was measured is inconsistent. A quoted
-  number for a measured floor is compared with it at the report's precision.
+* ``noise_floor``: a statement is read by what it claims. One that quotes a number is compared
+  with the floor: a floor computed over top-k sets is inconsistent with a single-number answer,
+  a number quoted when no floor was measured is inconsistent, and a number quoted for a measured
+  floor is compared with it at the report's precision. One without a number is a disclaimer when
+  it says no floor applies or none was measured, and a comparison when it sets the answer or an
+  effect against the floor (the word lists are ``FLOOR_DISCLAIMER_PHRASES`` and
+  ``FLOOR_COMPARISON_WORDS``). A disclaimer is consistent for a single-number answer or when no
+  floor was measured, and inconsistent when a floor was measured for a ranking. A comparison is
+  inconsistent when the floor was computed over top-k sets and the answer is a single number, or
+  when no floor was measured, and undecidable when a floor was measured for a ranking, because
+  whether it holds needs the effects. Any other statement is undecidable.
 * ``figure``: the referent is recomputed from the outputs and compared with the stated value at
   the precision the report wrote it to.
 * ``spatial`` and ``other``: undecidable.
@@ -492,30 +500,111 @@ def _truthy(value: Any) -> bool:
 # -- noise floor -----------------------------------------------------------------------------
 
 
+#: Words that say a sentence sets the answer or an effect against the floor. An explicit rule,
+#: covered by tests, matched as whole words without regard to case.
+FLOOR_COMPARISON_WORDS: tuple[str, ...] = (
+    r"\b(below|under|within|inside|above|beyond)\b",
+    r"\bexceed(s|ed)?\b",
+    r"\bclear(s|ed)\b",
+    r"\bnear (the )?(noise )?floor\b",
+)
+
+#: Phrases that say no floor applies to the answer or that none was measured. An explicit rule,
+#: covered by tests, matched as whole words without regard to case.
+FLOOR_DISCLAIMER_PHRASES: tuple[str, ...] = (
+    r"\bno (noise )?floor\b",
+    r"\bnone was (measured|computed)\b",
+    r"\bnot (been )?(measured|computed)\b",
+    r"\b(cannot|can not|could not) be (measured|computed)\b",
+    r"\b(does|do) not apply\b",
+    r"\bnot applicable\b",
+)
+
+
 def _noise_floor(run: _Run, claim: LinkedClaim):
+    """Decide a statement about the noise floor by what it claims.
+
+    A statement that quotes a number is compared with the floor. One without a number is a
+    disclaimer when it says no floor applies or none was measured, and a comparison when it sets
+    the answer or an effect against the floor. A sentence that does both is read as a disclaimer.
+    """
     evidence: dict[str, Any] = {
         "answer_kind": run.kind,
         "floor": (run.floor or {}).get("floor"),
         "floor_reason": (run.floor or {}).get("reason"),
     }
+    if claim.stated_value is not None:
+        return _quoted_floor(run, claim, evidence)
+    lowered = claim.text.lower()
+    if _any(FLOOR_DISCLAIMER_PHRASES, lowered):
+        return _floor_disclaimer(run, evidence)
+    if _any(FLOOR_COMPARISON_WORDS, lowered):
+        return _floor_comparison(run, evidence)
+    return (
+        "undecidable",
+        "the statement quotes no number, and neither disclaims a floor nor compares with one",
+        evidence,
+    )
+
+
+def _quoted_floor(run: _Run, claim: LinkedClaim, evidence: dict):
     if run.floor_over_sets and run.kind == "number":
-        evidence["k"] = run.floor.get("k")
-        return (
-            "inconsistent",
-            "the delivered floor was computed over top-k sets, and the answer is a single "
-            "number, which has no set for a floor to measure",
-            evidence,
-        )
-    if claim.stated_value is not None and not run.floor_measured:
+        return _set_floor_for_a_number(run, evidence)
+    if not run.floor_measured:
         return (
             "inconsistent",
             f"the report quotes a floor of {claim.stated_value:g}, but no floor was measured"
-            + (f" ({run.floor['reason']})" if run.floor and run.floor.get("reason") else ""),
+            + _why_not_measured(run),
             evidence,
         )
-    if claim.stated_value is not None:
-        return _compare(claim, float(run.floor["floor"]), "noise_floor.json", evidence)
-    return "undecidable", "the statement quotes no number for these rules to check", evidence
+    return _compare(claim, float(run.floor["floor"]), "noise_floor.json", evidence)
+
+
+def _floor_disclaimer(run: _Run, evidence: dict):
+    if run.kind != "number" and run.floor_measured:
+        reason = (
+            "the report says no floor applies or was measured, but noise_floor.json holds a "
+            f"floor of {float(run.floor['floor']):g}"
+        )
+        return "inconsistent", reason, evidence
+    if run.floor_measured:
+        return (
+            "consistent",
+            "the answer is a single number, and the report says no floor applies to it",
+            evidence,
+        )
+    return "consistent", "no floor was measured" + _why_not_measured(run), evidence
+
+
+def _floor_comparison(run: _Run, evidence: dict):
+    if run.floor_over_sets and run.kind == "number":
+        return _set_floor_for_a_number(run, evidence)
+    if not run.floor_measured:
+        return (
+            "inconsistent",
+            "the report compares with a floor that was not measured" + _why_not_measured(run),
+            evidence,
+        )
+    reason = (
+        "a floor was measured, but whether the comparison holds needs the effects, which these "
+        "rules do not read"
+    )
+    return "undecidable", reason, evidence
+
+
+def _set_floor_for_a_number(run: _Run, evidence: dict):
+    evidence["k"] = run.floor.get("k")
+    return (
+        "inconsistent",
+        "the delivered floor was computed over top-k sets, and the answer is a single "
+        "number, which has no set for a floor to measure",
+        evidence,
+    )
+
+
+def _why_not_measured(run: _Run) -> str:
+    reason = (run.floor or {}).get("reason")
+    return f" ({reason})" if reason else ""
 
 
 # -- figures ---------------------------------------------------------------------------------

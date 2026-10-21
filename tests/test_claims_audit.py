@@ -410,6 +410,146 @@ def test_a_floor_statement_without_a_number_is_undecidable(tmp_path):
                                 "most choices sit below the noise floor")) == "undecidable"
 
 
+def _floor_claim(text: str) -> LinkedClaim:
+    return _claim("noise_floor", "noise_floor.json", text)
+
+
+def test_a_disclaimer_on_a_number_answer_is_consistent_beside_a_set_floor(tmp_path):
+    run = _run(tmp_path, kind="number", value=4.0, floor=SET_FLOOR)
+
+    result = audit_claim(run, _floor_claim("No noise floor applies to a single number"), DICTIONARY)
+
+    assert result.verdict == "consistent"
+    assert result.evidence["answer_kind"] == "number"
+
+
+def test_a_disclaimer_is_consistent_when_no_floor_was_measured(tmp_path):
+    text = "No floor was measured for this run"
+
+    assert _verdict(_run(tmp_path, floor=NOT_MEASURED), _floor_claim(text)) == "consistent"
+    assert _verdict(_run(tmp_path / "other"), _floor_claim(text)) == "consistent"
+    assert _verdict(_run(tmp_path / "number", kind="number", value=4.0), _floor_claim(text)) == (
+        "consistent"
+    )
+
+
+def test_a_disclaimer_is_inconsistent_when_a_ranking_floor_was_measured(tmp_path):
+    run = _run(tmp_path, floor=SET_FLOOR)
+
+    result = audit_claim(run, _floor_claim("No noise floor was measured"), DICTIONARY)
+
+    assert result.verdict == "inconsistent"
+    assert "0.1234" in result.reason
+    assert result.evidence["floor"] == 0.1234
+
+
+def test_a_comparison_with_a_floor_that_was_not_measured_is_inconsistent(tmp_path):
+    text = "The top units sit above the noise floor"
+
+    result = audit_claim(_run(tmp_path, floor=NOT_MEASURED), _floor_claim(text), DICTIONARY)
+    assert result.verdict == "inconsistent"
+    assert "compares with a floor that was not measured" in result.reason
+    assert "margin of error" in result.reason
+
+    assert _verdict(_run(tmp_path / "other"), _floor_claim(text)) == "inconsistent"
+
+
+def test_a_comparison_with_a_measured_ranking_floor_needs_the_effects(tmp_path):
+    run = _run(tmp_path, floor=SET_FLOOR)
+
+    result = audit_claim(run, _floor_claim("Most choices sit below the noise floor"), DICTIONARY)
+
+    assert result.verdict == "undecidable"
+    assert "effects" in result.reason
+
+
+def test_a_comparison_with_a_set_floor_is_inconsistent_with_a_single_number(tmp_path):
+    run = _run(tmp_path, kind="number", value=4.0, floor=SET_FLOOR)
+
+    result = audit_claim(run, _floor_claim("The answer is within the noise floor"), DICTIONARY)
+
+    assert result.verdict == "inconsistent"
+    assert result.evidence["k"] == 10
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the answer is below the noise floor",
+        "Effects fall UNDER the floor",
+        "the shift is within the floor",
+        "most units sit inside the noise floor",
+        "the answer is above the noise floor",
+        "the answer exceeds the floor",
+        "the answer exceeded the floor",
+        "the top set clears the floor",
+        "the gain is beyond the noise floor",
+        "the result is near the noise floor",
+        "the result is near the floor",
+    ],
+)
+def test_floor_comparison_words_are_explicit_rules(tmp_path, text):
+    run = _run(tmp_path, floor=NOT_MEASURED)
+
+    assert _verdict(run, _floor_claim(text)) == "inconsistent"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "there is no noise floor for this run",
+        "No floor was measured",
+        "The noise floor was not measured",
+        "The noise floor has not been computed",
+        "The floor does not apply here",
+        "A noise floor is not applicable",
+        "A floor cannot be measured for this answer",
+        "The floor was not computed",
+        "None was measured for this run",
+    ],
+)
+def test_floor_disclaimer_phrases_are_explicit_rules(tmp_path, text):
+    run = _run(tmp_path, floor=NOT_MEASURED)
+
+    assert _verdict(run, _floor_claim(text)) == "consistent"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the noise floor is described in the methods",
+        "we understand the noise floor",                   # "under" only as a whole word
+        "the belowground layer sets the noise floor",      # "below" only as a whole word
+        "it is clear what the noise floor is",             # "clears" and "cleared", not "clear"
+        "no floors were drawn",                            # "no floor", not "no floors"
+    ],
+)
+def test_a_floor_statement_that_neither_compares_nor_disclaims_is_undecidable(tmp_path, text):
+    for floor in (NOT_MEASURED, SET_FLOOR):
+        run = _run(tmp_path / str(floor["floor"]), floor=floor)
+
+        assert _verdict(run, _floor_claim(text)) == "undecidable"
+
+
+def test_a_sentence_that_disclaims_and_compares_is_read_as_a_disclaimer(tmp_path):
+    text = "No floor was measured, so the answer cannot be said to be above it"
+
+    assert _verdict(_run(tmp_path, floor=NOT_MEASURED), _floor_claim(text)) == "consistent"
+    assert _verdict(_run(tmp_path / "other", floor=SET_FLOOR), _floor_claim(text)) == (
+        "inconsistent"
+    )
+
+
+def test_a_claim_with_a_stated_value_is_never_read_as_a_disclaimer_or_comparison(tmp_path):
+    unmeasured = _run(tmp_path, floor=NOT_MEASURED)
+    quoted = _claim("noise_floor", "noise_floor.json", "the answer is above a floor of 0.05", 0.05)
+    assert _verdict(unmeasured, quoted) == "inconsistent"
+
+    measured = _run(tmp_path / "other", floor=SET_FLOOR)
+    assert _verdict(measured, _claim("noise_floor", "noise_floor.json",
+                                     "no floor above 0.12 applies", 0.12)) == "consistent"
+
+
 # -- figure ----------------------------------------------------------------------------------
 
 
