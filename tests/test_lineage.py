@@ -19,6 +19,7 @@ from beacon.check.field_dictionary import FieldDictionary
 from beacon.check.lineage import (
     LINEAGE_FILE,
     UNITLESS,
+    choice_reads,
     derived_kind,
     subscript_strings,
     trace_lineage,
@@ -75,7 +76,20 @@ FRAGILE = (
 )
 
 
-def _run(tmp_path: Path, body: str, what: str) -> Path:
+LOSS_WEIGHT = {
+    "name": "loss_weight", "taken": 0.6, "alternatives": [0.4], "kind": "technical",
+    "rationale": "made up", "stage": "analyst", "settled_by": "default",
+}
+
+#: The column arrives through a recorded choice, never as a string subscript.
+CHOSEN = "col = beacon_ws.choice('metric', 'LOSS_B')\nt['score'] = t[col] * 2\n"
+METRIC = {
+    "name": "metric", "taken": "LOSS_B", "alternatives": ["RISK_S"], "kind": "value",
+    "rationale": "made up", "stage": "analyst", "settled_by": "default",
+}
+
+
+def _run(tmp_path: Path, body: str, what: str, choices: list[dict] | None = None) -> Path:
     run = tmp_path / "run"
     run.mkdir(parents=True, exist_ok=True)
     space = Workspace(run / "workspace")
@@ -92,10 +106,7 @@ def _run(tmp_path: Path, body: str, what: str) -> Path:
     (run / "manifest-abc123.json").write_text(json.dumps({
         "run_id": "abc123",
         "prompt": "which units are worst",
-        "choices": [{
-            "name": "loss_weight", "taken": 0.6, "alternatives": [0.4], "kind": "technical",
-            "rationale": "made up", "stage": "analyst", "settled_by": "default",
-        }],
+        "choices": choices if choices is not None else [LOSS_WEIGHT],
         "fetches": [{"source": SOURCE, "ok": True}],
         "notes": [],
     }))
@@ -227,6 +238,37 @@ def test_without_a_lineage_an_undocumented_score_stays_undecidable(tmp_path):
     run = _run(tmp_path, SUM, "loss in dollars")
 
     assert _label(run, "loss in dollars") == "undecidable"
+
+
+def test_a_column_taken_through_a_recorded_choice_is_traced(tmp_path):
+    run = _run(tmp_path, CHOSEN, "loss in dollars", choices=[METRIC])
+
+    record = write_lineage(run, DICTIONARY)
+
+    [candidate] = record["candidates"]
+    assert (candidate["column"], candidate["via"]) == ("LOSS_B", "choice:metric")
+    assert candidate["input"] is True and candidate["kind"] == "money"
+    assert record["derived_kind"] == "money"
+    assert _label(run, "loss in dollars") == "consistent"
+
+
+def test_a_choice_the_cell_does_not_read_is_not_a_candidate(tmp_path):
+    unread = dict(METRIC, name="unused_metric")
+    run = _run(tmp_path, SUM, "loss in dollars", choices=[unread])
+
+    record = trace_lineage(run, DICTIONARY)
+
+    assert [c["via"] for c in record["candidates"]] == ["subscript", "subscript"]
+
+
+def test_choice_reads_are_found_by_name():
+    code = (
+        "import beacon_ws\nfrom beacon_ws import choice\n"
+        "a = beacon_ws.choice('first', 1)\nb = choice('second')\n"
+        "c = beacon_ws.choice(name='third', default=2)\nd = other('fourth')\n"
+    )
+
+    assert choice_reads(code) == ["first", "second", "third"]
 
 
 def test_subscripts_are_read_from_the_cell_alone():

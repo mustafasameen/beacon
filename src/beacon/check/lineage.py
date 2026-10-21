@@ -6,7 +6,9 @@ up in the field dictionary the way a published column's can. It can be measured 
 delivered saving cell (the cell the sweep replays) and the staged layers it read:
 
 1. **Candidates.** The strings the cell uses as subscripts (``frame["LOSS_X"]``) that are numeric
-   columns of a staged layer and are documented in the field dictionary.
+   columns of a staged layer and are documented in the field dictionary. A column chosen through a
+   recorded choice (``col = beacon_ws.choice("metric", "LOSS_X"); frame[col]``) is a candidate too,
+   under the column the choice took, when the cell reads that choice by name.
 2. **Inputs.** Each candidate is multiplied row by row by independent draws from Uniform(0.5,
    1.5), with a fixed seed, and the cell replayed. The candidate is an input when the answer
    changes by more than ``1e-9`` relative: the score of any unit, matched by unit id, for a
@@ -69,6 +71,8 @@ class Candidate:
     layer: str
     file: str
     source: str
+    #: How the cell names the column: ``subscript``, or ``choice:<name>`` for a recorded choice.
+    via: str
     #: The kind of quantity its definition names, or ``None`` when it names none or several.
     kind: str | None
     #: Whether perturbing it moves the answer; ``None`` when its replay failed.
@@ -93,6 +97,33 @@ def subscript_strings(code: str) -> list[str]:
             value = element.value if isinstance(element, ast.Constant) else None
             if isinstance(value, str) and value not in found:
                 found.append(value)
+    return found
+
+
+def choice_reads(code: str) -> list[str]:
+    """The names the code reads through ``beacon_ws.choice`` (or a bare ``choice``), in order."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    calls = sorted(
+        (node for node in ast.walk(tree) if isinstance(node, ast.Call)),
+        key=lambda node: (node.lineno, node.col_offset),
+    )
+    found: list[str] = []
+    for call in calls:
+        func = call.func
+        named = (isinstance(func, ast.Attribute) and func.attr == "choice") or (
+            isinstance(func, ast.Name) and func.id == "choice"
+        )
+        if not named:
+            continue
+        first = call.args[0] if call.args else next(
+            (k.value for k in call.keywords if k.arg == "name"), None
+        )
+        value = first.value if isinstance(first, ast.Constant) else None
+        if isinstance(value, str) and value not in found:
+            found.append(value)
     return found
 
 
@@ -189,16 +220,16 @@ def trace_lineage(
         return _finished(record, started)
 
     workspace = rebuilt.workspace
-    candidates = _candidates(rebuilt.code, workspace, dictionary)
+    taken = {c.name: c.taken for c in rebuilt.manifest.choices}
+    candidates = _candidates(rebuilt.code, workspace, dictionary, taken)
     record["candidates"] = [asdict(c) for c in candidates]
     if not candidates:
         record["reason"] = (
-            "the delivered cell names no documented numeric column of a staged layer as a "
-            "subscript, so there is nothing to trace"
+            "the delivered cell names no documented numeric column of a staged layer, as a "
+            "subscript or through a recorded choice, so there is nothing to trace"
         )
         return _finished(record, started)
 
-    taken = {c.name: c.taken for c in rebuilt.manifest.choices}
     _replays(record, candidates, workspace, rebuilt.code, taken, seed=seed, timeout=timeout)
     record["candidates"] = [asdict(c) for c in candidates]
     return _finished(record, started)
@@ -210,11 +241,18 @@ def _finished(record: dict[str, Any], started: float) -> dict[str, Any]:
     return record
 
 
-def _candidates(code: str, workspace: Any, dictionary: FieldDictionary) -> list[Candidate]:
+def _candidates(
+    code: str, workspace: Any, dictionary: FieldDictionary, taken: dict[str, Any]
+) -> list[Candidate]:
     import pyarrow.parquet as pq
     import pyarrow.types as pat
 
-    named = subscript_strings(code)
+    named = [(column, "subscript") for column in subscript_strings(code)]
+    named += [
+        (taken[name], f"choice:{name}")
+        for name in choice_reads(code)
+        if isinstance(taken.get(name), str)
+    ]
     found: list[Candidate] = []
     seen: set[str] = set()
     for name, layer in sorted(workspace.layers.items()):
@@ -227,7 +265,7 @@ def _candidates(code: str, workspace: Any, dictionary: FieldDictionary) -> list[
         numeric = {
             f.name for f in schema if pat.is_integer(f.type) or pat.is_floating(f.type)
         }
-        for column in named:
+        for column, via in named:
             if column in seen or column not in numeric:
                 continue
             definitions = dictionary.definitions(column, [layer.source]) or (
@@ -238,7 +276,7 @@ def _candidates(code: str, workspace: Any, dictionary: FieldDictionary) -> list[
             seen.add(column)
             found.append(Candidate(
                 column=column, layer=name, file=Path(layer.path).name, source=layer.source,
-                kind=input_kind(definitions),
+                via=via, kind=input_kind(definitions),
             ))
     return found
 
