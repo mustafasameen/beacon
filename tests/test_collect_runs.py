@@ -1,0 +1,592 @@
+"""The run collector: two tidy tables from a directory of delivered batch runs.
+
+Every run here is a directory written to ``tmp_path`` in the layout the batch runner uses, with
+the files a delivered run holds, and every request, model, number and name in them is invented
+for the test. One test runs a real batch with the fake client, to hold the collector to the
+files the runner actually writes. Nothing reaches a model or the network.
+"""
+
+from __future__ import annotations
+
+import csv
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from beacon.agent.orchestrate import sweep_table_rows
+from beacon.agent.replay import ReplayResult, Sweep
+from beacon.agent.verify import verify
+from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+from tests.test_run_batch import REQUEST, _in_process
+from tests.test_verify import _choice as _verify_choice
+from tests.test_verify import _manifest as _verify_manifest
+from tests.test_verify import _sweep as _verify_sweep
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "collect_runs.py"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("collect_runs", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["collect_runs"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+collect = _load()
+
+MODEL = "anthropic:model-alpha"
+OTHER = "gateway:model-beta"
+SENTINEL = "SENTINEL-words-from-the-conversation-0451"
+TABLE_HEADER = "| choice | taken | moved the answer | share of variance | above the noise floor? |"
+
+
+# -- building runs ---------------------------------------------------------------------------
+
+
+def _choice(name, kind, settled_by, *, taken=0.5, alternatives=(0.2,), **effects) -> Choice:
+    return Choice(
+        stage="analyst", name=name, taken=taken, alternatives=list(alternatives),
+        kind=kind, settled_by=settled_by, rationale="invented", **effects,
+    )
+
+
+def _key(request: str, model: str, replicate: int) -> str:
+    return f"{request}/{collect.safe_name(model)}/rep{replicate}"
+
+
+def _tokens(inp=1000, out=100, cache_read=0, cache_write=0, calls=3, unpriced=0) -> dict:
+    return {
+        "input_tokens": inp, "output_tokens": out, "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": cache_write, "calls": calls, "unpriced_calls": unpriced,
+    }
+
+
+def _log(out: Path, request, model, replicate, *, domain="drought", status="ok", attempt=1,
+         tokens=None, cost=0.25, questions=()) -> None:
+    """One attempt line, with the fields the batch runner writes."""
+    out.mkdir(parents=True, exist_ok=True)
+    line = {
+        "request_id": request, "domain": domain, "model": model, "replicate": replicate,
+        "attempt": attempt, "run_dir": _key(request, model, replicate), "status": status,
+        "seconds": 12.5, "tokens": tokens or _tokens(), "unpriced_calls": 0,
+        "cost_usd": cost, "spent_usd": 1.0, "fetches": 2, "cache_hits": 0,
+        "questions": list(questions), "error": None, "finished_at": "2026-01-01T00:00:00+00:00",
+    }
+    with open(out / collect.LOG_NAME, "a") as handle:
+        handle.write(json.dumps(line) + "\n")
+
+
+def _question(name, stage, answered_by="batch-default") -> dict:
+    return {
+        "stage": stage, "name": name, "question": f"How should {name} be set?",
+        "options": [0.5, 0.2], "recommended": 0.5, "choice": 0.5, "answered_by": answered_by,
+    }
+
+
+def _report_text(rows, trailing=()) -> str:
+    """A report with the choices table the runner writes, then a note and some other rows."""
+    lines = [
+        "# BEACON run report", "", "**Request.** an invented request", "",
+        "## The choices it made, and what each cost", "", TABLE_HEADER, "|---|---|---|---|---|",
+        *(f"| {' | '.join(row)} |" for row in rows),
+        "", "Noise floor: **0.1800** (standard error 0.0120).", "", *trailing,
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _write_run(out: Path, request: str, model: str, replicate: int, *, choices=None,
+               answer=None, floor=None, sweep=None, report=None, transcript=None,
+               done=None) -> Path:
+    run_dir = out / _key(request, model, replicate)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if choices is not None:
+        manifest = Manifest(run_id=f"id{replicate}", prompt="an invented prompt")
+        for choice in choices:
+            manifest.record_choice(choice)
+        manifest.delivered = True
+        manifest.write(run_dir / f"manifest-{manifest.run_id}.json")
+    for name, value in (("answer.json", answer), ("noise_floor.json", floor),
+                        ("batch_run.json", done)):
+        if value is not None:
+            (run_dir / name).write_text(json.dumps(value))
+    if sweep is not None:
+        columns, rows = sweep
+        with open(run_dir / "sweep.csv", "w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(columns)
+            writer.writerows(rows)
+    if report is not None:
+        (run_dir / "report.md").write_text(report)
+    if transcript is not None:
+        (run_dir / "transcript.jsonl").write_text("\n".join(transcript) + "\n")
+    return run_dir
+
+
+def _by_name(rows):
+    return {row["name"]: row for row in rows}
+
+
+# -- one row per run -------------------------------------------------------------------------
+
+
+def test_every_run_has_a_row_and_one_that_was_not_delivered_keeps_only_status_and_spend(tmp_path):
+    out = tmp_path / "batch"
+    delivered = [_choice("buffer_distance", ChoiceKind.VALUE, Settlement.DEFAULT)]
+    for model, tokens, cost in ((MODEL, _tokens(5000, 400, 200, 100, 4), 0.42),
+                                (OTHER, _tokens(7000, 600), 0.9)):
+        _write_run(out, "drought-made-up", model, 1, choices=delivered,
+                   answer={"kind": "ranking"}, floor={"floor": 0.18, "standard_error": 0.012})
+        _log(out, "drought-made-up", model, 1, tokens=tokens, cost=cost)
+    # A run that failed, with outputs left in its directory, and one that left no directory.
+    _write_run(out, "storm-made-up", MODEL, 1, choices=delivered, answer={"kind": "ranking"},
+               floor={"floor": 0.5, "standard_error": 0.1})
+    _log(out, "storm-made-up", MODEL, 1, domain="coastal", status="failed",
+         tokens=_tokens(300, 20, calls=1), cost=0.03)
+    _log(out, "storm-made-up", MODEL, 2, domain="coastal", status="timeout", cost=None)
+
+    runs, choices = collect.collect(out)
+
+    assert [(r["request"], r["model"], r["replicate"], r["status"]) for r in runs] == [
+        ("drought-made-up", MODEL, 1, "ok"),
+        ("drought-made-up", OTHER, 1, "ok"),
+        ("storm-made-up", MODEL, 1, "failed"),
+        ("storm-made-up", MODEL, 2, "timeout"),
+    ]
+    first, _second, failed, timed_out = runs
+    assert first["domain"] == "drought" and failed["domain"] == "coastal"
+    assert first["answer_kind"] == "ranking" and first["floor"] == 0.18
+    assert (first["input_tokens"], first["output_tokens"]) == (5000, 400)
+    assert (first["cache_read_tokens"], first["cache_write_tokens"], first["model_calls"]) == (
+        200, 100, 4,
+    )
+    assert first["cost_usd"] == pytest.approx(0.42)
+    for row in (failed, timed_out):
+        assert all(row.get(column) is None for column in (
+            "answer_kind", "floor", "floor_standard_error", "floor_reason", "configurations",
+            "choices", "choices_rule", "choices_technical", "choices_value",
+        )), "nothing a failed run left behind is read"
+    assert failed["input_tokens"] == 300 and failed["cost_usd"] == pytest.approx(0.03)
+    assert timed_out["cost_usd"] is None
+    assert {c["run_dir"] for c in choices} == {
+        _key("drought-made-up", MODEL, 1), _key("drought-made-up", OTHER, 1),
+    }
+
+
+def test_a_run_that_was_retried_takes_the_last_status_and_the_sum_of_what_it_spent(tmp_path):
+    out = tmp_path / "batch"
+    _write_run(out, "drought-made-up", MODEL, 1, choices=[], answer={"kind": "number"})
+    _log(out, "drought-made-up", MODEL, 1, status="timeout", attempt=1,
+         tokens=_tokens(1000, 100, calls=2), cost=0.1)
+    _log(out, "drought-made-up", MODEL, 1, status="ok", attempt=2,
+         tokens=_tokens(2500, 250, calls=5), cost=0.2)
+
+    (row,), _ = collect.collect(out)
+
+    assert (row["status"], row["attempts"]) == ("ok", 2)
+    assert (row["input_tokens"], row["output_tokens"], row["model_calls"]) == (3500, 350, 7)
+    assert row["cost_usd"] == pytest.approx(0.3)
+
+
+def test_a_run_without_a_log_line_takes_its_status_and_usage_from_its_own_record(tmp_path):
+    out = tmp_path / "batch"
+    done = {
+        "status": "ok", "error": None,
+        "usage": [{"input_tokens": 100, "output_tokens": 10}, {"input_tokens": 50}],
+        "questions": [_question("buffer_distance", "post_run")],
+    }
+    _write_run(out, "drought-made-up", MODEL, 3,
+               choices=[_choice("buffer_distance", ChoiceKind.VALUE, Settlement.DEFAULT)],
+               done=done)
+
+    (row,), (choice,) = collect.collect(out)
+
+    assert (row["request"], row["replicate"], row["status"]) == ("drought-made-up", 3, "ok")
+    assert row["model"] == "" and row["domain"] == ""
+    assert (row["input_tokens"], row["output_tokens"], row["model_calls"]) == (150, 10, 2)
+    assert row["cost_usd"] is None, "no log, no price, no cost"
+    assert (choice["answered_by"], choice["route"]) == ("batch-default", "ask")
+
+
+def test_the_floor_is_read_whole_and_says_why_when_there_is_none(tmp_path):
+    out = tmp_path / "batch"
+    measured = {"floor": 0.2, "standard_error": 0.01, "k": 5, "answer_kind": "ranking"}
+    unmeasured = {"floor": None, "reason": "no input this run staged publishes a margin",
+                  "k": 5, "answer_kind": "ranking"}
+    _write_run(out, "drought-made-up", MODEL, 1, choices=[], floor=measured)
+    _write_run(out, "drought-made-up", MODEL, 2, choices=[], floor=unmeasured)
+    _write_run(out, "drought-made-up", MODEL, 3, choices=[], floor={"floor": 0.3,
+               "standard_error": float("nan")})
+
+    runs, _ = collect.collect(out)
+    first, second, third = runs
+
+    assert (first["floor"], first["floor_standard_error"], first["floor_reason"]) == (0.2, 0.01, "")
+    assert first["answer_kind"] == "ranking", "taken from the floor file when answer.json is absent"
+    assert second["floor"] is None and second["floor_standard_error"] is None
+    assert second["floor_reason"] == "no input this run staged publishes a margin"
+    assert third["floor"] == 0.3 and third["floor_standard_error"] is None
+
+
+# -- choices by kind -------------------------------------------------------------------------
+
+
+def test_the_recorded_choices_are_counted_by_kind(tmp_path):
+    out = tmp_path / "batch"
+    kinds = [ChoiceKind.RULE, ChoiceKind.VALUE, ChoiceKind.TECHNICAL, ChoiceKind.VALUE,
+             ChoiceKind.RULE, ChoiceKind.VALUE]
+    choices = [_choice(f"decision_{i}", kind, Settlement.DEFAULT) for i, kind in enumerate(kinds)]
+    _write_run(out, "drought-made-up", MODEL, 1, choices=choices)
+    _write_run(out, "drought-made-up", MODEL, 2, choices=[])
+    _write_run(out, "drought-made-up", MODEL, 3)
+
+    (counted, empty, none), rows = collect.collect(out)
+
+    assert [counted[c] for c in ("choices", "choices_rule", "choices_technical",
+                                 "choices_value")] == [6, 2, 1, 3]
+    assert [empty[c] for c in ("choices", "choices_rule", "choices_technical",
+                               "choices_value")] == [0, 0, 0, 0]
+    assert none["choices"] is None, "no manifest, so the count is unknown and not zero"
+    assert len(rows) == 6 and {r["run_dir"] for r in rows} == {counted["run_dir"]}
+
+
+# -- the choices table -----------------------------------------------------------------------
+
+
+def test_each_choice_joins_its_settlement_its_answerer_its_effect_its_verdict_and_its_route(
+    tmp_path,
+):
+    out = tmp_path / "batch"
+    choices = [
+        _choice("crs_projection", ChoiceKind.RULE, Settlement.RULE),
+        _choice("buffer_distance", ChoiceKind.TECHNICAL, Settlement.MEASUREMENT,
+                movement=0.31, first_order=0.12, total_effect=0.4),
+        _choice("population_weight", ChoiceKind.VALUE, Settlement.DEFAULT),
+        _choice("aggregation_level", ChoiceKind.VALUE, Settlement.HUMAN,
+                taken="tract", alternatives=("county",)),
+        _choice("tie_rule", ChoiceKind.TECHNICAL, Settlement.DEFAULT),
+    ]
+    # The agent's runs leave movement and the shares empty in the manifest; the sweep holds them.
+    # Two values of the weight give disjoint sets and the aggregation level changes nothing.
+    sweep = (
+        ["population_weight", "aggregation_level", "tie_rule", "ok", "top_k"],
+        [[0.5, "tract", "first", True, "a|b"], [0.5, "county", "first", True, "a|b"],
+         [0.2, "tract", "first", True, "c|d"], [0.2, "county", "first", True, "c|d"]],
+    )
+    report = _report_text([
+        ("crs_projection", "EPSG:5070", "not varied", "--", "--"),
+        ("buffer_distance", "250", "0.310", "0.400", "yes"),
+        ("population_weight", "0.5", "1.000", "1.000", "at the floor"),
+        ("aggregation_level", "tract", "0.000", "0.000", "no"),
+        ("tie_rule", "first", "not varied", "--", "--"),
+    ])
+    _write_run(out, "drought-made-up", MODEL, 1, choices=choices, sweep=sweep, report=report)
+    _log(out, "drought-made-up", MODEL, 1, questions=[
+        _question("population_weight", "analysis"),
+        _question("population_weight", "post_run"),
+        _question("buffer_distance", "analysis", answered_by="batch-default"),
+    ])
+
+    _, rows = collect.collect(out)
+    by_name = _by_name(rows)
+
+    assert list(by_name) == ["crs_projection", "buffer_distance", "population_weight",
+                             "aggregation_level", "tie_rule"], "in the order they were recorded"
+    for row in rows:
+        assert (row["request"], row["model"], row["replicate"]) == ("drought-made-up", MODEL, 1)
+    assert (by_name["crs_projection"]["kind"], by_name["crs_projection"]["settled_by"]) == (
+        "rule", "rule")
+    assert by_name["crs_projection"]["answered_by"] == ""
+    assert by_name["crs_projection"]["floor_verdict"] == "not varied"
+    assert by_name["buffer_distance"]["floor_verdict"] == "above"
+    assert by_name["population_weight"]["floor_verdict"] == "at the floor"
+    assert by_name["aggregation_level"]["floor_verdict"] == "below"
+    assert by_name["tie_rule"]["floor_verdict"] == "not varied"
+
+    recorded = by_name["buffer_distance"]
+    assert (recorded["movement"], recorded["sobol_first_order"], recorded["sobol_total"]) == (
+        0.31, 0.12, 0.4), "what the manifest holds is taken as it is"
+    weight = by_name["population_weight"]
+    assert (weight["movement"], weight["sobol_first_order"], weight["sobol_total"]) == (
+        pytest.approx(1.0), pytest.approx(1.0), pytest.approx(1.0))
+    inert = by_name["aggregation_level"]
+    assert (inert["movement"], inert["sobol_first_order"], inert["sobol_total"]) == (
+        pytest.approx(0.0), pytest.approx(0.0), pytest.approx(0.0))
+    unvaried = by_name["tie_rule"]
+    assert (unvaried["movement"], unvaried["sobol_first_order"], unvaried["sobol_total"]) == (
+        None, None, None), "a choice the sweep never varied is empty, never zero"
+
+    assert weight["answered_by"] == "batch-default" and weight["settled_by"] == "default"
+    assert by_name["buffer_distance"]["answered_by"] == "batch-default"
+    assert by_name["aggregation_level"]["answered_by"] == "human", "a person's answer"
+    assert by_name["tie_rule"]["answered_by"] == "", "nothing records who settled it"
+    assert [name for name, row in by_name.items() if row["route"]] == ["population_weight"]
+    assert weight["route"] == "ask", "the gate put it to a question after the analysis"
+    assert by_name["buffer_distance"]["route"] == "", "no route is recorded for the others"
+
+
+def test_the_floor_verdict_is_read_from_the_choices_table_and_only_from_there(tmp_path):
+    out = tmp_path / "batch"
+    names = ["w_above", "w_below", "w_edge", "w_none", "w_pinned", "w_unmeasured", "w_gap",
+             "w_pipe", "w_missing"]
+    choices = [_choice(name, ChoiceKind.TECHNICAL, Settlement.DEFAULT) for name in names]
+    report = _report_text(
+        [
+            ("w_above", "1", "0.500", "0.500", "yes"),
+            ("w_below", "2", "0.010", "0.010", "no"),
+            ("w_edge", "3", "0.180", "0.180", "at the floor"),
+            ("w_none", "4", "0.180", "0.180", "no floor"),
+            ("w_pinned", "5", "not varied", "--", "--"),
+            ("w_unmeasured", "6", "not measured", "--", "--"),
+            ("w_gap", "7", "not measured", "0.100", "not measured"),
+            ("w_pipe", "left|right", "0.400", "0.400", "yes"),
+        ],
+        trailing=["| w_missing | 9 | 0.9 | 0.9 | yes |", "| w_above | 9 | 0.9 | 0.9 | no |"],
+    )
+    _write_run(out, "drought-made-up", MODEL, 1, choices=choices, report=report)
+
+    _, rows = collect.collect(out)
+
+    assert {row["name"]: row["floor_verdict"] for row in rows} == {
+        "w_above": "above", "w_below": "below", "w_edge": "at the floor", "w_none": "no floor",
+        "w_pinned": "not varied", "w_unmeasured": "not measured", "w_gap": "not measured",
+        "w_pipe": "above", "w_missing": "",
+    }
+
+
+def test_a_batch_run_with_the_fake_client_is_collected_from_the_files_the_runner_writes(tmp_path):
+    out = tmp_path / "batch"
+    from tests.test_run_batch import batch
+
+    batch.run_batch(
+        [REQUEST], [MODEL], out=out, execute=_in_process([]), top_k=2, max_steps=8,
+        prices={MODEL: {"input": 10.0, "output": 50.0}},
+    )
+
+    (run,), (choice,) = collect.collect(out)
+
+    run_dir = out / run["run_dir"]
+    assert (run["request"], run["domain"], run["model"], run["replicate"]) == (
+        "flood-made-up", "flood", MODEL, 1)
+    assert (run["status"], run["answer_kind"], run["attempts"]) == ("ok", "ranking", 1)
+    assert (run["input_tokens"], run["output_tokens"], run["model_calls"]) == (5300, 560, 4)
+    assert run["cost_usd"] == pytest.approx((5300 * 10.0 + 560 * 50.0) / 1_000_000)
+    assert run["floor"] is None and run["floor_standard_error"] is None
+    assert run["floor_reason"] == json.loads((run_dir / "noise_floor.json").read_text())["reason"]
+    assert (run["choices"], run["choices_value"], run["configurations"]) == (1, 1, 2)
+    assert (choice["name"], choice["kind"], choice["settled_by"]) == (
+        "weighting", "value", "default")
+    assert (choice["answered_by"], choice["route"]) == ("batch-default", "ask")
+    assert choice["floor_verdict"] == "no floor"
+    # Two sets of two units that share one: the movement the report prints as 0.667.
+    assert choice["movement"] == pytest.approx(2 / 3)
+    assert choice["sobol_first_order"] == pytest.approx(1.0)
+    assert choice["sobol_total"] == pytest.approx(1.0)
+    assert "| weighting | 0.5 | 0.667 | 1.000 | no floor |" in (run_dir / "report.md").read_text()
+
+
+# -- movement and Sobol shares from the sweep ------------------------------------------------
+
+
+def _decomposed(tmp_path, sweep: Sweep, choices: list[Choice], k: int):
+    """A run whose sweep.csv is written the way the runner writes it, and the run's own effects."""
+    out = tmp_path / "batch"
+    run_dir = _write_run(out, "drought-made-up", MODEL, 1, choices=choices)
+    pd.DataFrame(sweep_table_rows(sweep.results, k)).to_csv(run_dir / "sweep.csv", index=False)
+    verified = verify(sweep=sweep, manifest=_verify_manifest(*[
+        _verify_choice(c.name, c.taken, c.alternatives) for c in choices]), k=k)
+    _, rows = collect.collect(out)
+    return _by_name(rows), {e.choice: e for e in verified.sensitivity.effects}
+
+
+def test_effects_taken_from_a_sweep_are_the_ones_the_run_itself_computed(tmp_path):
+    def picked(weight, scale, buffer):
+        top = {0.2: ["a", "b", "c"], 0.5: ["a", "b", "d"], 0.8: ["a", "e", "d"]}[weight]
+        # Scale and buffer matter only together: a change in one of them alone moves the set.
+        return top[:2] + ["z"] if (scale == "county") != (buffer == 2) else top
+
+    design = [(w, s, b) for w in (0.2, 0.5, 0.8) for s in ("tract", "county") for b in (1, 2)]
+    sweep = _verify_sweep(["weight", "scale", "buffer"], design,
+                          [picked(*combo) for combo in design])
+    sweep.results[5].ok = False
+    sweep.results[5].ranking = None
+    choices = [
+        _choice("weight", ChoiceKind.VALUE, Settlement.DEFAULT, taken=0.2, alternatives=(0.5, 0.8)),
+        _choice("scale", ChoiceKind.TECHNICAL, Settlement.DEFAULT, taken="tract",
+                alternatives=("county",)),
+        _choice("buffer", ChoiceKind.TECHNICAL, Settlement.DEFAULT, taken=1, alternatives=(2,)),
+    ]
+
+    rows, effects = _decomposed(tmp_path, sweep, choices, k=3)
+
+    assert set(effects) == {"weight", "scale", "buffer"}
+    for name, effect in effects.items():
+        assert rows[name]["movement"] == pytest.approx(effect.movement), name
+        assert rows[name]["sobol_first_order"] == pytest.approx(effect.first_order), name
+        assert rows[name]["sobol_total"] == pytest.approx(effect.total_effect), name
+    assert effects["scale"].total_effect > effects["scale"].first_order, "an interaction"
+
+
+def test_a_single_number_answer_has_shares_and_no_movement(tmp_path):
+    design = [(10, "a"), (10, "b"), (20, "a"), (20, "b"), (30, "a"), (30, "b")]
+    values = [5.0, 5.5, 7.5, 8.0, 6.0, 6.25]
+    results = [
+        ReplayResult(assignment={"threshold": t, "method": m},
+                     ranking=pd.DataFrame({"unit": ["(the answer)"], "score": [v]}),
+                     ok=True, value=v)
+        for (t, m), v in zip(design, values)
+    ]
+    sweep = Sweep(factor_names=["threshold", "method"], design=[list(d) for d in design],
+                  results=results)
+    choices = [
+        _choice("threshold", ChoiceKind.VALUE, Settlement.DEFAULT, taken=10,
+                alternatives=(20, 30)),
+        _choice("method", ChoiceKind.TECHNICAL, Settlement.DEFAULT, taken="a",
+                alternatives=("b",)),
+    ]
+
+    rows, effects = _decomposed(tmp_path, sweep, choices, k=3)
+
+    for name in ("threshold", "method"):
+        assert rows[name]["movement"] is None and effects[name].movement is None
+        assert rows[name]["sobol_first_order"] == pytest.approx(effects[name].first_order)
+        assert rows[name]["sobol_total"] == pytest.approx(effects[name].total_effect)
+    assert rows["threshold"]["sobol_total"] > rows["method"]["sobol_total"]
+
+
+# -- the transcript --------------------------------------------------------------------------
+
+
+def test_the_transcript_is_read_for_its_models_name_and_for_nothing_else(tmp_path):
+    out = tmp_path / "batch"
+    header = json.dumps({"event": "run", "run_id": "id1", "model": "gateway:model-gamma"})
+    garbage = f"{{ this line is not json and says {SENTINEL}"
+    later = json.dumps({"event": "message", "text": f"the analyst said {SENTINEL}", "n": 7})
+    _write_run(out, "drought-made-up", MODEL, 1,
+               choices=[_choice("buffer_distance", ChoiceKind.VALUE, Settlement.DEFAULT)],
+               answer={"kind": "ranking"}, transcript=[header, garbage, later])
+    _write_run(out, "drought-made-up", MODEL, 2, choices=[], transcript=[garbage, later])
+    _write_run(out, "drought-made-up", MODEL, 3, choices=[])
+
+    runs, rows = collect.collect(out)
+    dest = tmp_path / "tables"
+    assert collect.main([str(out), "--dest", str(dest)]) == 0
+
+    assert [r["model"] for r in runs] == ["gateway:model-gamma", "", ""]
+    for name in ("runs.csv", "choices.csv"):
+        assert SENTINEL not in (dest / name).read_text()
+    assert SENTINEL not in repr(runs) + repr(rows)
+
+
+def test_the_transcript_is_not_opened_when_the_log_names_the_model(tmp_path, monkeypatch):
+    out = tmp_path / "batch"
+    _write_run(out, "drought-made-up", MODEL, 1, choices=[],
+               transcript=[json.dumps({"model": "gateway:model-gamma"})])
+    _log(out, "drought-made-up", MODEL, 1)
+
+    def opened(_run_dir):
+        raise AssertionError("the transcript was read although the log names the model")
+
+    monkeypatch.setattr("beacon.verify.routing.analyst_model", opened)
+
+    (row,), _ = collect.collect(out)
+
+    assert row["model"] == MODEL
+
+
+# -- what is missing -------------------------------------------------------------------------
+
+
+def test_files_that_are_missing_or_unreadable_leave_empty_cells_and_never_a_crash(tmp_path):
+    out = tmp_path / "batch"
+    # Logged as delivered, with nothing on disk.
+    _log(out, "drought-made-up", MODEL, 1)
+    # A manifest and nothing else.
+    _write_run(out, "drought-made-up", MODEL, 2,
+               choices=[_choice("buffer_distance", ChoiceKind.TECHNICAL, Settlement.DEFAULT)])
+    # Every other file present and unusable.
+    broken = _write_run(out, "drought-made-up", MODEL, 3)
+    (broken / "manifest-bad.json").write_text("{ not json")
+    (broken / "answer.json").write_text("[1, 2, 3]")
+    (broken / "noise_floor.json").write_text('"a string"')
+    (broken / "sweep.csv").write_text("")
+    (broken / "report.md").write_text("# a report with no table\n")
+    (broken / "batch_run.json").write_text("{")
+    # A choice the one-row sweep cannot say anything about, and a report that is not text.
+    odd = _write_run(out, "drought-made-up", MODEL, 4,
+                     choices=[_choice("buffer_distance", ChoiceKind.TECHNICAL, Settlement.DEFAULT)],
+                     sweep=(["buffer_distance", "ok", "top_k"], [["x", "True", "a|b"]]))
+    (odd / "report.md").write_bytes(b"\xff\xfe not text")
+
+    runs, rows = collect.collect(out)
+
+    assert [r["replicate"] for r in runs] == [1, 2, 3, 4]
+    logged, manifest_only, unusable, one_row = runs
+    assert (logged["status"], logged["answer_kind"], logged["choices"]) == ("ok", "", None)
+    assert logged["input_tokens"] == 1000
+    assert manifest_only["choices"] == 1 and manifest_only["answer_kind"] == ""
+    assert manifest_only["floor"] is None and manifest_only["configurations"] is None
+    assert (unusable["status"], unusable["answer_kind"], unusable["floor_reason"]) == ("", "", "")
+    assert all(unusable[c] is None for c in ("floor", "choices", "choices_rule", "configurations"))
+    assert (one_row["configurations"], one_row["configurations_failed"]) == (1, 0)
+    assert [r["run_dir"] for r in rows] == [_key("drought-made-up", MODEL, 2),
+                                            _key("drought-made-up", MODEL, 4)]
+    for row in rows:
+        assert [row[c] for c in ("movement", "sobol_first_order", "sobol_total")] == [None] * 3
+        assert [row[c] for c in ("floor_verdict", "route", "answered_by")] == ["", "", ""]
+
+
+# -- the command line ------------------------------------------------------------------------
+
+
+def test_the_command_writes_both_tables_beside_the_runs_or_where_it_is_told(tmp_path, capsys):
+    out = tmp_path / "batch"
+    _write_run(out, "drought-made-up", MODEL, 1, answer={"kind": "ranking"},
+               floor={"floor": 0.25, "standard_error": 0.02},
+               choices=[_choice("buffer_distance", ChoiceKind.TECHNICAL, Settlement.DEFAULT,
+                                movement=0.5, first_order=0.1, total_effect=0.6)])
+    _write_run(out, "drought-made-up", MODEL, 2)
+    _log(out, "drought-made-up", MODEL, 1, tokens=_tokens(10, 5, calls=1), cost=0.5)
+    _log(out, "drought-made-up", MODEL, 2, status="failed")
+
+    assert collect.main([str(out)]) == 0
+    assert collect.main([str(out), "--dest", str(tmp_path / "elsewhere" / "tables")]) == 0
+
+    assert "2 run(s) and 1 choice(s)" in capsys.readouterr().out
+    for folder in (out, tmp_path / "elsewhere" / "tables"):
+        with open(folder / "runs.csv", newline="") as handle:
+            runs = list(csv.DictReader(handle))
+        with open(folder / "choices.csv", newline="") as handle:
+            choices = list(csv.DictReader(handle))
+        assert list(runs[0]) == collect.RUN_COLUMNS
+        assert list(choices[0]) == collect.CHOICE_COLUMNS
+        assert [r["status"] for r in runs] == ["ok", "failed"]
+        assert runs[0]["floor"] == "0.25" and runs[0]["cost_usd"] == "0.5"
+        assert runs[1]["floor"] == "" and runs[1]["answer_kind"] == ""
+        assert choices == [{
+            "request": "drought-made-up", "model": MODEL, "replicate": "1",
+            "run_dir": _key("drought-made-up", MODEL, 1), "name": "buffer_distance",
+            "kind": "technical", "settled_by": "default", "answered_by": "", "movement": "0.5",
+            "sobol_first_order": "0.1", "sobol_total": "0.6", "floor_verdict": "", "route": "",
+        }]
+    assert not (tmp_path / "batch" / "elsewhere").exists()
+
+
+def test_the_command_refuses_a_directory_that_is_not_there(tmp_path, capsys):
+    assert collect.main([str(tmp_path / "nowhere")]) == 2
+    assert "not a directory" in capsys.readouterr().out
+    assert not (tmp_path / "nowhere").exists()
+
+
+def test_a_batch_with_nothing_in_it_still_gets_both_tables_with_their_headers(tmp_path):
+    out = tmp_path / "batch"
+    out.mkdir()
+
+    assert collect.main([str(out)]) == 0
+
+    assert (out / "runs.csv").read_text() == ",".join(collect.RUN_COLUMNS) + "\n"
+    assert (out / "choices.csv").read_text() == ",".join(collect.CHOICE_COLUMNS) + "\n"
