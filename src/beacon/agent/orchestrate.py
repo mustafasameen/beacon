@@ -51,6 +51,7 @@ from beacon.errors import BeaconError
 from beacon.manifest import Manifest, Settlement
 from beacon.sources.cdc_svi import SocialVulnerabilityIndex
 from beacon.measure.noise_floor import (
+    Redraw,
     estimate_margin_pairs,
     floor_from_layers,
     usable_margin_count,
@@ -195,6 +196,8 @@ def measure_run_floor(
     k: int,
     draws: int,
     answer_is_number: bool = False,
+    seed: int = 0,
+    redraw: Redraw | None = None,
 ) -> tuple[float | None, dict[str, Any] | None, Any, Any]:
     """Measure this run's own noise floor, or report why it could not be.
 
@@ -215,6 +218,10 @@ def measure_run_floor(
     reporting, and one that silently substituted a default is not. A run that staged no layer
     with margins has nothing to resample, so its floor is not measured, since a floor of zero
     would let every movement clear it.
+
+    ``seed`` and ``redraw`` are handed to :func:`beacon.measure.noise_floor.floor_from_layers`.
+    A run measures its floor with seed 0 and the published draws; other settings re-measure a
+    finished run's floor under a different rule.
     """
     answer_kind = "number" if answer_is_number else "ranking"
     if answer_is_number:
@@ -278,7 +285,8 @@ def measure_run_floor(
                     free.put((worker_workspace, worker_sandbox))
 
             detail = floor_from_layers(
-                replay, layers, delivered, svi=svi_name, draws=draws, seed=0, workers=workers
+                replay, layers, delivered, svi=svi_name, draws=draws, seed=seed,
+                workers=workers, redraw=redraw,
             )
     except Exception as exc:  # noqa: BLE001 -- absence is reportable, not fatal
         reason = f"{doing}: {type(exc).__name__}: {exc}"[:300]

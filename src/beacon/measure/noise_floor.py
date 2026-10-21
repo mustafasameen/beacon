@@ -297,6 +297,14 @@ def floor_from_replays(
     )
 
 
+#: One draw of one layer: its name, the frame to draw from and the draw index in, the drawn frame
+#: out.
+LayerDraw = Callable[[str, pd.DataFrame, int], pd.DataFrame]
+
+#: A draw made in place of the published rule, which it is handed as its last argument.
+Redraw = Callable[[str, pd.DataFrame, int, LayerDraw], pd.DataFrame]
+
+
 def floor_from_layers(
     replay: Callable[[dict[str, pd.DataFrame]], Sequence[str] | None],
     layers: dict[str, pd.DataFrame],
@@ -307,6 +315,7 @@ def floor_from_layers(
     seed: int = 0,
     workers: int = 1,
     labels: Mapping[str, Mapping[str, str]] | None = None,
+    redraw: Redraw | None = None,
 ) -> dict[str, Any]:
     """The noise floor with every staged layer that publishes margins resampled in each draw.
 
@@ -321,17 +330,27 @@ def floor_from_layers(
     its published index, every layer's zero-margin draw must reproduce it exactly, and the replay
     on the published layers must reproduce the delivered answer. ``layers_perturbed`` names every
     layer that moved.
+
+    ``redraw``, when given, makes every draw in place of the rule above, the validity gate's
+    zero-margin draw included. It is called with a layer's name, the frame to draw from, the draw
+    index and the rule above as a function of those three, so it can change what the rule is
+    given or what it returns. Left out, each draw is the rule's own.
     """
     names = sorted(layers)
     gate = check_published_index(layers[svi]) if svi is not None else {}
     streams = {name: index for index, name in enumerate((n for n in names if n != svi), start=1)}
 
-    def drawn(name: str, frame: pd.DataFrame, draw: int) -> pd.DataFrame:
+    def published(name: str, frame: pd.DataFrame, draw: int) -> pd.DataFrame:
         if name == svi:
             return perturb_svi_layer(frame, seed=seed, draw=draw)
         return perturb_estimates(
             frame, seed=seed, draw=draw, stream=streams[name], labels=(labels or {}).get(name)
         )
+
+    def drawn(name: str, frame: pd.DataFrame, draw: int) -> pd.DataFrame:
+        if redraw is None:
+            return published(name, frame, draw)
+        return redraw(name, frame, draw, published)
 
     exact = {
         name: _zero_margin_draw_is_exact(name == svi, layers[name], drawn, name) for name in names
