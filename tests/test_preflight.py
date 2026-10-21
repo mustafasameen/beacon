@@ -76,6 +76,7 @@ def test_asking_a_rephrased_version_of_a_declared_question_counts():
     ask = make_ask_person_tool(manifest, preflight=preflight)
     ask.handler(
         {
+            "name": "vulnerability_weight",
             "question": "How much should protecting vulnerable people count against dollar loss?",
             "options": [0.5, 0.8],
             "recommended": 0.5,
@@ -111,6 +112,7 @@ def test_one_answer_can_settle_several_declared_questions(tmp_path):
     )
 
     tool.handler({
+        "name": "earthquake_risk_measure",
         "question": "Which measure of earthquake risk should count most?",
         "options": ["Loss weighted by bed capacity", "Loss alone"],
         "recommended": "Loss alone",
@@ -140,6 +142,7 @@ def test_a_question_nothing_settles_is_still_outstanding(tmp_path):
     )
 
     tool.handler({
+        "name": "risk_measure",
         "question": "Which measure of risk?",
         "options": ["a", "b"],
         "recommended": "a",

@@ -540,6 +540,11 @@ def make_ask_person_tool(
       speeds convergence on a preference; an open question hands a person the analyst's job.
     * **The agent's own proposal is recorded beside whatever the person says.** Storing only the
       final answer makes the agent's own accuracy impossible to compute afterwards.
+    * **Only a value-laden choice is asked.** Every question names the recorded choice it
+      decides. A choice recorded as technical is varied by the sweep and its effect measured,
+      and one recorded as a rule is settled by the standard it cites, so a question about
+      either is refused and the refusal is noted. A name with no recorded choice behind it is
+      recorded as value-laden by the ask itself.
 
     ``answerer`` is a callable taking the question dict and returning the chosen option, or
     ``None`` when no person is reachable. With no answerer the question is still recorded and
@@ -572,6 +577,25 @@ def make_ask_person_tool(
                 f"is not among {options!r}. Say which one you would pick and why -- what a "
                 "person is told you would have done is part of the record."
             )
+
+        requested = str(tool_input.get("name") or "").strip()
+        choice_name = _clean_name(requested)
+        if not choice_name:
+            raise ToolError(
+                "ask_person requires 'name': the recorded choice this question decides, as the "
+                f"variable your code binds it to (for example 'risk_metric'); got {requested!r}. "
+                "The answer is recorded under that name and the analysis reads it back through "
+                "beacon_ws.choice."
+            )
+        recorded = _recorded_choice(manifest, requested, choice_name)
+        if recorded is not None:
+            choice_name = recorded.name
+            if recorded.kind is not ChoiceKind.VALUE:
+                manifest.note(
+                    f"ask_person: refused {question!r}, about {choice_name!r}, which is recorded "
+                    f"as a {recorded.kind.value} choice; nobody was asked."
+                )
+                raise ToolError(_not_asked(recorded))
 
         # Same question, same options: the same decision, and it already has an answer. Both
         # halves are required. A reworded question with different options is a different
@@ -606,6 +630,7 @@ def make_ask_person_tool(
 
         why = tool_input.get("why") or ""
         payload = {
+            "name": choice_name,
             "question": question,
             "options": options,
             "recommended": recommended,
@@ -674,16 +699,14 @@ def make_ask_person_tool(
                     f"ask_person: a person answered {said!r}, which is not one of the options "
                     f"offered, so it could not be used as a value. {taken!r} stands for now."
                 )
-        # The agent's own name if it gave one. It has to bind this value in code, and left to
-        # derive the name from the question the two drifted apart: the answer was recorded as
+        # Recorded under the agent's own name, which is the one its code binds. A name derived
+        # from the question drifts from the name in the code: the answer was recorded as
         # `asked_which_measure_of_earthquake_risk`, the code bound `risk_metric`, and the
         # binding gate then refused a recorded choice nothing had read. The agent's recovery
         # was to delete choices to satisfy the gate, which is the opposite of the point.
-        requested = str(tool_input.get("name") or "").strip()
-        choice_name = _clean_name(requested) or _slug_question(question)
         manifest.record_choice(
             Choice(
-                stage=STAGE_ASK,
+                stage=recorded.stage if recorded is not None else STAGE_ASK,
                 name=choice_name,
                 taken=taken,
                 alternatives=[o for o in options if o != taken],
@@ -698,7 +721,7 @@ def make_ask_person_tool(
             )
         )
         manifest.note(
-            f"ask_person [{gap_kind}]: {question} -> {taken!r} "
+            f"ask_person [{gap_kind}] {choice_name}: {question} -> {taken!r} "
             f"({'a person chose this' if settled_by is Settlement.HUMAN else 'nobody was asked; the agent proposed it'})"
         )
         if settled_by is Settlement.HUMAN:
@@ -746,7 +769,11 @@ def make_ask_person_tool(
             "Give at least two concrete options and say which you would pick: a person is much "
             "faster at choosing between stated alternatives than at answering an open question, "
             "and what you would have done is part of the record either way. If nobody is "
-            "reachable your recommendation stands and the run reports that nobody was asked."
+            "reachable your recommendation stands and the run reports that nobody was asked. "
+            "Name the recorded choice the question decides. Only value-laden choices are asked: "
+            "a choice recorded as technical is measured by the run, and one recorded as a rule "
+            "is settled by its standard, so a question about either is refused. A name not "
+            "recorded yet is recorded as value-laden by the ask."
         ),
         input_schema={
             "type": "object",
@@ -758,11 +785,11 @@ def make_ask_person_tool(
                 "name": {
                     "type": "string",
                     "description": (
-                        "The variable name your analysis code will bind this answer to, e.g. "
-                        "'risk_metric'. Pass the name you actually intend to write, because "
-                        "the answer is recorded under it and that is the name the code must "
-                        "read with beacon_ws.choice(). Omitted, a name is derived from the "
-                        "question and you must bind that one instead."
+                        "The recorded choice this question decides: the variable name your "
+                        "analysis code binds the answer to, e.g. 'risk_metric'. The answer is "
+                        "recorded under it and the code reads it with beacon_ws.choice(). A "
+                        "choice recorded as technical or rule is refused; a name not recorded "
+                        "yet is recorded as a value-laden choice."
                     ),
                 },
                 "options": {
@@ -794,7 +821,7 @@ def make_ask_person_tool(
                     ),
                 },
             },
-            "required": ["question", "options", "recommended", "gap_kind"],
+            "required": ["question", "name", "options", "recommended", "gap_kind"],
         },
         handler=handler,
     )
@@ -872,7 +899,34 @@ def _clean_name(name: str) -> str:
     return cleaned[:60]
 
 
-def _slug_question(question: str) -> str:
-    """A stable short name for a recorded question, so it can be referred to later."""
-    words = [w for w in re.split(r"\W+", question.lower()) if w][:5]
-    return "asked_" + "_".join(words) if words else "asked_question"
+def _recorded_choice(manifest: Manifest, requested: str, cleaned: str) -> Choice | None:
+    """The recorded choice a question names, by its exact name or its identifier form."""
+    for choice in manifest.choices:
+        if choice.name == requested:
+            return choice
+    for choice in manifest.choices:
+        if _clean_name(choice.name) == cleaned:
+            return choice
+    return None
+
+
+def _not_asked(choice: Choice) -> str:
+    """Why a question about a technical or rule choice is refused, and what to do instead."""
+    if choice.kind is ChoiceKind.RULE:
+        why = (
+            f"{choice.name!r} is recorded as a rule choice, settled by the standard or "
+            "convention it cites, so there is nothing for a person to decide. Technical "
+            "choices are measured, not asked, and rule choices are settled, not asked."
+        )
+    else:
+        why = (
+            f"{choice.name!r} is recorded as a technical choice. Technical choices are "
+            "measured, not asked: the run varies this one across its alternatives and reports "
+            "how far the answer moves."
+        )
+    return (
+        f"{why} A choice a person must decide is recorded as value-laden with its question. "
+        "If what turns on this one is what matters rather than what is true, record it again "
+        "with record_choice, kind 'value' and the question a person would be asked, then ask "
+        "about it under the same name. Otherwise carry on; nobody was asked."
+    )

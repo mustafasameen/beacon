@@ -463,8 +463,8 @@ def test_a_question_needs_at_least_two_concrete_options(tmp_path):
     tool = make_ask_person_tool(_manifest())
     with pytest.raises(ToolError, match="at least two concrete"):
         tool.handler(
-            {"question": "what should I do?", "options": ["one"], "recommended": "one",
-             "gap_kind": "ambiguous"}
+            {"name": "what_to_do", "question": "what should I do?", "options": ["one"],
+             "recommended": "one", "gap_kind": "ambiguous"}
         )
 
 
@@ -475,7 +475,7 @@ def test_the_agent_must_say_which_option_it_would_pick(tmp_path):
     tool = make_ask_person_tool(_manifest())
     with pytest.raises(ToolError, match="not among"):
         tool.handler(
-            {"question": "a or b?", "options": ["a", "b"], "recommended": "c",
+            {"name": "a_or_b", "question": "a or b?", "options": ["a", "b"], "recommended": "c",
              "gap_kind": "ambiguous"}
         )
 
@@ -487,7 +487,7 @@ def test_asking_is_triggered_by_the_kind_of_gap_not_by_confidence(tmp_path):
     tool = make_ask_person_tool(_manifest())
     with pytest.raises(ToolError, match="not because you feel"):
         tool.handler(
-            {"question": "a or b?", "options": ["a", "b"], "recommended": "a",
+            {"name": "a_or_b", "question": "a or b?", "options": ["a", "b"], "recommended": "a",
              "gap_kind": "i am not sure"}
         )
 
@@ -499,8 +499,8 @@ def test_with_nobody_reachable_the_agents_answer_stands_and_the_run_says_so(tmp_
     manifest = _manifest()
     tool = make_ask_person_tool(manifest)
     result = tool.handler(
-        {"question": "Count coastal flooding too?", "options": ["both", "riverine"],
-         "recommended": "both", "gap_kind": "ambiguous"}
+        {"name": "flood_scope", "question": "Count coastal flooding too?",
+         "options": ["both", "riverine"], "recommended": "both", "gap_kind": "ambiguous"}
     )
 
     assert result["answer"] == "both"
@@ -515,8 +515,8 @@ def test_a_person_who_answers_is_recorded_as_having_answered(tmp_path):
     manifest = _manifest()
     tool = make_ask_person_tool(manifest, answerer=lambda payload: "riverine")
     result = tool.handler(
-        {"question": "Count coastal flooding too?", "options": ["both", "riverine"],
-         "recommended": "both", "gap_kind": "ambiguous"}
+        {"name": "flood_scope", "question": "Count coastal flooding too?",
+         "options": ["both", "riverine"], "recommended": "both", "gap_kind": "ambiguous"}
     )
 
     assert result["answer"] == "riverine"
@@ -535,7 +535,7 @@ def test_an_unreachable_answerer_does_not_crash_the_run(tmp_path):
     manifest = _manifest()
     tool = make_ask_person_tool(manifest, answerer=explode)
     result = tool.handler(
-        {"question": "a or b?", "options": ["a", "b"], "recommended": "a",
+        {"name": "a_or_b", "question": "a or b?", "options": ["a", "b"], "recommended": "a",
          "gap_kind": "contradictory"}
     )
 
@@ -664,11 +664,13 @@ def test_a_rephrased_repeat_reuses_the_answer_and_does_not_ask_again():
     tool = make_ask_person_tool(manifest, answerer=answerer)
 
     first = tool.handler({
+        "name": "loss_weight",
         "question": "How should economic loss be weighed against social vulnerability?",
         "options": ["weight loss and vulnerability equally", "favour economic loss"],
         "recommended": "favour economic loss", "gap_kind": "ambiguous",
     })
     second = tool.handler({
+        "name": "loss_weight",
         "question": "What balance should social vulnerability and economic loss be given?",
         "options": ["favour economic loss", "weight loss and vulnerability equally"],
         "recommended": "favour economic loss", "gap_kind": "ambiguous",
@@ -692,10 +694,12 @@ def test_a_different_decision_sharing_words_is_still_asked():
     tool = make_ask_person_tool(_manifest(), answerer=answerer)
 
     tool.handler({
+        "name": "capacity_in_ranking",
         "question": "Should hospital capacity affect the ranking?",
         "options": ["yes", "no"], "recommended": "yes", "gap_kind": "ambiguous",
     })
     second = tool.handler({
+        "name": "capacity_measure",
         "question": "How should hospital capacity affect the ranking?",
         "options": ["by bed capacity", "by staffed beds"],
         "recommended": "by bed capacity", "gap_kind": "ambiguous",
@@ -713,10 +717,12 @@ def test_the_same_options_under_an_unrelated_question_is_still_asked():
     tool = make_ask_person_tool(_manifest(), answerer=answerer)
 
     tool.handler({
+        "name": "mobile_home_scope",
         "question": "Should mobile homes be counted as residential structures?",
         "options": ["yes", "no"], "recommended": "yes", "gap_kind": "ambiguous",
     })
     tool.handler({
+        "name": "empty_tract_handling",
         "question": "Should tracts with no population be dropped entirely?",
         "options": ["yes", "no"], "recommended": "yes", "gap_kind": "ambiguous",
     })
@@ -732,6 +738,7 @@ def test_a_repeat_still_names_the_binding_the_agent_has_to_write():
     tool = make_ask_person_tool(_manifest(), answerer=answerer)
 
     payload = {
+        "name": "loss_weight",
         "question": "How should loss be weighed against vulnerability?",
         "options": ["equally", "favour loss"], "recommended": "equally",
         "gap_kind": "ambiguous",
@@ -792,6 +799,7 @@ def test_a_typed_answer_that_names_an_option_is_recorded_as_the_person_s():
     manifest = _manifest()
     tool = make_ask_person_tool(manifest, answerer=lambda payload: "2")
     result = tool.handler({
+        "name": "loss_balance",
         "question": "How should the two be balanced?", "options": OPTIONS,
         "recommended": "weight them equally", "gap_kind": "ambiguous",
     })
@@ -817,6 +825,7 @@ def test_words_that_match_no_option_are_kept_rather_than_discarded():
         manifest, answerer=lambda payload: "whatever protects the hospitals nearest the coast"
     )
     result = tool.handler({
+        "name": "loss_balance",
         "question": "How should the two be balanced?", "options": OPTIONS,
         "recommended": "weight them equally", "gap_kind": "ambiguous",
     })
@@ -838,6 +847,7 @@ def test_the_agent_is_told_to_re_ask_with_options_that_cover_what_was_said():
 
     tool = make_ask_person_tool(_manifest(), answerer=lambda payload: "only the coastal ones")
     result = tool.handler({
+        "name": "loss_balance",
         "question": "How should the two be balanced?", "options": OPTIONS,
         "recommended": "weight them equally", "gap_kind": "ambiguous",
     })
@@ -852,6 +862,7 @@ def test_nobody_answering_is_still_distinct_from_answering_something_unmatched()
 
     silent = make_ask_person_tool(_manifest(), answerer=lambda payload: None)
     result = silent.handler({
+        "name": "loss_balance",
         "question": "How should the two be balanced?", "options": OPTIONS,
         "recommended": "weight them equally", "gap_kind": "ambiguous",
     })

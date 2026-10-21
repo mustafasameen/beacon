@@ -362,8 +362,10 @@ defensible default, so guessing at one is the single option that is always wrong
 two concrete options and say which you would pick. Do not use it for anything a lookup settles. \
 Always pass `name`, set to the variable your code will bind the answer to (`risk_metric`, not a \
 sentence): the answer is recorded under that name and your code has to read the same one back \
-through beacon_ws.choice. Left out, a name is derived from your question, and every run where \
-that happened was spent discovering the mismatch and working around it.
+through beacon_ws.choice. Ask only about value-laden choices. A choice you recorded as technical \
+is measured by the run, and one recorded as a rule is settled by its standard, so ask_person \
+refuses both; if a person really must decide one, record it again as kind 'value' with its \
+question first. A name you have not recorded yet is recorded as value-laden when you ask.
 - Write every rationale and question to the person who will read it, not about them. They are \
 an emergency planner who knows the county and does not know your code. "I combined coastal and \
 riverine loss because this county fronts open water on its east side" is right; "the coastal \
