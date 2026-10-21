@@ -164,6 +164,76 @@ def test_counts_are_clipped_at_zero_and_percentages_at_one_hundred():
     assert min(d["DP91_0001PE"].min() for d in draws) >= 0.0
 
 
+def _share_table() -> pd.DataFrame:
+    """Four tracts whose column holds a share near the top of its range, under a wide margin."""
+    return pd.DataFrame({
+        "GEOID": ["a", "b", "c", "d"],
+        "B91234_002E": [95.0, 96.0, 97.0, 98.0],
+        "B91234_002M": [80.0, 80.0, 80.0, 80.0],
+    })
+
+
+_SHARE_LABEL = {"B91234_002E": "Percent of made-up households"}
+
+
+def test_an_estimate_labelled_as_a_percentage_never_exceeds_one_hundred():
+    table = _share_table()
+
+    labelled = [perturb_estimates(table, seed=1, draw=i, labels=_SHARE_LABEL) for i in range(60)]
+    unlabelled = [perturb_estimates(table, seed=1, draw=i) for i in range(60)]
+
+    assert max(d["B91234_002E"].max() for d in labelled) == 100.0, "it reaches the clip, not past"
+    assert min(d["B91234_002E"].min() for d in labelled) >= 0.0
+    assert max(d["B91234_002E"].max() for d in unlabelled) > 100.0, (
+        "a percentage whose code does not say so, with no label, is clipped at zero only"
+    )
+
+
+@pytest.mark.parametrize("label, clipped", [
+    ("Percent of made-up households", True),
+    ("PERCENTAGE of made-up households", True),
+    ("Share of made-up households (percent)", True),
+    ("Percentile of made-up households", False),
+    ("Count of made-up households", False),
+])
+def test_a_label_marks_a_percentage_by_the_whole_word_in_any_case(label, clipped):
+    table = _share_table()
+
+    drawn = [
+        perturb_estimates(table, seed=1, draw=i, labels={"B91234_002E": label}) for i in range(60)
+    ]
+
+    assert bool(max(d["B91234_002E"].max() for d in drawn) <= 100.0) is clipped
+
+
+def test_a_label_for_another_column_does_not_clip_this_one():
+    table = _share_table()
+
+    drawn = [
+        perturb_estimates(table, seed=1, draw=i, labels={"B91234_009E": "Percent of anything"})
+        for i in range(60)
+    ]
+
+    assert max(d["B91234_002E"].max() for d in drawn) > 100.0
+
+
+def test_labels_reach_each_layers_draws_through_the_floor():
+    table = _share_table()
+    seen: list[float] = []
+
+    def replay(frames):
+        seen.append(float(frames["acs"]["B91234_002E"].max()))
+        return ["a"]
+
+    floor_from_layers(replay, {"acs": table}, ["a"], draws=40, seed=0,
+                      labels={"acs": _SHARE_LABEL})
+    assert max(seen) <= 100.0
+
+    seen.clear()
+    floor_from_layers(replay, {"acs": table}, ["a"], draws=40, seed=0)
+    assert max(seen) > 100.0
+
+
 def test_codes_missing_values_and_missing_margins_are_left_as_published():
     table = pd.DataFrame({
         "GEOID": ["a", "b", "c", "d", "e"],

@@ -53,7 +53,8 @@ and says so.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Sequence
+import re
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -305,13 +306,16 @@ def floor_from_layers(
     draws: int = 200,
     seed: int = 0,
     workers: int = 1,
+    labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """The noise floor with every staged layer that publishes margins resampled in each draw.
 
     ``layers`` maps a layer's name to its frame, and ``svi`` names the one that is the CDC SVI
     layer, if any: that one is drawn by :func:`perturb_svi_layer`, so its index chain follows, and
     every other is drawn by :func:`perturb_estimates`. ``replay`` is given every layer, drawn, and
-    returns the delivered analysis's top-k set on them.
+    returns the delivered analysis's top-k set on them. ``labels`` optionally maps a layer's name
+    to the labels of its columns, which :func:`perturb_estimates` uses to find percentages whose
+    codes do not say so.
 
     The validity gate is the single-layer one, applied to each layer: the SVI layer must reproduce
     its published index, every layer's zero-margin draw must reproduce it exactly, and the replay
@@ -325,7 +329,9 @@ def floor_from_layers(
     def drawn(name: str, frame: pd.DataFrame, draw: int) -> pd.DataFrame:
         if name == svi:
             return perturb_svi_layer(frame, seed=seed, draw=draw)
-        return perturb_estimates(frame, seed=seed, draw=draw, stream=streams[name])
+        return perturb_estimates(
+            frame, seed=seed, draw=draw, stream=streams[name], labels=(labels or {}).get(name)
+        )
 
     exact = {
         name: _zero_margin_draw_is_exact(name == svi, layers[name], drawn, name) for name in names
@@ -476,13 +482,38 @@ def usable_margin_count(frame: pd.DataFrame) -> int:
     return total
 
 
+#: A column label that says its estimate is a percentage: the whole word, in any case.
+_PERCENT_WORD = re.compile(r"\b(?:percent|percentage)\b", re.IGNORECASE)
+
+
+def _is_percentage(code: str, labels: Mapping[str, str] | None) -> bool:
+    """Whether an estimate column holds a percentage, by its code or by its label.
+
+    The code says so with an ``EP_`` prefix (the SVI's naming) or a ``PE`` suffix (the ACS's).
+    A label says so when it holds the whole word "percent" or "percentage" in any case.
+    """
+    if code.startswith("EP_") or code.endswith("PE"):
+        return True
+    label = labels.get(code) if labels is not None else None
+    return isinstance(label, str) and _PERCENT_WORD.search(label) is not None
+
+
 def perturb_estimates(
-    layer: pd.DataFrame, *, seed: int, draw: int, stream: int = 0
+    layer: pd.DataFrame,
+    *,
+    seed: int,
+    draw: int,
+    stream: int = 0,
+    labels: Mapping[str, str] | None = None,
 ) -> pd.DataFrame:
     """One resampled copy of a staged layer that publishes estimates with 90% margins.
 
     Each estimate is drawn from a normal distribution centred on it with standard error
-    ``margin / 1.645``, and clipped at zero, a percentage also at 100. An estimate is left exactly
+    ``margin / 1.645``, and clipped at zero, a percentage also at 100. A percentage is an estimate
+    whose code says so (an ``EP_`` prefix or a ``PE`` suffix) or, when ``labels`` maps column
+    names to their descriptions, whose label holds the whole word "percent" or "percentage" in
+    any case. A percentage whose code does not say so, with no label given, is clipped at zero
+    only, so a wide margin can carry it past 100. An estimate is left exactly
     as published when it is missing, when it is negative (a publisher's code for a value it could
     not estimate, such as the ACS's -666666666), or when its margin is missing, negative (a code
     too, such as -555555555 for an estimate controlled to have no sampling error) or zero. So a
@@ -506,7 +537,7 @@ def perturb_estimates(
         noise = np.zeros(len(layer))
         noise[order] = rng.normal(0.0, sd[order])
         drawn = np.maximum(np.where(drawable, e, 0.0) + noise, 0.0)
-        if estimate.startswith("EP_") or estimate.endswith("PE"):
+        if _is_percentage(estimate, labels):
             drawn = np.minimum(drawn, 100.0)
         valid = e[~np.isnan(e) & (e >= 0)]
         if valid.size and np.all(valid == np.round(valid)):
