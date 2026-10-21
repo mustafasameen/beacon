@@ -31,6 +31,7 @@ TOP_FILES = frozenset(
         "noise_floor.json",
         "equity_spread.json",
         "tradeoff.csv",
+        "lineage.json",
     }
 )
 

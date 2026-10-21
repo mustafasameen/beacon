@@ -470,6 +470,35 @@ def test_two_referents_for_one_line_and_kind_are_one_finding():
     assert merged["referents"] == {"1": ["score"], "2": ["LOSS_SCORE"]}
 
 
+def test_the_runs_own_labels_are_audited_once_and_an_inconsistent_one_is_a_finding(tmp_path):
+    run = _run(tmp_path, CLEAN)
+    (run / "answer.json").write_text(json.dumps({
+        "kind": "ranking", "score_column": "score", "source_score_column": None,
+        "what": "expected loss in dollars", "units": "units",
+    }))
+    (run / "lineage.json").write_text(json.dumps({
+        "derived_kind": "unitless", "degrees": {"score": 0.0}, "reason": "made up",
+        "candidates": [{"column": "LOSS_SCORE", "input": True}],
+    }))
+    manifest = json.loads((run / "manifest-abc123.json").read_text())
+    manifest["choices"].append({
+        "name": "life_safety_metric", "taken": "LOSS_SCORE", "alternatives": ["NOT_DOCUMENTED"],
+        "kind": "value", "settled_by": "default", "question": "",
+    })
+    (run / "manifest-abc123.json").write_text(json.dumps(manifest))
+    client = FakeClient([_claims(CLEAN, "figure")] * 2)
+
+    record = _verify(run, client, passes=2)
+
+    assert "lineage.json" in record["files_seen"]
+    audits = {a["claim_id"]: a["verdict"] for a in record["label_audits"]}
+    assert audits == {"answer.what": "inconsistent", "choice.life_safety_metric": "inconsistent"}
+    labelled = [f for f in record["findings"] if f.get("claim_id")]
+    assert {(f["claim_id"], f["line"], f["source"]) for f in labelled} == {
+        ("answer.what", None, "audit"), ("choice.life_safety_metric", None, "audit"),
+    }
+
+
 def test_a_malformed_answer_json_is_reported_not_a_crash(tmp_path):
     run = _run(tmp_path, CLEAN)
     (run / "answer.json").write_text("{not json")

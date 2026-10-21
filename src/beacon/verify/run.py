@@ -4,8 +4,10 @@ One pass is: copy the run through the allow-list; one model call turns ``report.
 ``answer.json`` into claims; the deterministic audit decides every claim it has rules for; each
 claim left undecided gets a fresh checker context; and each contradiction is re-run by
 deterministic code before it counts. A finding is an audit inconsistency or a confirmed
-contradiction. A contradiction only the model supports is a candidate, reported for a person to
-look at and never counted as a finding.
+contradiction. The labels the run gives itself (answer.json's ``what``, and the names of choices
+that took a documented column) are audited once, with no model, and an inconsistent one is a
+finding with no report line. A contradiction only the model supports is a candidate, reported
+for a person to look at and never counted as a finding.
 
 Passes are independent, because the model's part varies from one call to the next: a claim one
 pass misses another may extract. The findings of all passes are united, and each says how many
@@ -40,7 +42,7 @@ from beacon.agent.runtime import AgentRuntime
 from beacon.check.field_dictionary import FieldDictionary
 from beacon.pricing import PRICE_OF, call_cost, check_prices, load_prices, run_cost
 from beacon.sandbox.network import file_isolation_available
-from beacon.verify.audit import audit_claims, needs_checker
+from beacon.verify.audit import audit_claims, audit_labels, needs_checker
 from beacon.verify.checker import CALL_BUDGET, check_claim
 from beacon.verify.claims import Claim, extract_claims
 from beacon.verify.confirm import confirm
@@ -128,6 +130,8 @@ def verify_run(
             number, run_dir, roles, clients, dictionary, budget, usage, warnings, spend,
             max_claims, probes_allowed,
         ))
+    with tempfile.TemporaryDirectory(prefix="beacon-verify-") as scratch:
+        labels = audit_labels(copy_run(run_dir, Path(scratch) / "run"), dictionary)
     record = {
         "run_dir": str(run_dir),
         "passes": passes,
@@ -141,7 +145,14 @@ def verify_run(
             else "not run: this platform cannot confine a probe's files"
         ),
         "files_seen": [str(p) for p in allowed_files(run_dir)],
-        "findings": united(results, "findings"),
+        "findings": united(results, "findings") + [
+            _label_finding(result) for result in labels if result.verdict == "inconsistent"
+        ],
+        "label_audits": [
+            {"claim_id": r.claim_id, "verdict": r.verdict, "reason": r.reason,
+             "evidence": r.evidence}
+            for r in labels
+        ],
         "candidates": united(results, "candidates"),
         "pass_results": results,
         "spend": {
@@ -284,6 +295,27 @@ def _finding(
         "reason": reason,
         "evidence": evidence,
         "probe_code": probe_code,
+    }
+
+
+def _label_finding(result: Any) -> dict[str, Any]:
+    """An inconsistent label the run gave itself, as a finding: no report line, no pass."""
+    evidence = result.evidence
+    return {
+        "source": "audit",
+        "claim_id": result.claim_id,
+        "line": None,
+        "kind": "metric_label",
+        "referent": evidence.get("column") or "answer",
+        "text": evidence.get("label") or "",
+        "stated_value": None,
+        "support": None,
+        "reason": result.reason,
+        "evidence": evidence,
+        "probe_code": None,
+        "passes": [],
+        "referents": {},
+        "found_in_passes": None,
     }
 
 
