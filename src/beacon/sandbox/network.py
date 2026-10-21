@@ -51,6 +51,7 @@ code will not reach the network," not as "the network is unreachable."
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -85,31 +86,47 @@ def file_isolation_available() -> bool:
     return sandbox_exec_available()
 
 
+#: Where a person's own files live on macOS: home directories, mounted volumes, and the temporary
+#: directories other programs share. A confined run reads none of it except the roots it is given.
+_PROTECTED_ROOTS = ("/Users", "/Volumes", "/private/tmp", "/private/var/folders")
+
+
 def confinement_profile(
     *, allow_network: bool, read_roots: list[str], write_roots: list[str]
 ) -> str:
-    """A Seatbelt profile that denies the network and every file outside the given roots.
+    """A Seatbelt profile that keeps a run out of the user's files.
 
-    Reading a file's contents and writing anything are denied by default and granted back
-    under each root; reading metadata stays allowed, because the interpreter stats every
-    directory on the way to its own files and denying that stops it from starting. This
-    profile is written to the platform's documented rule language but was not exercised on
-    macOS in the environment this module was last changed in.
+    Reading file contents where a person's own data lives (:data:`_PROTECTED_ROOTS` and the home
+    directory) is denied, writing is denied everywhere, and both are granted back under the given
+    roots. System files stay readable: the interpreter and its native libraries read from many
+    places across the system before any code runs, and an allow-list of them aborts the
+    interpreter at start. Roots are resolved first, because the kernel matches real paths
+    (``/var/folders`` is ``/private/var/folders``).
     """
-    def paths(roots: list[str]) -> str:
-        quoted = [f'(subpath "{root}")' for root in roots if root]
-        return " ".join(quoted + ['(literal "/dev/null")', '(literal "/dev/urandom")'])
+    def real(roots: list[str]) -> list[str]:
+        return sorted({os.path.realpath(root) for root in roots if root})
 
-    system = ["/System", "/usr/lib", "/usr/share", "/private/var/db/timezone"]
+    def rules(roots: list[str], literals: tuple[str, ...] = ()) -> str:
+        quoted = [f'(subpath "{_escape(root)}")' for root in roots]
+        return " ".join(quoted + [f'(literal "{path}")' for path in literals])
+
+    protected = real([*_PROTECTED_ROOTS, os.path.expanduser("~")])
     lines = ["(version 1)", "(allow default)"]
     if not allow_network:
         lines.append("(deny network*)")
     lines += [
-        "(deny file-read-data file-write*)",
-        f"(allow file-read-data {paths([*read_roots, *write_roots, *system])})",
-        f"(allow file-write* {paths(write_roots)})",
+        f"(deny file-read-data {rules(protected)})",
+        '(deny file-write* (subpath "/"))',
     ]
+    reads = real([*read_roots, *write_roots])
+    if reads:
+        lines.append(f"(allow file-read-data {rules(reads)})")
+    lines.append(f"(allow file-write* {rules(real(write_roots), ('/dev/null',))})")
     return "\n".join(lines) + "\n"
+
+
+def _escape(path: str) -> str:
+    return path.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def wrap_for_sandbox(
