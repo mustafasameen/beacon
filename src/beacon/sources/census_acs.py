@@ -11,8 +11,9 @@ a pipeline ask a different question than the one SVI's fixed sixteen variables a
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Sequence
 
 from beacon.errors import AcquisitionError
 from beacon.sources.base import Payload, Source
@@ -24,6 +25,38 @@ DEFAULT_DATASET = "acs/acs5"
 #: population, present in every ACS release, which makes it a safe default when a caller has not
 #: said which variables they actually want.
 DEFAULT_VARIABLES = ("NAME", "B01003_001E")
+
+#: The most variables the ACS API answers in one request.
+MAX_VARIABLES = 50
+
+#: An estimate code and the stem its margin shares: B01003_001E and B01003_001M, S1701_C01_001E
+#: and S1701_C01_001M, DP05_0001PE (a percentage) and DP05_0001PM.
+_ESTIMATE = re.compile(r"^(?P<stem>[A-Z][A-Z0-9]*(?:_C\d+)?_\d+)(?P<suffix>P?E)$")
+
+
+def acs_margin_of(code: str) -> str | None:
+    """The code of an ACS estimate's margin of error, or ``None`` for a code that is not one."""
+    match = _ESTIMATE.match(code)
+    if match is None:
+        return None
+    return match["stem"] + ("PM" if match["suffix"] == "PE" else "M")
+
+
+def with_margins(variables: Sequence[str]) -> list[str]:
+    """The requested codes, each estimate followed by its margin, within the API's limit.
+
+    A margin already asked for is not asked for twice. When the limit is reached the remaining
+    margins are left out of the request, and :meth:`AmericanCommunitySurvey.parse` records them
+    as missing rather than letting the estimate look as if it had none.
+    """
+    requested = list(variables)
+    out = list(requested)
+    for code in requested:
+        margin = acs_margin_of(code)
+        if margin is None or margin in out or len(out) >= MAX_VARIABLES:
+            continue
+        out.insert(out.index(code) + 1, margin)
+    return out
 
 
 @register
@@ -42,6 +75,9 @@ class AmericanCommunitySurvey(Source):
     ``variables`` sequence of ACS variable codes (default: total population only), and optional
     ``year`` and ``dataset`` overrides (default 2022 and ``"acs/acs5"``). Every request is scoped
     to ``for=tract:*``; there is no path in this class for county- or state-level aggregates.
+    Each estimate is requested with its margin of error, because the noise floor resamples an
+    estimate within its margin and an estimate staged without one cannot be resampled; a margin
+    the API does not return is recorded as missing, never as zero.
 
     The response body is the ACS API's usual array-of-arrays: a header row of variable and
     geography codes followed by one row per tract with no field names attached. ``parse`` zips
@@ -96,7 +132,9 @@ class AmericanCommunitySurvey(Source):
         "variables": (
             "Sequence of ACS variable codes to request, e.g. ('NAME', 'B01003_001E'). "
             "Defaults to DEFAULT_VARIABLES (NAME and total population, B01003_001E) if "
-            "omitted; each additional code adds one more column to every returned tract row."
+            "omitted; each additional code adds one more column to every returned tract row. "
+            "Each estimate's margin of error (B01003_001M for B01003_001E) is requested with "
+            "it, without being asked for; a margin the API does not return is left missing."
         ),
     }
 
@@ -129,7 +167,7 @@ class AmericanCommunitySurvey(Source):
         county = params.get("county")
         year = params.get("year", DEFAULT_YEAR)
         dataset = params.get("dataset", DEFAULT_DATASET)
-        variables = params.get("variables", DEFAULT_VARIABLES)
+        variables = with_margins(params.get("variables", DEFAULT_VARIABLES))
 
         url = f"https://api.census.gov/data/{year}/{dataset}"
         geo_filter = f"state:{state}+county:{county}" if county else f"state:{state}"
@@ -148,6 +186,15 @@ class AmericanCommunitySurvey(Source):
             )
         header, *rows = body
         records = [dict(zip(header, row)) for row in rows]
+        # Every estimate asked for carries its margin key. One the API did not return, or that
+        # the request limit left out, is missing: a margin of zero would claim the estimate has
+        # no sampling error, and the noise floor would then hold it still.
+        estimates = [str(c) for c in params.get("variables", DEFAULT_VARIABLES)]
+        margins = [m for m in (acs_margin_of(c) for c in estimates) if m is not None]
+        for record in records:
+            for margin in margins:
+                if record.get(margin) is None:
+                    record[margin] = None
         year = params.get("year", DEFAULT_YEAR)
         dataset = params.get("dataset", DEFAULT_DATASET)
         return Payload(

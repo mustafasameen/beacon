@@ -43,7 +43,7 @@ from beacon.agent.workspace import Workspace
 from beacon.errors import BeaconError
 from beacon.manifest import Manifest, Settlement
 from beacon.sources.cdc_svi import SocialVulnerabilityIndex
-from beacon.measure.noise_floor import _LOWER_BOUND_REASON, floor_from_replays
+from beacon.measure.noise_floor import estimate_margin_pairs, floor_from_layers
 from beacon.sandbox import ExecutionSandbox
 
 STAGE = "orchestrate"
@@ -111,6 +111,46 @@ def _floor_not_measured(manifest: Manifest, reason: str) -> tuple[None, dict[str
     return None, {"floor": None, "reason": reason}, None, None
 
 
+def _staged_layers_with_margins(workspace: Workspace) -> dict[str, tuple[Path, str]]:
+    """Every staged layer that publishes margins of error: name -> (file, format).
+
+    The first layer from the SVI source is always one, as before. Any other staged layer is one
+    when its columns hold estimate and margin pairs, such as ACS estimates with their ``...M``
+    margins. A second layer from the SVI source is left out: the floor resamples one SVI layer,
+    with its index chain, and a second copy drawn without that chain would disagree with it.
+    """
+    index_path = Path(workspace.directory) / "layers.json"
+    if not index_path.exists():
+        return {}
+    svi_path = _staged_layer_of(workspace, SocialVulnerabilityIndex.name)
+    found: dict[str, tuple[Path, str]] = {}
+    for name, entry in sorted(json.loads(index_path.read_text()).items()):
+        path = Path(entry.get("path", ""))
+        path = path if path.is_absolute() else Path(workspace.directory) / path
+        fmt = str(entry.get("format") or "")
+        if not path.exists() or fmt not in ("parquet", "geoparquet"):
+            continue
+        if entry.get("source") == SocialVulnerabilityIndex.name:
+            if svi_path is not None and path.resolve() == svi_path.resolve():
+                found[name] = (path, fmt)
+            continue
+        import pyarrow.parquet as pq
+
+        if estimate_margin_pairs(pq.read_schema(path).names):
+            found[name] = (path, fmt)
+    return found
+
+
+def _read_layer(path: Path, fmt: str) -> Any:
+    if fmt == "geoparquet":
+        import geopandas as gpd
+
+        return gpd.read_parquet(path)
+    import pandas as pd
+
+    return pd.read_parquet(path)
+
+
 def measure_run_floor(
     manifest: Manifest,
     *,
@@ -125,43 +165,51 @@ def measure_run_floor(
     """Measure this run's own noise floor, or report why it could not be.
 
     The delivered code is replayed, every recorded choice at its delivered value, on resampled
-    copies of the SVI layer the run staged (:func:`beacon.measure.noise_floor.floor_from_replays`),
-    and the staged layer and the delivered result files are put back afterwards whatever happens.
-    Returns ``(floor, detail, layer, resample)``, where ``resample(i)`` is draw ``i``'s top-k set,
-    so later measurements use the same draws. When the floor cannot be measured, the floor, layer
-    and resampler are ``None`` and the detail holds only the reason, which also goes on the
-    manifest: a run without a floor is still worth reporting, and one that silently substituted a
-    default is not. A run that staged no SVI layer reads no input with a published margin, so there
-    is nothing to resample; its floor is not measured, since a floor of zero would let every
+    copies of every layer the run staged that publishes margins of error: the SVI layer, with its
+    index chain, and any other layer with estimate and margin pairs, such as ACS estimates, all
+    drawn together in each draw (:func:`beacon.measure.noise_floor.floor_from_layers`). The
+    staged layers and the delivered result files are put back afterwards whatever happens.
+    Returns ``(floor, detail, layer, resample)``, where ``layer`` is the SVI frame (``None`` when
+    no SVI layer was staged) and ``resample(i)`` is draw ``i``'s top-k set, so later
+    measurements use the same draws. The detail names the layers perturbed. When the floor cannot
+    be measured, the floor, layer and resampler are ``None`` and the detail holds only the
+    reason, which also goes on the manifest: a run without a floor is still worth reporting, and
+    one that silently substituted a default is not. A run that staged no layer with margins has
+    nothing to resample, so its floor is not measured, since a floor of zero would let every
     movement clear it.
     """
     if answer_is_number:
         # The floor is a distance between delivered sets. A single number has none, and its
         # choices carry no movement for a floor to be compared with.
         return _floor_not_measured(manifest, "the answer is a single number, not a set of units")
-    svi_path = _staged_layer_of(workspace, SocialVulnerabilityIndex.name)
-    if svi_path is None:
+    staged = _staged_layers_with_margins(workspace)
+    if not staged:
         return _floor_not_measured(manifest, "no input this run staged publishes a margin of error")
 
-    import geopandas as gpd
-
+    svi_path = _staged_layer_of(workspace, SocialVulnerabilityIndex.name)
+    svi_real = svi_path.resolve() if svi_path is not None else None
+    svi_name = next((n for n, (p, _f) in staged.items() if p.resolve() == svi_real), None)
     taken = {c.name: c.taken for c in manifest.choices}
-    original = svi_path.read_bytes()
+    originals = {name: path.read_bytes() for name, (path, _fmt) in staged.items()}
     state = snapshot_results(workspace)
     workers = max(1, min(_default_workers(), draws))
+    layers: dict[str, Any] = {}
     try:
-        layer = gpd.read_parquet(svi_path)
-        # The sweep's worker directories, each with its own copy of the SVI layer, so the draws
-        # run several at a time and never write to the delivered run's files.
-        with layer_worker_slots(workspace, sandbox, workers, svi_path.name) as slots:
+        layers = {name: _read_layer(path, fmt) for name, (path, fmt) in staged.items()}
+        # The sweep's worker directories, each with its own copy of every layer that moves, so
+        # the draws run several at a time and never write to the delivered run's files.
+        files = [path.name for path, _fmt in staged.values()]
+        with layer_worker_slots(workspace, sandbox, workers, files) as slots:
             free: queue.Queue = queue.Queue()
             for slot in slots:
                 free.put(slot)
 
-            def replay(frame: Any) -> list[str] | None:
+            def replay(frames: dict[str, Any]) -> list[str] | None:
                 worker_workspace, worker_sandbox = free.get()
                 try:
-                    frame.to_parquet(worker_workspace.directory / svi_path.name, index=False)
+                    for name, frame in frames.items():
+                        own = worker_workspace.directory / staged[name][0].name
+                        frame.to_parquet(own, index=False)
                     result = replay_once(
                         sandbox=worker_sandbox, workspace=worker_workspace, code=code, assignment=taken
                     )
@@ -169,20 +217,25 @@ def measure_run_floor(
                 finally:
                     free.put((worker_workspace, worker_sandbox))
 
-            detail = floor_from_replays(replay, layer, delivered, draws=draws, seed=0, workers=workers)
+            detail = floor_from_layers(
+                replay, layers, delivered, svi=svi_name, draws=draws, seed=0, workers=workers
+            )
     except Exception as exc:  # noqa: BLE001 -- absence is reportable, not fatal
         reason = f"the replays failed: {type(exc).__name__}: {exc}"[:300]
         return _floor_not_measured(manifest, reason)
     finally:
-        svi_path.write_bytes(original)
+        for name, (path, _fmt) in staged.items():
+            path.write_bytes(originals[name])
         restore_results(workspace, state)
 
     tops = detail["draw_top_k"]
     manifest.note(
         f"noise floor: {detail['floor']:.3f} (standard error {detail['standard_error']:.4f}) over "
-        f"{draws} replays of the delivered analysis at k={k}; a lower bound, see lower_bound_reason"
+        f"{draws} replays of the delivered analysis at k={k}, perturbing "
+        f"{', '.join(detail['layers_perturbed'])}; a lower bound, see lower_bound_reason"
     )
-    return float(detail["floor"]), detail, layer, (lambda i: tops[i % len(tops)])
+    svi_frame = layers.get(svi_name) if svi_name is not None else None
+    return float(detail["floor"]), detail, svi_frame, (lambda i: tops[i % len(tops)])
 
 
 #: Group population columns the CDC SVI frame publishes, with the names a report can print.

@@ -376,26 +376,31 @@ def _worker_slots(workspace: Workspace, sandbox: ExecutionSandbox, workers: int)
 
 @contextlib.contextmanager
 def layer_worker_slots(
-    workspace: Workspace, sandbox: ExecutionSandbox, workers: int, layer_file: str
+    workspace: Workspace,
+    sandbox: ExecutionSandbox,
+    workers: int,
+    layer_file: str | Sequence[str],
 ) -> Any:
-    """Worker slots as :func:`_worker_slots` builds them, each with its own copy of one layer.
+    """Worker slots as :func:`_worker_slots` builds them, each with its own copy of some layers.
 
     The sweep's workers share every staged layer through links and an index of absolute paths,
     so a worker that rewrote a layer would rewrite the delivered run's own file. For replays that
-    change one layer, each worker gets a file of its own under the same name and its index
-    points there; everything else stays shared and read-only.
+    change layers, each worker gets files of its own under the same names and its index points
+    there; everything else stays shared and read-only. ``layer_file`` is one file name or several.
     """
+    files = [layer_file] if isinstance(layer_file, str) else list(layer_file)
     with _worker_slots(workspace, sandbox, workers) as slots:
         for worker_workspace, _worker_sandbox in slots:
-            own = worker_workspace.directory / layer_file
-            if own.is_symlink() or own.exists():
-                own.unlink()
-            shutil.copy2(workspace.directory / layer_file, own)
             index_path = worker_workspace.directory / "layers.json"
             index = json.loads(index_path.read_text())
-            for entry in index.values():
-                if Path(entry.get("path", "")).name == layer_file:
-                    entry["path"] = str(own)
+            for name in files:
+                own = worker_workspace.directory / name
+                if own.is_symlink() or own.exists():
+                    own.unlink()
+                shutil.copy2(workspace.directory / name, own)
+                for entry in index.values():
+                    if Path(entry.get("path", "")).name == name:
+                        entry["path"] = str(own)
             index_path.write_text(json.dumps(index, indent=2))
         yield slots
 
