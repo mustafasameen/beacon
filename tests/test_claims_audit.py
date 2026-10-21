@@ -15,6 +15,7 @@ import pytest
 
 from beacon.check.claims_audit import (
     LinkedClaim,
+    audit_answer_label,
     audit_choice_labels,
     audit_claim,
     column_kinds,
@@ -290,6 +291,16 @@ def test_the_question_is_read_only_when_a_person_was_asked(tmp_path):
     assert asked_result.verdict == "consistent"
     assert unasked_result.evidence["label"] == "harm metric"            # no question, no rationale
     assert unasked_result.verdict == "undecidable"
+
+
+def test_unreadable_files_leave_the_run_labels_unaudited_not_raised(tmp_path):
+    run = _run(tmp_path, fetched=("made_up_hazard",), choices=[
+        _metric_choice("life_safety_metric", "LOSS_X", ["POP_N"]),
+    ])
+    (run / "answer.json").write_text("{not json")
+
+    assert audit_answer_label(run, DICTIONARY) is None
+    assert audit_choice_labels(run, DICTIONARY) == []
 
 
 # -- robustness ------------------------------------------------------------------------------

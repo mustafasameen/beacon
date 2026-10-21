@@ -396,9 +396,15 @@ def _derived_label(run: _Run, claim: LinkedClaim, column: str | None):
 
 
 def audit_answer_label(run_dir: Path, dictionary: FieldDictionary) -> AuditResult | None:
-    """answer.json's own ``what`` audited as the answer's label, as claim ``answer.what``."""
-    answer = _json(Path(run_dir) / "answer.json") or {}
-    what = str(answer.get("what") or "").strip()
+    """answer.json's own ``what`` audited as the answer's label, as claim ``answer.what``.
+
+    ``None`` when there is no ``what`` to audit, including when answer.json cannot be read.
+    """
+    try:
+        answer = _json(Path(run_dir) / "answer.json") or {}
+    except (OSError, ValueError):
+        return None
+    what = str(answer.get("what") or "").strip() if isinstance(answer, dict) else ""
     if not what:
         return None
     return audit_claim(
@@ -416,9 +422,12 @@ def audit_choice_labels(run_dir: Path, dictionary: FieldDictionary) -> list[Audi
     never the rationale, which is the agent's own account. Each alternative that is a documented
     column is audited the same way, and the evidence says whether any of them holds a kind the
     label names: a choice that offered no column of the right kind could not have been answered
-    consistently.
+    consistently. A run whose files cannot be read has no choices to audit.
     """
-    run = _Run.read(Path(run_dir))
+    try:
+        run = _Run.read(Path(run_dir))
+    except (OSError, ValueError):
+        return []
     fetched = sorted(run.fetched_sources)
     results = []
     for choice in run.manifest.get("choices") or []:
