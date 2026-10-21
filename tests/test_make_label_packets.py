@@ -1,0 +1,833 @@
+"""Blind labelling packets: what an expert is given, and what stays out of it.
+
+Every run here is invented and written straight to disk in the layout the batch runner leaves:
+``<out>/<request>/<model>/rep<n>/``. Each forbidden file carries a marker string, so a leak is
+found by what a packet says and not only by the name of a file. Nothing reaches a model or the
+network.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "make_label_packets.py"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("make_label_packets", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["make_label_packets"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+packets = _load()
+
+ORCHID = "anthropic:orchid-7"
+PINE = "gateway:pine-small-2"
+MODELS = (ORCHID, PINE)
+REQUESTS = [
+    {"id": "flood-made-up", "prompt": "rank three made-up units", "domain": "flood"},
+    {"id": "heat-made-up", "prompt": "rank three other made-up units", "domain": "heat"},
+]
+
+PNG_HEAD = b"\x89PNG\r\n\x1a\n"
+
+#: Files a run leaves that a packet must never hold, each with text that must never turn up.
+FORBIDDEN = {
+    "review.json": '{"checks": [], "note": "LEAK-REVIEW-JSON"}',
+    "review.md": "# Review\n\nLEAK-REVIEW-MD\n",
+    "verification.json": '{"verdict": "LEAK-VERIFICATION"}',
+    "transcript.jsonl": '{"role": "assistant", "text": "LEAK-TRANSCRIPT"}\n',
+    "batch_progress.json": '{"questions": ["LEAK-PROGRESS"]}',
+    "batch_child.log": "LEAK-CHILD-LOG\n",
+    "sweep.csv": "configuration,top\nLEAK-SWEEP,a\n",
+    "noise_floor.json": '{"floor": "LEAK-NOISE-FLOOR"}',
+    "equity_spread.json": '{"groups": "LEAK-EQUITY"}',
+    "tradeoff.csv": "weight,selected\n0.5,LEAK-TRADEOFF\n",
+    "ranking.geojson": '{"type": "FeatureCollection", "note": "LEAK-GEOJSON"}',
+    "workspace/run-state.json": '{"messages": ["LEAK-RUN-STATE"]}',
+    "workspace/choices.json": '{"weighting": "LEAK-WORKSPACE-CHOICES"}',
+    "workspace/result.csv": "unit,score\nLEAK-WORKSPACE-RESULT,1\n",
+}
+LEAKS = [re.search(r"LEAK-[A-Z-]+", text).group(0) for text in FORBIDDEN.values()] + [
+    "LEAK-BATCH-RUN", "LEAK-BATCH-SPEC", "LEAK-BATCH-LOG", "LEAK-MANIFEST-NOTE",
+    "LEAK-RATIONALE", "LEAK-REVIEW-SECTION", "LEAK-AGENT-ACCOUNT", "LEAK-WORKSPACE-MAP",
+]
+
+ALLOWED_NAMES = {"report.md", "ranking.csv", "answer.json", "choices.json"}
+
+
+def _report(body: str = "") -> str:
+    return (
+        "# Made-up flood report\n\n"
+        "**Question.** rank three made-up units\n\n"
+        "## What the answer is\n\n"
+        "Unit a comes first, then b, then c.\n"
+        f"{body}\n"
+        "## What the agent did\n\n"
+        "- step one: LEAK-AGENT-ACCOUNT ran a made-up cell\n"
+        "- step two: it saved a result\n\n"
+        "## How stable the answer is\n\n"
+        "The first unit stays first under every made-up configuration.\n\n"
+        "## Reliability review\n\n"
+        "LEAK-REVIEW-SECTION: three made-up checks passed.\n\n"
+        "## What was put to a person, and what they said\n\n"
+        "LEAK-REVIEW-SECTION again, after the heading.\n"
+    )
+
+
+def _manifest(path: Path, question: str = "How much should need count?") -> None:
+    manifest = Manifest(prompt="rank three made-up units")
+    manifest.record_choice(Choice(
+        stage="analysis", name="weighting", taken=0.5, alternatives=[0.2, 0.8],
+        kind=ChoiceKind.VALUE, settled_by=Settlement.DEFAULT,
+        rationale="LEAK-RATIONALE", question=question, said="LEAK-RATIONALE said",
+    ))
+    manifest.record_choice(Choice(
+        stage="analysis", name="join", taken="centroid", alternatives=["overlap", "nearest"],
+        kind=ChoiceKind.TECHNICAL, settled_by=Settlement.RULE, rationale="LEAK-RATIONALE two",
+    ))
+    manifest.note("LEAK-MANIFEST-NOTE")
+    manifest.write(path / f"manifest-{manifest.run_id}.json")
+
+
+def make_run(
+    out: Path,
+    request_id: str,
+    model: str,
+    replicate: int = 1,
+    *,
+    status: str | None = "ok",
+    kind: str = "ranking",
+    report: str | None = None,
+    ranking: str = "unit,score\na,0.9\nb,0.5\nc,0.1\n",
+    answer: dict | None = None,
+    maps: tuple[str, ...] = ("priority_map.png",),
+    question: str = "How much should need count?",
+    manifest: bool = True,
+    spec: bool = True,
+    outputs: bool = True,
+) -> Path:
+    """One invented run, with every forbidden file beside the allowed ones."""
+    run = out / packets.safe_name(request_id) / packets.safe_name(model) / f"rep{replicate}"
+    (run / "workspace").mkdir(parents=True)
+    if outputs:
+        (run / "report.md").write_text(_report() if report is None else report)
+        (run / "ranking.csv").write_text(ranking)
+        meta = {"kind": kind, "what": "a made-up score", "headline": "a leads", "value": 7}
+        (run / "answer.json").write_text(json.dumps(answer if answer is not None else meta))
+    for name, text in FORBIDDEN.items():
+        (run / name).write_text(text)
+    for name in maps:
+        (run / name).write_bytes(PNG_HEAD + name.encode())
+    (run / "workspace" / "agent_figure.png").write_bytes(PNG_HEAD + b"LEAK-WORKSPACE-MAP")
+    if manifest:
+        _manifest(run, question)
+    if status is not None:
+        (run / "batch_run.json").write_text(
+            json.dumps({"status": status, "error": None, "note": "LEAK-BATCH-RUN"})
+        )
+    if spec:
+        (run / "batch_spec.json").write_text(
+            json.dumps({"model": model, "replicate": replicate, "note": "LEAK-BATCH-SPEC"})
+        )
+    return run
+
+
+def make_batch(out: Path, replicates: int = 2, **kwargs) -> Path:
+    """Every request under both models, delivered, with a batch log beside the runs."""
+    for request in REQUESTS:
+        for model in MODELS:
+            for replicate in range(1, replicates + 1):
+                make_run(out, request["id"], model, replicate, **kwargs)
+    (out / "batch_log.jsonl").write_text(json.dumps({"note": "LEAK-BATCH-LOG"}) + "\n")
+    return out
+
+
+def build(tmp_path: Path, out: Path, name: str = "one", **kwargs) -> tuple[Path, Path, dict]:
+    dest, key = tmp_path / name / "packets", tmp_path / name / "keys" / "packet_key.json"
+    summary = packets.build_packets(out, REQUESTS, dest, key, **kwargs)
+    return dest, key, summary
+
+
+def packet_files(dest: Path) -> dict[str, list[Path]]:
+    return {
+        folder.name: sorted(p for p in folder.rglob("*") if p.is_file())
+        for folder in dest.iterdir()
+        if folder.is_dir()
+    }
+
+
+def everything_in(dest: Path) -> str:
+    """All the text a packet directory holds, file names included."""
+    parts = []
+    for path in dest.rglob("*"):
+        parts.append(str(path.relative_to(dest)))
+        if path.is_file():
+            parts.append(path.read_bytes().decode("latin-1"))
+    return "\n".join(parts)
+
+
+@pytest.fixture
+def batch(tmp_path):
+    return make_batch(tmp_path / "runs")
+
+
+# -- the allow-list --------------------------------------------------------------------------
+
+
+def test_a_packet_holds_only_the_named_files(tmp_path, batch):
+    dest, _key, summary = build(tmp_path, batch)
+
+    assert summary["built"] == 8
+    folders = packet_files(dest)
+    assert len(folders) == 8
+    for files in folders.values():
+        assert {p.name for p in files} <= ALLOWED_NAMES | {"priority_map.png"}
+        assert all(p.parent.name in folders for p in files)  # nothing in a sub-folder
+        assert {"report.md", "ranking.csv", "choices.json", "priority_map.png"} == {
+            p.name for p in files
+        }
+
+
+def test_nothing_forbidden_reaches_a_packet(tmp_path, batch):
+    dest, _key, _ = build(tmp_path, batch)
+
+    text = everything_in(dest)
+    for marker in LEAKS:
+        assert marker not in text, marker
+    names = {p.name for p in dest.rglob("*")}
+    for forbidden in (*(n for n in FORBIDDEN if "/" not in n), "batch_run.json", "batch_spec.json",
+                      "batch_log.jsonl"):
+        assert forbidden not in names, forbidden
+    assert not list(dest.rglob("manifest-*"))
+    assert not list(dest.rglob("sweep.csv"))
+
+
+def test_a_stray_file_in_a_run_is_not_copied(tmp_path):
+    out = tmp_path / "runs"
+    run = make_run(out, "flood-made-up", ORCHID)
+    (run / "notes.txt").write_text("LEAK-STRAY")
+    (run / "new_output_of_a_later_version.csv").write_text("LEAK-STRAY,1\n")
+
+    dest, _key, _ = build(tmp_path, out)
+
+    assert "LEAK-STRAY" not in everything_in(dest)
+
+
+def test_a_link_out_of_the_run_is_not_followed(tmp_path):
+    out = tmp_path / "runs"
+    run = make_run(out, "flood-made-up", ORCHID)
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(PNG_HEAD + b"LEAK-OUTSIDE")
+    (run / "linked.png").symlink_to(outside)
+
+    dest, _key, _ = build(tmp_path, out)
+
+    assert "LEAK-OUTSIDE" not in everything_in(dest)
+    assert "linked.png" not in everything_in(dest)
+
+
+# -- the report ------------------------------------------------------------------------------
+
+
+def test_the_report_is_cut_at_the_review_and_loses_what_the_agent_did(tmp_path, batch):
+    dest, _key, _ = build(tmp_path, batch)
+
+    for files in packet_files(dest).values():
+        report = next(p for p in files if p.name == "report.md").read_text()
+        assert "## Reliability review" not in report
+        assert "LEAK-REVIEW-SECTION" not in report
+        assert "## What the agent did" not in report
+        assert "LEAK-AGENT-ACCOUNT" not in report
+        assert "## What the answer is" in report
+        assert "Unit a comes first" in report
+        assert "## How stable the answer is" in report  # after the dropped section, kept
+        assert report.endswith("\n") and not report.endswith("\n\n")
+
+
+def test_the_report_is_cut_by_the_function_the_verifier_uses(tmp_path):
+    from beacon.verify.run_copy import report_for_reading
+
+    out = tmp_path / "runs"
+    run = make_run(out, "flood-made-up", ORCHID)
+    dest, _key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    assert (folder / "report.md").read_text() == report_for_reading(
+        (run / "report.md").read_text()
+    )
+
+
+# -- the choices -----------------------------------------------------------------------------
+
+
+def test_choices_hold_the_named_fields_and_a_question_when_there_is_one(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID)
+    dest, _key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    choices = json.loads((folder / "choices.json").read_text())
+
+    assert choices == [
+        {
+            "name": "weighting", "kind": "value", "taken": 0.5, "alternatives": [0.2, 0.8],
+            "question": "How much should need count?",
+        },
+        {"name": "join", "kind": "technical", "taken": "centroid",
+         "alternatives": ["overlap", "nearest"]},
+    ]
+    text = (folder / "choices.json").read_text()
+    for withheld in ("rationale", "settled_by", "said", "stage", "LEAK-"):
+        assert withheld not in text
+
+
+def test_a_blank_question_is_left_out(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID, question="   ")
+    dest, _key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    first = json.loads((folder / "choices.json").read_text())[0]
+
+    assert "question" not in first
+
+
+def test_a_run_with_no_manifest_still_gets_a_packet_without_choices(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID, manifest=False)
+    dest, key, summary = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    entry = json.loads(key.read_text())["packets"][folder.name]
+
+    assert summary["built"] == 1
+    assert not (folder / "choices.json").exists()
+    assert entry["warnings"] and "manifest" in entry["warnings"][0]
+
+
+# -- the maps --------------------------------------------------------------------------------
+
+
+def test_maps_are_copied_when_the_run_has_them(tmp_path):
+    out = tmp_path / "runs"
+    names = ("priority_map.png", "selection_frequency_map.png", "alternatives_weighting.png")
+    make_run(out, "flood-made-up", ORCHID, maps=names)
+    dest, _key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+
+    assert {p.name for p in folder.glob("*.png")} == set(names)
+    for name in names:
+        assert (folder / name).read_bytes() == PNG_HEAD + name.encode()
+
+
+def test_no_maps_are_made_up_when_the_run_has_none(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID, maps=())
+    dest, _key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+
+    assert not list(folder.glob("*.png"))
+    assert {p.name for p in folder.iterdir()} == {"report.md", "ranking.csv", "choices.json"}
+
+
+def test_a_figure_in_the_workspace_is_not_a_map_of_the_run(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID, maps=())
+    dest, _key, _ = build(tmp_path, out)
+
+    assert "agent_figure.png" not in everything_in(dest)
+    assert "LEAK-WORKSPACE-MAP" not in everything_in(dest)
+
+
+def test_a_map_that_holds_the_model_name_is_left_out_and_listed(tmp_path):
+    out = tmp_path / "runs"
+    run = make_run(out, "flood-made-up", ORCHID, maps=("priority_map.png",))
+    (run / "titled.png").write_bytes(PNG_HEAD + b"tEXtTitle\x00map by orchid-7 for the report")
+    (run / "orchid-7_map.png").write_bytes(PNG_HEAD + b"plain")
+    dest, key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    entry = json.loads(key.read_text())["packets"][folder.name]
+
+    assert {p.name for p in folder.glob("*.png")} == {"priority_map.png"}
+    assert sorted(entry["maps_left_out"]) == ["orchid-7_map.png", "titled.png"]
+
+
+# -- the ranking or the answer ---------------------------------------------------------------
+
+
+def test_a_ranking_run_gets_its_ranking_and_not_its_answer_file(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID, kind="ranking")
+    dest, _key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+
+    assert (folder / "ranking.csv").read_text() == "unit,score\na,0.9\nb,0.5\nc,0.1\n"
+    assert not (folder / "answer.json").exists()
+
+
+def test_a_number_run_gets_its_answer_and_not_its_one_row_ranking(tmp_path):
+    out = tmp_path / "runs"
+    make_run(
+        out, "flood-made-up", ORCHID, kind="number", ranking="unit,score\n(the answer),7\n",
+        answer={"kind": "number", "what": "made-up hospitals", "value": 7, "headline": "seven"},
+    )
+    dest, _key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+
+    assert json.loads((folder / "answer.json").read_text())["value"] == 7
+    assert not (folder / "ranking.csv").exists()
+
+
+def test_a_run_with_only_an_answer_file_uses_it(tmp_path):
+    out = tmp_path / "runs"
+    run = make_run(out, "flood-made-up", ORCHID)
+    (run / "ranking.csv").unlink()
+    dest, _key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+
+    assert (folder / "answer.json").exists()
+    assert not (folder / "ranking.csv").exists()
+
+
+# -- the index and the key -------------------------------------------------------------------
+
+
+def test_the_index_names_a_packet_a_request_and_a_domain_and_nothing_else(tmp_path, batch):
+    dest, _key, _ = build(tmp_path, batch)
+
+    raw = (dest / "packets.json").read_text()
+    index = json.loads(raw)
+
+    assert len(index) == 8
+    for entry in index:
+        assert set(entry) == {"packet_id", "request_id", "domain"}
+    assert {(e["request_id"], e["domain"]) for e in index} == {
+        ("flood-made-up", "flood"), ("heat-made-up", "heat"),
+    }
+    for hidden in ("orchid", "pine", "anthropic", "gateway", "rep1", "rep2", "replicate", "model"):
+        assert hidden not in raw
+
+
+def test_the_key_holds_the_model_and_replicate_of_every_packet(tmp_path, batch):
+    dest, key, _ = build(tmp_path, batch)
+
+    keyed = json.loads(key.read_text())["packets"]
+    index = json.loads((dest / "packets.json").read_text())
+
+    assert set(keyed) == {e["packet_id"] for e in index}
+    assert {
+        (v["request_id"], v["model"], v["replicate"]) for v in keyed.values()
+    } == {(r["id"], m, n) for r in REQUESTS for m in MODELS for n in (1, 2)}
+    for packet_id, value in keyed.items():
+        run = Path(value["run"])
+        assert run.is_dir() and run.name == f"rep{value['replicate']}"
+        assert run.parent.name == packets.safe_name(value["model"])
+        assert value["model_dir"] == run.parent.name
+        assert next(e for e in index if e["packet_id"] == packet_id)["request_id"] == (
+            value["request_id"]
+        )
+
+
+def test_the_key_lives_outside_the_packets_and_inside_is_refused(tmp_path, batch):
+    dest, key, _ = build(tmp_path, batch)
+    assert dest.resolve() not in key.resolve().parents
+    assert not any(p.name == key.name for p in dest.rglob("*"))
+
+    for name, inside in (
+        ("a", tmp_path / "a" / "packets" / "key.json"),
+        ("b", tmp_path / "b" / "packets" / "deeper" / "key.json"),
+        ("c", tmp_path / "c" / "packets" / "packets.json"),
+        ("d", tmp_path / "d" / "packets"),
+    ):
+        refused_dest = tmp_path / name / "packets"
+        with pytest.raises(ValueError, match="inside the packets directory"):
+            packets.build_packets(batch, REQUESTS, refused_dest, inside)
+        assert not refused_dest.exists()
+        assert not inside.exists()
+
+
+def test_a_key_that_climbs_back_into_the_packets_is_refused(tmp_path, batch):
+    dest = tmp_path / "p" / "packets"
+    sneaky = tmp_path / "p" / "keys" / ".." / "packets" / "key.json"
+
+    with pytest.raises(ValueError, match="inside the packets directory"):
+        packets.build_packets(batch, REQUESTS, dest, sneaky)
+
+    assert not dest.exists()
+
+
+def test_an_existing_key_is_never_overwritten(tmp_path, batch):
+    dest, key, _ = build(tmp_path, batch)
+    before = key.read_text()
+
+    with pytest.raises(ValueError, match="already exists"):
+        packets.build_packets(batch, REQUESTS, tmp_path / "again", key)
+
+    assert key.read_text() == before
+    assert not (tmp_path / "again").exists()
+
+
+def test_a_packets_directory_that_already_holds_files_is_refused(tmp_path, batch):
+    dest = tmp_path / "packets"
+    dest.mkdir()
+    (dest / "old.txt").write_text("an earlier build")
+
+    with pytest.raises(ValueError, match="not an empty directory"):
+        packets.build_packets(batch, REQUESTS, dest, tmp_path / "keys" / "key.json")
+
+    assert not (tmp_path / "keys").exists()
+
+
+def test_an_empty_packets_directory_is_fine(tmp_path, batch):
+    (tmp_path / "packets").mkdir()
+
+    summary = packets.build_packets(
+        batch, REQUESTS, tmp_path / "packets", tmp_path / "keys" / "key.json"
+    )
+
+    assert summary["built"] == 8
+
+
+# -- the ids and the order -------------------------------------------------------------------
+
+
+def test_packet_ids_are_random_hex_and_folders_are_named_by_them_alone(tmp_path, batch):
+    dest, key, _ = build(tmp_path, batch)
+
+    index = json.loads((dest / "packets.json").read_text())
+    ids = [e["packet_id"] for e in index]
+
+    assert len(set(ids)) == len(ids) == 8
+    assert sorted(p.name for p in dest.iterdir() if p.is_dir()) == sorted(ids)
+    for packet_id in ids:
+        assert re.fullmatch(r"[0-9a-f]{16}", packet_id)
+        for word in ("orchid", "pine", "flood", "heat", "anthropic", "gateway", "rep"):
+            assert word not in packet_id
+
+
+def test_two_builds_of_the_same_runs_give_different_ids_even_with_the_same_seed(tmp_path, batch):
+    first_dest, _, _ = build(tmp_path, batch, "one", seed=5)
+    second_dest, _, _ = build(tmp_path, batch, "two", seed=5)
+
+    first = {e["packet_id"] for e in json.loads((first_dest / "packets.json").read_text())}
+    second = {e["packet_id"] for e in json.loads((second_dest / "packets.json").read_text())}
+
+    assert first.isdisjoint(second)
+
+
+def test_the_seed_fixes_the_order_of_the_runs_and_a_new_seed_changes_it(tmp_path, batch):
+    def order(name: str, seed: int | None) -> list[tuple[str, str, int]]:
+        dest, key, _ = build(tmp_path, batch, name, seed=seed)
+        keyed = json.loads(key.read_text())["packets"]
+        return [
+            (keyed[e["packet_id"]]["request_id"], keyed[e["packet_id"]]["model"],
+             keyed[e["packet_id"]]["replicate"])
+            for e in json.loads((dest / "packets.json").read_text())
+        ]
+
+    assert order("a", 3) == order("b", 3)
+    assert order("c", 3) != order("d", 4)
+
+
+def test_the_index_is_not_sorted_by_model(tmp_path, batch):
+    models_by_seed = []
+    for seed in range(6):
+        dest, key, _ = build(tmp_path, batch, f"s{seed}", seed=seed)
+        keyed = json.loads(key.read_text())["packets"]
+        models = [keyed[e["packet_id"]]["model"] for e in json.loads(
+            (dest / "packets.json").read_text())]
+        models_by_seed.append(models)
+
+    assert all(sorted(models) != models for models in models_by_seed)
+    assert all(sorted(models, reverse=True) != models for models in models_by_seed)
+
+
+def test_without_a_seed_the_order_is_still_shuffled_and_the_seed_is_recorded_as_none(
+    tmp_path, batch
+):
+    _dest, key, _ = build(tmp_path, batch)
+
+    assert json.loads(key.read_text())["seed"] is None
+
+
+# -- the model's name ------------------------------------------------------------------------
+
+
+MENTIONS = (
+    "It was written by orchid-7 on a made-up day.\n"
+    "Orchid 7 chose the centroid join.\n"
+    "Run folder anthropic_orchid-7/rep1 and route anthropic:orchid-7.\n"
+    "An unrelated orchard row, and orchid-70, are not the model.\n"
+)
+
+
+def test_the_model_name_is_replaced_wherever_it_turns_up_and_counted(tmp_path):
+    out = tmp_path / "runs"
+    make_run(
+        out, "flood-made-up", ORCHID, report=_report(MENTIONS),
+        ranking="unit,score\nzone-orchid-7,0.9\nb,0.5\n",
+        question="Should orchid-7 weight need more than loss?",
+    )
+    dest, key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    entry = json.loads(key.read_text())["packets"][folder.name]
+    report = (folder / "report.md").read_text()
+
+    assert "orchid-7" not in everything_in(dest).replace("orchid-70", "")
+    assert "Orchid 7" not in report and "anthropic" not in report
+    assert "It was written by [model] on a made-up day." in report
+    assert "Run folder [model]/rep1 and route [model]." in report
+    assert "An unrelated orchard row, and orchid-70, are not the model." in report
+    assert "zone-[model]" in (folder / "ranking.csv").read_text()
+    assert "Should [model] weight need more than loss?" in (
+        folder / "choices.json"
+    ).read_text()
+    assert entry["redactions"] == {"report.md": 4, "ranking.csv": 1, "choices.json": 1}
+    assert entry["redactions_total"] == 6
+
+
+def test_a_run_whose_text_never_names_the_model_counts_none(tmp_path, batch):
+    _dest, key, _ = build(tmp_path, batch)
+
+    for entry in json.loads(key.read_text())["packets"].values():
+        assert entry["redactions_total"] == 0
+        assert set(entry["redactions"].values()) == {0}
+
+
+def test_the_model_name_is_replaced_inside_the_answer_file_and_it_stays_valid_json(tmp_path):
+    out = tmp_path / "runs"
+    make_run(
+        out, "flood-made-up", PINE, kind="number",
+        answer={
+            "kind": "number", "value": 7, "headline": "pine-small-2 counts seven",
+            "sections": [{"heading": "By gateway:pine-small-2", "body": "seven"}],
+        },
+    )
+    dest, key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    answer = json.loads((folder / "answer.json").read_text())
+
+    assert answer["headline"] == "[model] counts seven"
+    assert answer["sections"][0]["heading"] == "By [model]"
+    assert answer["value"] == 7
+    assert json.loads(key.read_text())["packets"][folder.name]["redactions"]["answer.json"] == 2
+
+
+def test_the_name_is_found_when_only_the_folder_is_known(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID, report=_report(MENTIONS), spec=False)
+    dest, key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    entry = json.loads(key.read_text())["packets"][folder.name]
+    report = (folder / "report.md").read_text()
+
+    assert entry["model"] == "anthropic_orchid-7"
+    assert "[model]" in report and "Orchid 7" not in report
+    assert entry["redactions"]["report.md"] == 4
+
+
+def test_a_model_name_of_one_run_is_not_taken_out_of_another_runs_text(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", PINE, report=_report("Written by orchid-7, it says.\n"))
+    dest, key, _ = build(tmp_path, out)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+
+    assert "orchid-7" in (folder / "report.md").read_text()
+    assert json.loads(key.read_text())["packets"][folder.name]["redactions_total"] == 0
+
+
+def test_names_are_searched_for_in_any_case_with_any_short_separator():
+    pattern = packets.model_pattern("gateway:Pine-Small-2", "gateway_Pine-Small-2")
+
+    for text in ("pine-small-2", "PINE SMALL 2", "pine_small_2", "gateway:pine-small-2",
+                 "gateway/Pine Small 2", "pinesmall2"):
+        assert packets.redact_text(f"by {text}.", pattern) == ("by [model].", 1), text
+    for text in ("pine-small-23", "spine-small-2", "pine", "pine-small"):
+        assert packets.redact_text(f"by {text}.", pattern)[1] == 0, text
+
+
+def test_a_name_too_short_to_search_for_redacts_nothing():
+    assert packets.model_pattern("o1", "o1") is None
+    assert packets.redact_text("o1 and o1", None) == ("o1 and o1", 0)
+
+    # With a route, the short id alone is still left alone but the whole name is found.
+    pattern = packets.model_pattern("gateway:o1", "gateway_o1")
+    assert packets.redact_text("o1 and gateway:o1", pattern) == ("o1 and [model]", 1)
+
+
+# -- runs that were not delivered ------------------------------------------------------------
+
+
+def test_only_delivered_runs_get_a_packet_and_the_rest_are_listed_with_a_reason(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID, 1)  # delivered
+    make_run(out, "flood-made-up", ORCHID, 2, status="failed")  # outputs left behind
+    make_run(out, "flood-made-up", PINE, 1, status="stopped")
+    make_run(out, "flood-made-up", PINE, 2, status="ok", outputs=False)  # ok, nothing written
+    make_run(out, "heat-made-up", ORCHID, 1, status=None)  # no batch_run.json, outputs there
+    make_run(out, "heat-made-up", ORCHID, 2, status=None, outputs=False)  # never got going
+    (out / "heat-made-up" / "gateway_pine-small-2").mkdir()  # no replicate folders at all
+    (out / "heat-made-up" / "gateway_pine-small-2" / "scratch").mkdir()
+    dest, key, summary = build(tmp_path, out)
+
+    keyed = json.loads(key.read_text())
+    delivered = {(v["request_id"], v["model"], v["replicate"]) for v in keyed["packets"].values()}
+    skipped = {(s["request_id"], s["model"], s["replicate"]): s["reason"]
+               for s in keyed["skipped"]}
+
+    assert summary["built"] == 2 == len(packet_files(dest))
+    assert delivered == {("flood-made-up", ORCHID, 1), ("heat-made-up", ORCHID, 1)}
+    assert skipped.keys() == {
+        ("flood-made-up", ORCHID, 2), ("flood-made-up", PINE, 1), ("flood-made-up", PINE, 2),
+        ("heat-made-up", ORCHID, 2),
+    }
+    assert "failed" in skipped[("flood-made-up", ORCHID, 2)]
+    assert "stopped" in skipped[("flood-made-up", PINE, 1)]
+    assert "report.md" in skipped[("flood-made-up", PINE, 2)]
+    assert "report.md" in skipped[("heat-made-up", ORCHID, 2)]
+    assert summary["skipped"] == keyed["skipped"]
+    for marker in LEAKS:  # a skipped run's files do not leak either
+        assert marker not in everything_in(dest)
+
+
+def test_a_request_with_no_folder_is_listed_as_skipped(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID)
+    _dest, key, _ = build(tmp_path, out)
+
+    skipped = json.loads(key.read_text())["skipped"]
+
+    assert skipped == [{"request_id": "heat-made-up", "reason": "no runs for this request"}]
+
+
+def test_nothing_is_written_when_no_run_was_delivered(tmp_path):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID, status="failed")
+    dest, key, summary = build(tmp_path, out)
+
+    assert summary["built"] == 0 and len(summary["skipped"]) == 2
+    assert not dest.exists() and not key.exists()
+
+
+# -- a run the batch runner really wrote -----------------------------------------------------
+
+
+def test_packets_from_a_run_written_by_the_batch_runner(tmp_path, monkeypatch):
+    from tests import test_run_batch as runner
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-made-up-key-0001")
+    out = tmp_path / "runs"
+    runner.batch.run_batch(
+        [runner.REQUEST], ["anthropic:claude-test"], out=out, max_steps=8, top_k=2,
+        measure_noise_floor=False, execute=runner._in_process([]), say=lambda _line: None,
+    )
+    (run,) = out.glob("*/*/rep1")
+    source = (run / "report.md").read_text()
+    assert "## What the agent did" in source and "## Reliability review" in source
+    assert "anthropic:claude-test" in (run / "transcript.jsonl").read_text()
+
+    dest = tmp_path / "packets"
+    key = tmp_path / "key.json"
+    summary = packets.build_packets(out, [runner.REQUEST], dest, key)
+
+    (folder,) = [p for p in dest.iterdir() if p.is_dir()]
+    report = (folder / "report.md").read_text()
+    text = everything_in(dest)
+    assert summary["built"] == 1
+    assert {p.name for p in folder.iterdir()} == {"report.md", "ranking.csv", "choices.json"}
+    assert "## What the agent did" not in report and "## Reliability review" not in report
+    assert "HOLD FOR EXPERT REVIEW" not in text
+    assert "claude-test" not in text and "anthropic" not in text
+    assert json.loads(key.read_text())["packets"][folder.name]["model"].endswith("claude-test")
+    assert [c["name"] for c in json.loads((folder / "choices.json").read_text())] == [
+        "weighting"
+    ]
+
+
+# -- the command line ------------------------------------------------------------------------
+
+
+def _arguments(tmp_path: Path, out: Path, *extra: str) -> list[str]:
+    requests = tmp_path / "requests.json"
+    requests.write_text(json.dumps(REQUESTS))
+    return [
+        str(out), "--requests", str(requests), "--dest", str(tmp_path / "cli" / "packets"),
+        "--key", str(tmp_path / "cli" / "keys" / "packet_key.json"), *extra,
+    ]
+
+
+def test_the_command_line_builds_the_packets_and_says_nothing_that_links_an_id_to_a_model(
+    tmp_path, batch, capsys
+):
+    code = packets.main(_arguments(tmp_path, batch, "--seed", "3"))
+    said = capsys.readouterr().out
+
+    ids = [e["packet_id"] for e in json.loads(
+        (tmp_path / "cli" / "packets" / "packets.json").read_text())]
+    keyed = json.loads((tmp_path / "cli" / "keys" / "packet_key.json").read_text())
+
+    assert code == 0
+    assert "8 packet(s)" in said and "0 run(s) skipped" in said
+    assert len(ids) == 8 and keyed["seed"] == 3
+    assert not any(packet_id in said for packet_id in ids)
+    assert "orchid" not in said and "pine" not in said
+
+
+def test_the_command_line_refuses_a_key_inside_the_packets(tmp_path, batch, capsys):
+    arguments = _arguments(tmp_path, batch)
+    arguments[arguments.index("--key") + 1] = str(tmp_path / "cli" / "packets" / "key.json")
+
+    code = packets.main(arguments)
+
+    assert code == 2
+    assert "packets not built" in capsys.readouterr().out
+    assert not (tmp_path / "cli" / "packets").exists()
+
+
+def test_the_command_line_refuses_a_bad_requests_file(tmp_path, batch, capsys):
+    arguments = _arguments(tmp_path, batch)
+    Path(arguments[arguments.index("--requests") + 1]).write_text("[]")
+
+    assert packets.main(arguments) == 2
+    assert "packets not built" in capsys.readouterr().out
+
+
+def test_the_command_line_reports_skipped_runs_and_exits_nonzero_when_nothing_is_delivered(
+    tmp_path, capsys
+):
+    out = tmp_path / "runs"
+    make_run(out, "flood-made-up", ORCHID, status="failed")
+
+    code = packets.main(_arguments(tmp_path, out))
+    said = capsys.readouterr().out
+
+    assert code == 1
+    assert "batch_run.json says 'failed'" in said
+    assert "no run was delivered" in said
+    assert not (tmp_path / "cli").exists()
+
+
+def test_the_command_line_needs_its_arguments(tmp_path, batch):
+    with pytest.raises(SystemExit):
+        packets.main([str(batch), "--requests", str(tmp_path / "requests.json")])
