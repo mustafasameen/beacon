@@ -15,7 +15,10 @@ import re
 from pathlib import Path
 from typing import Any, ClassVar, Sequence
 
+import requests
+
 from beacon.errors import AcquisitionError
+from beacon.manifest import Manifest
 from beacon.sources.base import Payload, Source
 from beacon.sources.registry import register
 
@@ -40,6 +43,19 @@ def acs_margin_of(code: str) -> str | None:
     if match is None:
         return None
     return match["stem"] + ("PM" if match["suffix"] == "PE" else "M")
+
+
+def _unknown_variables(error: str | None) -> list[str] | None:
+    """The variables an error says the API does not know, or ``None`` if it says no such thing.
+
+    The API answers an unknown variable with HTTP 400 and a body such as
+    ``error: unknown variable 'B01003_001M'``. The list is empty when the error says a variable
+    is unknown without naming it.
+    """
+    if not error or "unknown variable" not in error.lower():
+        return None
+    named = re.findall(r"unknown variable\W+([A-Za-z][A-Za-z0-9_]*)", error, flags=re.IGNORECASE)
+    return [code.upper() for code in named]
 
 
 def with_margins(variables: Sequence[str]) -> list[str]:
@@ -77,7 +93,9 @@ class AmericanCommunitySurvey(Source):
     to ``for=tract:*``; there is no path in this class for county- or state-level aggregates.
     Each estimate is requested with its margin of error, because the noise floor resamples an
     estimate within its margin and an estimate staged without one cannot be resampled; a margin
-    the API does not return is recorded as missing, never as zero.
+    the API does not return is recorded as missing, never as zero. When the API answers that one
+    of those margins is an unknown variable, :meth:`fetch` asks again once with the estimates
+    alone, and every margin is then recorded as missing.
 
     The response body is the ACS API's usual array-of-arrays: a header row of variable and
     geography codes followed by one row per tract with no field names attached. ``parse`` zips
@@ -136,6 +154,12 @@ class AmericanCommunitySurvey(Source):
             "Each estimate's margin of error (B01003_001M for B01003_001E) is requested with "
             "it, without being asked for; a margin the API does not return is left missing."
         ),
+        "margins": (
+            "Whether to request each estimate's margin of error with it. Defaults to true. "
+            "If the API does not know one of those margins the request is made again once "
+            "without them, and the margins are left missing. Without margins the noise floor "
+            "cannot resample the estimates."
+        ),
     }
 
     #: Harris County, TX, in this source's own keyword arguments rather than a WHERE clause --
@@ -167,7 +191,9 @@ class AmericanCommunitySurvey(Source):
         county = params.get("county")
         year = params.get("year", DEFAULT_YEAR)
         dataset = params.get("dataset", DEFAULT_DATASET)
-        variables = with_margins(params.get("variables", DEFAULT_VARIABLES))
+        variables = list(params.get("variables", DEFAULT_VARIABLES))
+        if params.get("margins", True):
+            variables = with_margins(variables)
 
         url = f"https://api.census.gov/data/{year}/{dataset}"
         geo_filter = f"state:{state}+county:{county}" if county else f"state:{state}"
@@ -178,6 +204,54 @@ class AmericanCommunitySurvey(Source):
             "key": self._api_key,
         }
         return url, query
+
+    def _worth_retrying(self, exc: BaseException) -> bool:
+        """An HTTP 400 that names an unknown variable is not asked again unchanged.
+
+        The same request is refused the same way every time. :meth:`fetch` changes it instead.
+        """
+        refused = isinstance(exc, requests.HTTPError) and _unknown_variables(str(exc)) is not None
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        return not (refused and status == 400)
+
+    def fetch(self, manifest: Manifest, **params: Any) -> Payload | None:
+        """Fetch, asking again once without margins if the API does not know one it was sent.
+
+        A table or a vintage may not publish the margin of an estimate it publishes. The API
+        then answers the whole request with HTTP 400 naming the margin, and the estimates would
+        be lost with it. The request is made once more with the estimates alone, and
+        :meth:`parse` records every margin as missing. The failed attempt stays in the manifest,
+        marked recovered, because the estimates it was after did arrive. A 400 that names a
+        variable the caller asked for, or any other failure, is not retried this way.
+        """
+        first = len(manifest.fetches)
+        payload = super().fetch(manifest, **params)
+        if payload is not None:
+            return payload
+        failed = next(
+            (f for f in reversed(manifest.fetches[first:]) if f.source == self.name and not f.ok),
+            None,
+        )
+        unknown = _unknown_variables(failed.error) if failed is not None else None
+        if failed is None or failed.http_status != 400 or unknown is None:
+            return None
+        sent = self.build_request(**params)[1]["get"].split(",")
+        bare = self.build_request(**{**params, "margins": False})[1]["get"].split(",")
+        added = {code.upper() for code in sent} - {code.upper() for code in bare}
+        if not added or (unknown and not added & set(unknown)):
+            return None
+        manifest.note(
+            f"{self.name}: the API does not know {', '.join(unknown) or 'a margin of error'}; "
+            "asking again with the estimates alone"
+        )
+        retried = super().fetch(manifest, **{**params, "margins": False})
+        if retried is not None:
+            failed.recovered = True
+            manifest.note(
+                f"{self.name} arrived without margins of error: the first request is marked "
+                "recovered and stays in the record, and every margin is missing"
+            )
+        return retried
 
     def parse(self, body: Any, **params: Any) -> Payload:
         if not isinstance(body, list) or len(body) < 1:

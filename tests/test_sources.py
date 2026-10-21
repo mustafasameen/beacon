@@ -330,7 +330,7 @@ def test_describe_source_reports_real_parameters_for_the_five_fixed_sources() ->
     tool = make_describe_source_tool()
 
     expected_keys = {
-        "census_acs": {"state", "county", "year", "dataset", "variables"},
+        "census_acs": {"state", "county", "year", "dataset", "variables", "margins"},
         "usgs_3dep_elevation": {"lon", "lat", "units"},
         "usgs_3dep_elevation_raster": {
             "bbox",

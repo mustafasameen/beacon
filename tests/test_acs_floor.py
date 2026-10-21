@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
 from beacon.agent import orchestrate
 from beacon.agent.orchestrate import measure_run_floor
@@ -24,6 +25,7 @@ from beacon.measure.noise_floor import (
     perturb_estimates,
     usable_margin_count,
 )
+from beacon.sources import base
 from beacon.sources.census_acs import MAX_VARIABLES, AmericanCommunitySurvey, with_margins
 from tests.test_noise_floor import _svi_layer, _zeroed
 
@@ -76,6 +78,111 @@ def test_a_margin_the_api_does_not_return_is_missing_never_zero(acs):
     assert [r["B91234_001M"] for r in records] == ["35", "0"], "published margins kept as sent"
     assert [r["B91234_002M"] for r in records] == [None, "12"], "a null margin stays missing"
     assert [r["B91234_003M"] for r in records] == [None, None], "an absent margin is missing"
+
+
+# -- a margin the API does not know: ask again with the estimates alone ---------------------
+
+
+def _response(status: int, body: object) -> requests.Response:
+    """A response built as requests builds one, so raise_for_status behaves as it does live."""
+    response = requests.Response()
+    response.status_code = status
+    response.url = "https://api.census.gov/data/2022/acs/acs5?get=made-up"
+    response.encoding = "utf-8"
+    response._content = (body if isinstance(body, str) else json.dumps(body)).encode()
+    return response
+
+
+def _fake_api(monkeypatch, answers: list[requests.Response]) -> list[dict]:
+    """Serve the answers in order and return the query of every request made."""
+    queries: list[dict] = []
+
+    def fake_get(url, params=None, timeout=None, headers=None):
+        queries.append(dict(params))
+        return answers[min(len(queries), len(answers)) - 1]
+
+    monkeypatch.setattr(base.requests, "get", fake_get)
+    return queries
+
+
+_UNKNOWN_MARGIN = "error: unknown variable 'B91234_001M'"
+_ESTIMATES_ONLY = [
+    ["NAME", "B91234_001E", "state", "county", "tract"],
+    ["Made-up tract 1", "120", "99", "001", "000100"],
+    ["Made-up tract 2", "90", "99", "001", "000200"],
+]
+
+
+def test_margins_can_be_left_out_of_a_request(acs):
+    _url, query = acs.build_request(state="99", variables=["NAME", "B91234_001E"], margins=False)
+
+    assert query["get"] == "NAME,B91234_001E"
+    assert "margins" in acs.PARAMETERS
+
+
+def test_an_unknown_margin_is_retried_once_with_the_estimates_alone(acs, monkeypatch):
+    queries = _fake_api(
+        monkeypatch, [_response(400, _UNKNOWN_MARGIN), _response(200, _ESTIMATES_ONLY)]
+    )
+    monkeypatch.setattr(acs, "optional", False)
+    manifest = Manifest(run_id="t", prompt="t")
+
+    payload = acs.fetch(manifest, state="99", county="001", variables=["NAME", "B91234_001E"])
+
+    assert [q["get"] for q in queries] == ["NAME,B91234_001E,B91234_001M", "NAME,B91234_001E"]
+    assert payload is not None and payload.n_records == 2
+    assert [r["B91234_001E"] for r in payload.data] == ["120", "90"]
+    assert [r["B91234_001M"] for r in payload.data] == [None, None], "missing, never zero"
+    failed, arrived = manifest.fetches
+    assert (failed.ok, failed.http_status, failed.recovered) == (False, 400, True)
+    assert "unknown variable" in failed.error and arrived.ok
+    assert manifest.failures == [] and manifest.sources_complete
+    assert any("without margins" in note for note in manifest.notes)
+
+
+def test_an_unknown_estimate_is_not_retried_without_margins(acs, monkeypatch):
+    queries = _fake_api(monkeypatch, [_response(400, "error: unknown variable 'B99999_001E'")])
+    manifest = Manifest(run_id="t", prompt="t")
+
+    payload = acs.fetch(manifest, state="99", variables=["NAME", "B99999_001E"])
+
+    assert payload is None
+    assert len(queries) == 1, "the same request cannot succeed, and dropping margins would not help"
+    assert [(f.ok, f.recovered) for f in manifest.fetches] == [(False, False)]
+
+
+def test_a_request_that_asked_for_no_margins_is_not_retried(acs, monkeypatch):
+    queries = _fake_api(monkeypatch, [_response(400, _UNKNOWN_MARGIN)])
+
+    payload = acs.fetch(
+        Manifest(run_id="t", prompt="t"), state="99", variables=["NAME", "B91234_001E"],
+        margins=False,
+    )
+
+    assert payload is None and len(queries) == 1
+
+
+def test_another_failure_is_retried_as_before_and_never_without_margins(acs, monkeypatch):
+    queries = _fake_api(monkeypatch, [_response(503, "service unavailable")])
+    monkeypatch.setattr(acs, "max_attempts", 3)
+    monkeypatch.setattr(acs, "max_backoff", 0.0)
+    manifest = Manifest(run_id="t", prompt="t")
+
+    payload = acs.fetch(manifest, state="99", variables=["NAME", "B91234_001E"])
+
+    assert payload is None
+    assert [q["get"] for q in queries] == ["NAME,B91234_001E,B91234_001M"] * 3
+    assert [f.attempts for f in manifest.fetches] == [3]
+
+
+def test_an_http_failure_records_the_start_of_the_body(acs, monkeypatch):
+    _fake_api(monkeypatch, [_response(404, "no such dataset")])
+    monkeypatch.setattr(acs, "max_attempts", 1)
+    manifest = Manifest(run_id="t", prompt="t")
+
+    acs.fetch(manifest, state="99")
+
+    assert "404" in manifest.fetches[0].error and "no such dataset" in manifest.fetches[0].error
 
 
 # -- (b) resampling any layer that publishes estimates with margins --------------------------
