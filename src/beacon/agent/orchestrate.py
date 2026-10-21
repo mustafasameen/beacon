@@ -106,9 +106,16 @@ def _staged_layer_of(workspace: Workspace, source: str) -> Path | None:
     return None
 
 
-def _floor_not_measured(manifest: Manifest, reason: str) -> tuple[None, dict[str, Any], None, None]:
+def _floor_not_measured(
+    manifest: Manifest, reason: str, *, k: int, answer_kind: str
+) -> tuple[None, dict[str, Any], None, None]:
+    """The result of a floor that could not be measured, with the reason on the manifest.
+
+    The detail carries the ``k`` and the answer kind the floor was asked for, as a measured
+    detail does, so a reader of the saved floor knows what it was, or would have been, a floor of.
+    """
     manifest.note(f"noise floor not measured: {reason}")
-    return None, {"floor": None, "reason": reason}, None, None
+    return None, {"floor": None, "reason": reason, "k": k, "answer_kind": answer_kind}, None, None
 
 
 def _staged_layers_with_margins(workspace: Workspace) -> dict[str, tuple[Path, str]]:
@@ -171,20 +178,28 @@ def measure_run_floor(
     staged layers and the delivered result files are put back afterwards whatever happens.
     Returns ``(floor, detail, layer, resample)``, where ``layer`` is the SVI frame (``None`` when
     no SVI layer was staged) and ``resample(i)`` is draw ``i``'s top-k set, so later
-    measurements use the same draws. The detail names the layers perturbed. When the floor cannot
-    be measured, the floor, layer and resampler are ``None`` and the detail holds only the
-    reason, which also goes on the manifest: a run without a floor is still worth reporting, and
-    one that silently substituted a default is not. A run that staged no layer with margins has
-    nothing to resample, so its floor is not measured, since a floor of zero would let every
-    movement clear it.
+    measurements use the same draws. The detail names the layers perturbed, and always carries
+    ``k`` and ``answer_kind`` (``"number"`` or ``"ranking"``). When the floor cannot be measured,
+    the floor, layer and resampler are ``None`` and the detail holds only the reason and those
+    two keys; the reason also goes on the manifest: a run without a floor is still worth
+    reporting, and one that silently substituted a default is not. A run that staged no layer
+    with margins has nothing to resample, so its floor is not measured, since a floor of zero
+    would let every movement clear it.
     """
+    answer_kind = "number" if answer_is_number else "ranking"
     if answer_is_number:
         # The floor is a distance between delivered sets. A single number has none, and its
         # choices carry no movement for a floor to be compared with.
-        return _floor_not_measured(manifest, "the answer is a single number, not a set of units")
+        return _floor_not_measured(
+            manifest, "the answer is a single number, not a set of units", k=k,
+            answer_kind=answer_kind,
+        )
     staged = _staged_layers_with_margins(workspace)
     if not staged:
-        return _floor_not_measured(manifest, "no input this run staged publishes a margin of error")
+        return _floor_not_measured(
+            manifest, "no input this run staged publishes a margin of error", k=k,
+            answer_kind=answer_kind,
+        )
 
     svi_path = _staged_layer_of(workspace, SocialVulnerabilityIndex.name)
     svi_real = svi_path.resolve() if svi_path is not None else None
@@ -222,12 +237,14 @@ def measure_run_floor(
             )
     except Exception as exc:  # noqa: BLE001 -- absence is reportable, not fatal
         reason = f"the replays failed: {type(exc).__name__}: {exc}"[:300]
-        return _floor_not_measured(manifest, reason)
+        return _floor_not_measured(manifest, reason, k=k, answer_kind=answer_kind)
     finally:
         for name, (path, _fmt) in staged.items():
             path.write_bytes(originals[name])
         restore_results(workspace, state)
 
+    detail["k"] = k
+    detail["answer_kind"] = answer_kind
     tops = detail["draw_top_k"]
     manifest.note(
         f"noise floor: {detail['floor']:.3f} (standard error {detail['standard_error']:.4f}) over "

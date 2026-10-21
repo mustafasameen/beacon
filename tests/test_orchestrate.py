@@ -76,7 +76,11 @@ def test_a_run_that_staged_no_margins_has_no_floor_and_says_why(tmp_path):
     )
     assert floor is None and frame is None and resample is None
     assert detail == {
-        "floor": None, "reason": "no input this run staged publishes a margin of error"}
+        "floor": None,
+        "reason": "no input this run staged publishes a margin of error",
+        "k": 5,
+        "answer_kind": "ranking",
+    }
     assert any(n.startswith("noise floor not measured: no input") for n in manifest.notes)
 
 
@@ -94,6 +98,7 @@ def test_the_run_floor_replays_the_delivered_analysis_and_puts_everything_back(t
 
     assert floor is not None and floor > 0.0
     assert detail["standard_error"] > 0.0 and detail["draws"] == 30
+    assert detail["k"] == 5 and detail["answer_kind"] == "ranking"
     assert len(resample(0)) == 5 and list(frame["FIPS"]) == list(layer["FIPS"])
     assert {name: (tmp_path / name).read_bytes() for name in before} == before
 
@@ -113,6 +118,7 @@ def test_a_floor_that_cannot_reproduce_the_answer_is_absent_and_nothing_is_left_
 
     assert (floor, frame, resample) == (None, None, None)
     assert detail["floor"] is None and detail["reason"].startswith("the replays failed: ")
+    assert detail["k"] == 5 and detail["answer_kind"] == "ranking"
     assert any("noise floor not measured" in n for n in manifest.notes)
     assert (tmp_path / "svi.parquet").read_bytes() == before
 
@@ -138,7 +144,8 @@ def test_a_single_number_answer_has_no_set_distance_floor(tmp_path):
                                k=5, draws=20, answer_is_number=True)
 
     reason = "the answer is a single number, not a set of units"
-    assert result == (None, {"floor": None, "reason": reason}, None, None)
+    expected = {"floor": None, "reason": reason, "k": 5, "answer_kind": "number"}
+    assert result == (None, expected, None, None)
     assert any("single number" in n for n in manifest.notes)
 
 
