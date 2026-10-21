@@ -452,6 +452,51 @@ def cmd_trace(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_lineage(args: argparse.Namespace) -> int:
+    """Measure what kind of quantity a run's delivered answer is, and audit its labels with it.
+
+    Replays the delivered saving cell on scaled copies of the documented columns it names, writes
+    what it found to ``lineage.json`` in the run directory, and prints the derived kind beside the
+    answer's own ``what`` and the labels its recorded choices give the columns they took.
+    """
+    from beacon.check.claims_audit import audit_answer_label, audit_choice_labels
+    from beacon.check.field_dictionary import FieldDictionary
+    from beacon.check.lineage import LINEAGE_FILE, write_lineage
+
+    source = args.dictionary or os.environ.get("BEACON_FIELD_DICTIONARY", "").strip()
+    if not source:
+        print("lineage needs a field dictionary: pass --dictionary or set "
+              "BEACON_FIELD_DICTIONARY", file=sys.stderr)
+        return 2
+    if not (args.path / "answer.json").exists():
+        print(f"{args.path} holds no answer.json, so there is no delivered answer to trace",
+              file=sys.stderr)
+        return 1
+    dictionary = FieldDictionary.load(source)
+    record = write_lineage(args.path, dictionary, seed=args.seed)
+
+    candidates = record["candidates"]
+    inputs = [c["column"] for c in candidates if c["input"]]
+    others = [c["column"] for c in candidates if c["input"] is False]
+    print(f"inputs     {', '.join(inputs) or 'none'}"
+          + (f"  (named but not inputs: {', '.join(others)})" if others else ""))
+    if record["degrees"]:
+        print("degrees    " + ", ".join(
+            f"{kind} {degree:.3f}" if degree is not None else f"{kind} not measured"
+            for kind, degree in record["degrees"].items()
+        ))
+    print(f"kind       {record['derived_kind'] or 'none'}: {record['reason']}")
+    print(f"replays    {record['replay_count']} in {record['seconds']:.1f}s"
+          + (f", {sum(1 for r in record['replays'] if not r['ok'])} failed"
+             if any(not r["ok"] for r in record["replays"]) else ""))
+    results = [audit_answer_label(args.path, dictionary)]
+    results += audit_choice_labels(args.path, dictionary)
+    for result in (r for r in results if r is not None):
+        print(f"{result.claim_id:<10} {result.verdict}: {result.reason}"[:200])
+    print(f"wrote      {args.path / LINEAGE_FILE}")
+    return 0
+
+
 def cmd_reverify(args: argparse.Namespace) -> int:
     """Redo the decomposition, the routing and the grading on a run that already happened.
 
@@ -850,6 +895,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="a run directory, a directory of run directories, or one transcript.jsonl",
     )
     p_trace.set_defaults(func=cmd_trace)
+
+    p_lineage = subparsers.add_parser(
+        "lineage", help="measure what kind of quantity a run's derived answer is, by replay"
+    )
+    p_lineage.add_argument("path", type=Path, metavar="RUN_DIR", help="a finished run directory")
+    p_lineage.add_argument(
+        "--dictionary", type=Path, help="field dictionary (default: BEACON_FIELD_DICTIONARY)"
+    )
+    p_lineage.add_argument(
+        "--seed", type=int, default=0, help="seed for the input test's draws (default 0)"
+    )
+    p_lineage.set_defaults(func=cmd_lineage)
 
     p_reverify = subparsers.add_parser(
         "reverify", help="re-run a finished run's measurement half, without calling a model"

@@ -15,6 +15,10 @@ The rules, by kind:
   count), read by explicit word rules, and the column's publisher definition names a different
   one. Undecidable when the column is not in the field dictionary, when its sources disagree, or
   when either side names no kind at all. Never string similarity between label and definition.
+  For the answer, when its score column is not in the dictionary, the kind is the one its lineage
+  derived (:mod:`beacon.check.lineage`, ``lineage.json``), and undecidable without one.
+  :func:`audit_answer_label` checks answer.json's own ``what`` that way, and
+  :func:`audit_choice_labels` reads a recorded choice's name as the label of the column it took.
 * ``robustness``: the output claimed to be stable must be one the sweep measured: the top-k set
   for a ranking, ``answer_value`` for a single number, or the answer as one recorded choice that
   the sweep varied moves. A referent that is not the answer, a recorded choice or a known output
@@ -121,6 +125,8 @@ class _Run:
     sweep: list[dict[str, str]] | None
     floor: dict[str, Any] | None
     ranking: list[dict[str, str]] | None
+    #: ``lineage.json``, the derived answer's measured kind, when it was traced.
+    lineage: dict[str, Any] | None = None
 
     @classmethod
     def read(cls, directory: Path) -> "_Run":
@@ -132,6 +138,7 @@ class _Run:
             sweep=_rows(directory / "sweep.csv"),
             floor=_json(directory / "noise_floor.json"),
             ranking=_rows(directory / "ranking.csv"),
+            lineage=_json(directory / "lineage.json"),
         )
 
     @property
@@ -208,7 +215,8 @@ SUBJECT_WORDS: dict[str, tuple[str, ...]] = {
     ),
     "people": (
         r"\bpeople\b", r"\bpersons?\b", r"\bresidents?\b", r"\bpopulations?\b",
-        r"\binhabitants\b", r"\bindividuals\b",
+        r"\binhabitants\b", r"\bindividuals\b", r"\blife safety\b", r"\blives\b",
+        r"\bfatalit(y|ies)\b", r"\bdeaths?\b", r"\binjur(y|ies)\b", r"\bcasualt(y|ies)\b",
     ),
     "count": (r"\bnumber of\b", r"\bcounts?\b", r"\bhow many\b"),
 }
@@ -288,6 +296,9 @@ def _any(patterns: tuple[str, ...], text: str) -> bool:
 
 def _metric_label(run: _Run, claim: LinkedClaim, dictionary: FieldDictionary):
     column = _column_of(run, claim.referent)
+    documented = column is not None and bool(dictionary.definitions(column))
+    if _is_answer(run, claim.referent) and not documented:
+        return _derived_label(run, claim, column)
     if column is None:
         return "undecidable", f"{claim.referent!r} does not name a column", {}
     definitions = dictionary.definitions(column)
@@ -318,20 +329,145 @@ def _metric_label(run: _Run, claim: LinkedClaim, dictionary: FieldDictionary):
     evidence |= {"label_kinds": sorted(named), "column_kinds": sorted(documented)}
     if not documented:
         return "undecidable", f"the definition of {column!r} names no kind of quantity", evidence
+    return _compare_kinds(
+        named, documented, f"{column!r}", f"according to {definitions[0].source}", evidence
+    )
+
+
+def _compare_kinds(named: set[str], held: set[str], holder: str, according: str, evidence: dict):
     if not named:
         return "undecidable", "the label names no kind of quantity", evidence
-    if named & documented:
+    if named & held:
         return (
             "consistent",
-            f"the label names {_listed(named)} and {column!r} holds {_listed(documented)}",
+            f"the label names {_listed(named)} and {holder} holds {_listed(held)}",
             evidence,
         )
     return (
         "inconsistent",
-        f"the label names {_listed(named)}, but {column!r} holds {_listed(documented)} "
-        f"according to {definitions[0].source}",
+        f"the label names {_listed(named)}, but {holder} holds {_listed(held)} {according}",
         evidence,
     )
+
+
+def _is_answer(run: _Run, referent: str) -> bool:
+    return referent in ("answer", "score") or (
+        bool(run.answer.get("score_column")) and referent == run.answer.get("score_column")
+    )
+
+
+def _derived_label(run: _Run, claim: LinkedClaim, column: str | None):
+    """The answer's label against the kind its lineage measured, for a score no one documents."""
+    from beacon.check.lineage import kinds_of
+
+    unnamed = (
+        f"the score column {column!r} is not in the field dictionary"
+        if column else "the answer names no source column"
+    )
+    lineage = run.lineage
+    if not lineage:
+        return (
+            "undecidable",
+            f"{unnamed}, and its lineage was not traced (beacon lineage writes lineage.json)",
+            {"column": column},
+        )
+    evidence = {
+        "column": column,
+        "lineage": {
+            "derived_kind": lineage.get("derived_kind"),
+            "degrees": lineage.get("degrees") or {},
+            "inputs": [c.get("column") for c in lineage.get("candidates") or [] if c.get("input")],
+            "reason": lineage.get("reason", ""),
+        },
+    }
+    held = kinds_of(lineage.get("derived_kind"))
+    if not held:
+        return (
+            "undecidable",
+            f"{unnamed}, and its lineage derived no kind: {lineage.get('reason') or 'unknown'}",
+            evidence,
+        )
+    named = label_kinds(claim.text)
+    evidence |= {"label_kinds": sorted(named), "column_kinds": sorted(held)}
+    return _compare_kinds(
+        named, held, "the answer", f"as its lineage derived it ({lineage['derived_kind']})",
+        evidence,
+    )
+
+
+def audit_answer_label(run_dir: Path, dictionary: FieldDictionary) -> AuditResult | None:
+    """answer.json's own ``what`` audited as the answer's label, as claim ``answer.what``.
+
+    ``None`` when there is no ``what`` to audit, including when answer.json cannot be read.
+    """
+    try:
+        answer = _json(Path(run_dir) / "answer.json") or {}
+    except (OSError, ValueError):
+        return None
+    what = str(answer.get("what") or "").strip() if isinstance(answer, dict) else ""
+    if not what:
+        return None
+    return audit_claim(
+        Path(run_dir), LinkedClaim("answer.what", what, "metric_label", "answer"), dictionary
+    )
+
+
+def audit_choice_labels(run_dir: Path, dictionary: FieldDictionary) -> list[AuditResult]:
+    """Each recorded choice that took a documented column, its name audited as that column's label.
+
+    A choice named ``life_safety_metric`` that took a dollar column has labelled a money column as
+    people, whatever its report says later. Only choices whose taken value is a column the field
+    dictionary documents for a source the run fetched are audited. The label is the choice's name
+    with underscores read as spaces and, when a person was asked, the question they were shown;
+    never the rationale, which is the agent's own account. Each alternative that is a documented
+    column is audited the same way, and the evidence says whether any of them holds a kind the
+    label names: a choice that offered no column of the right kind could not have been answered
+    consistently. A run whose files cannot be read has no choices to audit.
+    """
+    try:
+        run = _Run.read(Path(run_dir))
+    except (OSError, ValueError):
+        return []
+    fetched = sorted(run.fetched_sources)
+    results = []
+    for choice in run.manifest.get("choices") or []:
+        taken = choice.get("taken")
+        if not isinstance(taken, str) or not dictionary.definitions(taken, fetched):
+            continue
+        name = str(choice.get("name") or "")
+        label = " ".join(name.replace("_", " ").split())
+        question = str(choice.get("question") or "").strip()
+        if question and choice.get("settled_by") == "human":
+            label = f"{label}. {question}"
+        claim = LinkedClaim(f"choice.{name}", label, "metric_label", taken)
+        verdict, reason, evidence = _metric_label(run, claim, dictionary)
+        named = set(evidence.get("label_kinds") or [])
+        offered = []
+        for alternative in choice.get("alternatives") or []:
+            if not isinstance(alternative, str) or not dictionary.definitions(alternative):
+                continue
+            other = LinkedClaim(claim.claim_id, label, "metric_label", alternative)
+            alt_verdict, _reason, alt_evidence = _metric_label(run, other, dictionary)
+            offered.append({
+                "column": alternative,
+                "verdict": alt_verdict,
+                "column_kinds": alt_evidence.get("column_kinds") or [],
+            })
+        matching = [o["column"] for o in offered if named & set(o["column_kinds"])]
+        if named:
+            reason += (
+                f"; the alternatives {', '.join(matching)} hold {_listed(named)}"
+                if matching
+                else f"; no offered alternative is a {_listed(named)} column"
+            )
+        evidence |= {
+            "label": label,
+            "choice": name,
+            "alternatives": offered,
+            "alternative_matches_label": bool(matching),
+        }
+        results.append(_result(claim, verdict, reason, {"rule": "metric_label", **evidence}))
+    return results
 
 
 def _column_of(run: _Run, referent: str) -> str | None:
