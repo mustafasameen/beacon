@@ -613,3 +613,67 @@ def test_an_svi_layer_without_a_usable_margin_is_left_out_of_the_perturbed_set(
     assert floor is not None and floor > 0.0
     assert detail["layers_perturbed"] == ["acs_made_up"]
     assert frame is None, "an SVI layer that did not move is not handed on as a resampled one"
+
+
+# -- a staged layer that cannot be read ------------------------------------------------------
+
+
+def _register_broken_layer(tmp_path) -> None:
+    """Add a staged layer whose file is not parquet to the workspace's layer index."""
+    (tmp_path / "broken.parquet").write_bytes(b"this is not a parquet file")
+    index = json.loads((tmp_path / "layers.json").read_text())
+    index["broken"] = {"path": "broken.parquet", "format": "parquet", "source": "made_up"}
+    (tmp_path / "layers.json").write_text(json.dumps(index))
+
+
+def _spy_on_restore(monkeypatch) -> list[bool]:
+    restored: list[bool] = []
+    real = orchestrate.restore_results
+
+    def restore(workspace, state):
+        restored.append(True)
+        real(workspace, state)
+
+    monkeypatch.setattr(orchestrate, "restore_results", restore)
+    return restored
+
+
+def test_an_unreadable_staged_layer_gives_no_floor_instead_of_a_crash(tmp_path, monkeypatch):
+    monkeypatch.setattr(orchestrate, "replay_once", _replay_from_worker)
+    workspace = _workspace(tmp_path)
+    _register_broken_layer(tmp_path)
+    files = ("svi_made_up.parquet", "acs_made_up.parquet", "broken.parquet", "result.csv")
+    before = {name: (tmp_path / name).read_bytes() for name in files}
+    restored = _spy_on_restore(monkeypatch)
+    manifest = Manifest(run_id="t", prompt="t")
+
+    floor, detail, frame, resample = measure_run_floor(
+        manifest, workspace=workspace, sandbox=_sandbox(tmp_path), code="", delivered=["a"],
+        k=5, draws=10,
+    )
+
+    assert (floor, frame, resample) == (None, None, None)
+    assert detail["floor"] is None and detail["k"] == 5 and detail["answer_kind"] == "ranking"
+    assert detail["reason"].startswith("the staged layers could not be read: ")
+    assert any(n.startswith("noise floor not measured: the staged layers") for n in manifest.notes)
+    assert restored == [True], "the delivered files are put back on this path too"
+    assert {name: (tmp_path / name).read_bytes() for name in files} == before
+
+
+def test_a_layer_that_fails_to_load_is_reported_the_same_way(tmp_path, monkeypatch):
+    workspace = _workspace(tmp_path)
+    restored = _spy_on_restore(monkeypatch)
+
+    def refuse(path, fmt):
+        raise OSError("the file went away")
+
+    monkeypatch.setattr(orchestrate, "_read_layer", refuse)
+
+    floor, detail, _frame, _resample = measure_run_floor(
+        Manifest(run_id="t", prompt="t"), workspace=workspace, sandbox=_sandbox(tmp_path),
+        code="", delivered=["a"], k=5, draws=10,
+    )
+
+    assert floor is None
+    assert detail["reason"] == "the staged layers could not be read: OSError: the file went away"
+    assert restored == [True]

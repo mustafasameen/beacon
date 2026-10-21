@@ -162,6 +162,22 @@ def _read_layer(path: Path, fmt: str) -> Any:
     return pd.read_parquet(path)
 
 
+def _read_staged_layers(
+    workspace: Workspace,
+) -> tuple[dict[str, tuple[Path, str]], str | None, dict[str, Any]]:
+    """Every staged layer with margins, the name of the SVI layer among them, and each frame.
+
+    Raises whatever finding or reading a layer raises, such as a file that is not valid parquet;
+    :func:`measure_run_floor` turns that into a reason.
+    """
+    staged = _staged_layers_with_margins(workspace)
+    svi_path = _staged_layer_of(workspace, SocialVulnerabilityIndex.name)
+    svi_real = svi_path.resolve() if svi_path is not None else None
+    svi_name = next((n for n, (p, _f) in staged.items() if p.resolve() == svi_real), None)
+    frames = {name: _read_layer(path, fmt) for name, (path, fmt) in staged.items()}
+    return staged, svi_name, frames
+
+
 def measure_run_floor(
     manifest: Manifest,
     *,
@@ -180,8 +196,9 @@ def measure_run_floor(
     index chain, and any other layer with estimate and margin pairs, such as ACS estimates, all
     drawn together in each draw (:func:`beacon.measure.noise_floor.floor_from_layers`). A layer
     none of whose margins is usable (:func:`beacon.measure.noise_floor.usable_margin_count`) is
-    left out of the draw, and a run with no layer left has no floor. The staged layers and the
-    delivered result files are put back afterwards whatever happens.
+    left out of the draw, and a run with no layer left has no floor. A staged layer that cannot
+    be found or read gives no floor, with a reason, rather than an error. The staged layers and
+    the delivered result files are put back afterwards whatever happens.
     Returns ``(floor, detail, layer, resample)``, where ``layer`` is the SVI frame (``None`` when
     no SVI layer was staged) and ``resample(i)`` is draw ``i``'s top-k set, so later
     measurements use the same draws. The detail names the layers perturbed, and always carries
@@ -200,23 +217,24 @@ def measure_run_floor(
             manifest, "the answer is a single number, not a set of units", k=k,
             answer_kind=answer_kind,
         )
-    staged = _staged_layers_with_margins(workspace)
-    if not staged:
-        return _floor_not_measured(
-            manifest, "no input this run staged publishes a margin of error", k=k,
-            answer_kind=answer_kind,
-        )
-
-    svi_path = _staged_layer_of(workspace, SocialVulnerabilityIndex.name)
-    svi_real = svi_path.resolve() if svi_path is not None else None
-    svi_name = next((n for n, (p, _f) in staged.items() if p.resolve() == svi_real), None)
     taken = {c.name: c.taken for c in manifest.choices}
-    originals = {name: path.read_bytes() for name, (path, _fmt) in staged.items()}
-    state = snapshot_results(workspace)
     workers = max(1, min(_default_workers(), draws))
+    state = snapshot_results(workspace)
+    staged: dict[str, tuple[Path, str]] = {}
+    originals: dict[str, bytes] = {}
     layers: dict[str, Any] = {}
+    svi_name: str | None = None
+    # The step under way, named in the reason if it fails. Reading the staged layers can fail on a
+    # file that is not what the layer index says it is, which is not a failure of the replays.
+    doing = "the staged layers could not be read"
     try:
-        frames = {name: _read_layer(path, fmt) for name, (path, fmt) in staged.items()}
+        staged, svi_name, frames = _read_staged_layers(workspace)
+        if not staged:
+            return _floor_not_measured(
+                manifest, "no input this run staged publishes a margin of error", k=k,
+                answer_kind=answer_kind,
+            )
+        originals = {name: path.read_bytes() for name, (path, _fmt) in staged.items()}
         # A layer whose margins are all missing, zero or a code cannot move, and perturbing it
         # would report a floor of zero for an input that never had its uncertainty measured.
         layers = {name: frame for name, frame in frames.items() if usable_margin_count(frame) > 0}
@@ -230,6 +248,7 @@ def measure_run_floor(
             )
         if svi_name not in layers:
             svi_name = None
+        doing = "the replays failed"
         # The sweep's worker directories, each with its own copy of every layer that moves, so
         # the draws run several at a time and never write to the delivered run's files.
         files = [staged[name][0].name for name in layers]
@@ -238,10 +257,10 @@ def measure_run_floor(
             for slot in slots:
                 free.put(slot)
 
-            def replay(frames: dict[str, Any]) -> list[str] | None:
+            def replay(drawn: dict[str, Any]) -> list[str] | None:
                 worker_workspace, worker_sandbox = free.get()
                 try:
-                    for name, frame in frames.items():
+                    for name, frame in drawn.items():
                         own = worker_workspace.directory / staged[name][0].name
                         frame.to_parquet(own, index=False)
                     result = replay_once(
@@ -255,11 +274,11 @@ def measure_run_floor(
                 replay, layers, delivered, svi=svi_name, draws=draws, seed=0, workers=workers
             )
     except Exception as exc:  # noqa: BLE001 -- absence is reportable, not fatal
-        reason = f"the replays failed: {type(exc).__name__}: {exc}"[:300]
+        reason = f"{doing}: {type(exc).__name__}: {exc}"[:300]
         return _floor_not_measured(manifest, reason, k=k, answer_kind=answer_kind)
     finally:
-        for name, (path, _fmt) in staged.items():
-            path.write_bytes(originals[name])
+        for name, blob in originals.items():
+            staged[name][0].write_bytes(blob)
         restore_results(workspace, state)
 
     detail["k"] = k
