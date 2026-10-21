@@ -24,8 +24,10 @@ Design lineage: Realises designed stages 2 (Mission/Policy), 3 (Data Acquisition
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -520,6 +522,34 @@ def _saves_the_answer(code: str) -> bool:
     return False
 
 
+def _saved_stamp(directory: Path) -> tuple[int, int, str] | None:
+    """When, and with what, the answer's description was last written; ``None`` with no answer.
+
+    Both save calls write ``result.csv`` and then ``result_meta.json``, so the description is
+    the last thing a save writes, and a stamp of it that changed across a call means the call
+    saved an answer. Whether the code merely calls a save function says nothing about that: a
+    cell can fail inside the call, or before it.
+    """
+    meta = Path(directory) / "result_meta.json"
+    if not (meta.is_file() and (Path(directory) / "result.csv").is_file()):
+        return None
+    data = meta.read_bytes()
+    stat = meta.stat()
+    return stat.st_mtime_ns, stat.st_size, hashlib.sha256(data).hexdigest()
+
+
+def _why_not_saved(result: Any) -> str:
+    """What the cell that should have saved the answer said instead, for the agent to read."""
+    if not isinstance(result, dict):
+        return "the cell returned nothing readable"
+    if result.get("timed_out"):
+        return "the cell ran out of time before it saved anything"
+    if not result.get("ok"):
+        error = str(result.get("stderr") or "").strip() or str(result.get("stdout") or "").strip()
+        return error[-1500:] or f"the cell exited with return code {result.get('returncode')}"
+    return "the cell ran without an error, but no save call in it was reached"
+
+
 def _unbound_choices(manifest: Manifest, code: str) -> list[Choice]:
     """Recorded choices with alternatives that the analysis code never reads.
 
@@ -556,6 +586,7 @@ def build_tools(
     repair: bool = True,
     answerer: Any = None,
     preflight: Preflight | None = None,
+    state: dict[str, str] | None = None,
 ) -> list[ToolSpec]:
     """Assemble the analyst's tool belt.
 
@@ -567,11 +598,15 @@ def build_tools(
 
     ``repair`` wires the model back into its own failures, which is what makes ``run_code``
     cover the "debug" in *write, execute and debug* rather than only the first two.
+
+    ``state`` is shared with the caller: ``saved_code`` is the last cell that actually saved a
+    result, and ``unsaved`` is set, to what the cell said, while the last cell that tried to save
+    one did not.
     """
     preflight = preflight if preflight is not None else Preflight()
     #: The last code that saved a result, so record_choice can check a late choice
     #: against it. Shared between the two tools rather than recomputed.
-    state: dict[str, str] = {}
+    state = state if state is not None else {}
     #: The data-handling notes already written, so a cell run several times does not repeat
     #: itself in the record.
     noted: set[tuple[str, ...]] = set()
@@ -598,37 +633,64 @@ def build_tools(
         the run still has an answer, and ``verify.inert_choices`` reports the unbound choice as
         a blocking finding. Failing closed here would trade a real answer for no answer at all,
         on a step budget that recovery from a flaky service can already exhaust.
+
+        The refusal is for a cell that ran and saved a result, and says that result is kept. A
+        cell that calls a save function and saved nothing, because it failed or never reached
+        the call, gets its own result back unchanged, with the unbound choices as a note for its
+        next attempt. Refusing it told the agent its result was kept when there was none, and a
+        live run believed it, wrote its summary and ended with no answer.
         """
         preflight.require_ready()
+        before = _saved_stamp(workspace.directory)
         result = run_code.handler(payload)
         code = payload.get("code") or ""
-        if _saves_the_answer(code):
+        tries_to_save = _saves_the_answer(code)
+        saved = (
+            tries_to_save
+            and isinstance(result, dict)
+            and bool(result.get("ok"))
+            and _saved_stamp(workspace.directory) not in (None, before)
+        )
+        if saved:
             state["saved_code"] = code
+            state.pop("unsaved", None)
+        elif tries_to_save:
+            state["unsaved"] = _why_not_saved(result)
         advice = _literal_advice(result, code)
         if advice and isinstance(result, dict):
             earlier = result.get("note")
             result = {**result, "note": f"{earlier}\n\n{advice}" if earlier else advice}
-        unbound = _unbound_choices(manifest, code)
-        if unbound and _saves_the_answer(code):
-            named = ", ".join(repr(c.name) for c in unbound)
-            lines = "\n".join(
-                f"    {c.name} = beacon_ws.choice({c.name!r}, {c.taken!r})" for c in unbound
+        unbound = _unbound_choices(manifest, code) if tries_to_save else []
+        if not unbound:
+            return result
+        named = ", ".join(repr(c.name) for c in unbound)
+        lines = "\n".join(
+            f"    {c.name} = beacon_ws.choice({c.name!r}, {c.taken!r})" for c in unbound
+        )
+        if not saved:
+            note = (
+                "This cell did not save a result, so nothing from it was kept. When you run it "
+                f"again, also read {named}: each was recorded with alternatives, so the code must "
+                f"read it rather than hard-code it.\n{lines}"
             )
-            message = (
-                f"the analysis saved a result without reading {named}. Each was recorded with "
-                "alternatives, so the code must read it rather than hard-code it -- otherwise "
-                "the run cannot show what the other options would have done.\n\n"
-                f"Bind each one and re-run:\n{lines}\n\n"
-                "Use the variable everywhere that value appears. The result you just saved is "
-                "kept, so this costs a rewrite and not the analysis. Keep these names, and keep "
-                "the choices: withdrawing one removes a decision the run should report. If you "
-                "think one is not really discretionary, bind it anyway and say so in its "
-                "rationale."
-            )
-            # The cell ran and its answer stands, so what ran goes with the refusal: the replay
-            # and the rebuild select the cell that produced the delivered answer, and this is it.
-            raise ToolError(f"{message}\n\n{advice}" if advice else message, ran=result)
-        return result
+            if isinstance(result, dict):
+                earlier = result.get("note")
+                result = {**result, "note": f"{earlier}\n\n{note}" if earlier else note}
+            return result
+        message = (
+            f"the analysis saved a result without reading {named}. Each was recorded with "
+            "alternatives, so the code must read it rather than hard-code it -- otherwise "
+            "the run cannot show what the other options would have done.\n\n"
+            f"Bind each one and re-run:\n{lines}\n\n"
+            "Use the variable everywhere that value appears. The result you just saved is "
+            "kept, so this costs a rewrite and not the analysis. Keep these names, and keep "
+            "the choices: withdrawing one removes a decision the run should report. If you "
+            "think one is not really discretionary, bind it anyway and say so in its "
+            "rationale."
+        )
+        # The cell ran and its answer stands, so what ran goes with the refusal: the replay
+        # and the rebuild select the cell that produced the delivered answer, and this is it.
+        raise ToolError(f"{message}\n\n{advice}" if advice else message, ran=result)
 
     def _literal_advice(result: Any, code: str) -> str:
         """Note each missing-data or filtering literal in the answer cell; never refuse it.
@@ -706,6 +768,7 @@ def run_analyst(
     message says which, because "no ranking" alone does not tell a reader whether the agent ran
     out of room, declined, or simply forgot to save.
     """
+    state: dict[str, str] = {}
     tools = build_tools(
         workspace=workspace,
         manifest=manifest,
@@ -714,8 +777,29 @@ def run_analyst(
         repair=repair,
         answerer=answerer,
         preflight=preflight,
+        state=state,
     )
-    result = runtime.run(system=SYSTEM, prompt=prompt, tools=tools)
+    reminded: list[bool] = []
+
+    def before_end() -> str | None:
+        """One more turn, once, for a run about to end with no answer after a save failed.
+
+        A model that misreads a failed save as a kept result writes its summary and stops, and
+        the run ends with nothing to deliver. Told plainly, once, it can fix the cell.
+        """
+        why = state.get("unsaved")
+        if reminded or why is None or _saved_stamp(workspace.directory) is not None:
+            return None
+        reminded.append(True)
+        manifest.note("analyst: the loop was ending with no saved result; the agent was told once")
+        return (
+            "No result was saved, so this run has no answer yet. The last cell that called "
+            "save_result or save_number did not save one. What it said:\n\n"
+            f"{why}\n\n"
+            "Fix that cell and run it again. If the run ends now, it ends without an answer."
+        )
+
+    result = runtime.run(system=SYSTEM, prompt=prompt, tools=tools, before_end=before_end)
 
     if result.refused:
         raise AnalysisFailed(

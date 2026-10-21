@@ -395,8 +395,20 @@ class AgentRuntime:
         if self.state_dir is not None:
             checkpoint.clear(self.state_dir)
 
-    def run(self, system: str, prompt: str, tools: list[ToolSpec]) -> AgentResult:
+    def run(
+        self,
+        system: str,
+        prompt: str,
+        tools: list[ToolSpec],
+        *,
+        before_end: Callable[[], str | None] | None = None,
+    ) -> AgentResult:
         """Run the loop from a fresh user turn to a terminal turn, a refusal, or the cap.
+
+        ``before_end`` is asked, on each terminal turn, whether the loop may end there. A message
+        it returns goes to the model as a user turn and the loop continues, with one step added
+        to the cap so the turn is had even when the budget is spent; ``None`` lets the loop end.
+        It decides itself how often it speaks.
 
         A terminal turn is any ``stop_reason`` other than ``tool_use`` (which triggers
         another iteration after executing the calls) and ``refusal`` (which returns
@@ -425,6 +437,8 @@ class AgentRuntime:
         # up to a bound, so a transient outage costs time rather than the answer. The bound is
         # what stops an agent that is simply failing from running forever.
         spent_on_failure = 0
+        #: Steps added for turns ``before_end`` asked for.
+        granted = 0
 
         if self.state_dir is not None:
             resumed = checkpoint.load(self.state_dir, prompt=prompt, model=self.model)
@@ -442,7 +456,7 @@ class AgentRuntime:
                         f"{resumed.tool_calls_before} tool call(s) from a previous process"
                     )
 
-        while steps_used < self.max_steps + min(spent_on_failure, self.recovery_steps):
+        while steps_used < self.max_steps + min(spent_on_failure, self.recovery_steps) + granted:
             if self.should_stop is not None and self.should_stop():
                 # The checkpoint stays: a stopped run is one somebody may want to continue.
                 return self._result(
@@ -548,7 +562,13 @@ class AgentRuntime:
                 continue
 
             # end_turn, max_tokens, stop_sequence, or anything else this runtime does not
-            # special-case: a real answer exists, so this is where the loop ends.
+            # special-case: a real answer exists, so this is where the loop ends, unless the
+            # caller has something the model must hear first.
+            reminder = before_end() if before_end is not None else None
+            if reminder:
+                messages.append({"role": "user", "content": reminder})
+                granted += 1
+                continue
             if response.stop_reason == "max_tokens" and self.manifest is not None:
                 self.manifest.note("agent runtime: response truncated at max_tokens")
             self._done()
