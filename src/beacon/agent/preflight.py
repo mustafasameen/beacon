@@ -36,11 +36,14 @@ class Preflight:
     declared: bool = False
     open_questions: list[str] = field(default_factory=list)
     asked: set[str] = field(default_factory=set)
+    #: Declared questions ask_person refused to put to a person because they are about a
+    #: technical or rule choice. They no longer block the analysis.
+    refused: set[str] = field(default_factory=set)
 
     @property
     def outstanding(self) -> list[str]:
-        """Declared questions that have not yet been put to anyone."""
-        return [q for q in self.open_questions if q not in self.asked]
+        """Declared questions that have been neither put to anyone nor refused."""
+        return [q for q in self.open_questions if q not in self.asked and q not in self.refused]
 
     def require_ready(self) -> None:
         """Raise unless the agent has declared, and asked about anything it declared."""

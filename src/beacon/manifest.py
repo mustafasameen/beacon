@@ -215,20 +215,30 @@ class Manifest:
                         f"(same value and alternatives) -- kept as {choice.name!r}, "
                         "counted once"
                     )
-                # Keep the name the code binds, but never lose that a person decided it.
-                # The later record is the agent's own, which says nobody was asked; taking it
-                # wholesale erased the answer a planner had just given and left the run
-                # reporting its own default. That is the one thing this record exists to show.
+                # Keep the name the code binds, but never lose what a person decided. The later
+                # record is the agent's own, which says nobody was asked; taking it wholesale
+                # erased the answer a planner had just given and left the run reporting its own
+                # default. Taking only its settlement kept the person's name on the agent's
+                # value. So the person's whole answer stands, and an attempt to change it is
+                # noted rather than applied.
                 if (
                     existing.settled_by is Settlement.HUMAN
                     and choice.settled_by is not Settlement.HUMAN
                 ):
-                    choice = replace(
-                        choice,
-                        settled_by=existing.settled_by,
-                        question=existing.question or choice.question,
-                        rationale=existing.rationale or choice.rationale,
-                    )
+                    attempted = choice
+                    choice = replace(existing, name=choice.name)
+                    if (
+                        str(attempted.taken) != str(existing.taken)
+                        or {str(a) for a in attempted.alternatives}
+                        != {str(a) for a in existing.alternatives}
+                        or attempted.kind is not existing.kind
+                    ):
+                        self.notes.append(
+                            f"choice: {choice.name!r} was settled by a person as "
+                            f"{existing.taken!r}; recording it as {attempted.taken!r} "
+                            f"({attempted.kind.value}, alternatives {attempted.alternatives!r}) "
+                            "was not applied, and the person's answer stands"
+                        )
                 self.choices[index] = choice
                 return choice
 

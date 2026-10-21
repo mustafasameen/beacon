@@ -464,7 +464,8 @@ def _guard_late_choices(record_choice: ToolSpec, state: dict[str, str]) -> ToolS
                 "choice with alternatives."
             )
             if isinstance(result, dict):
-                result = {**result, "note": note}
+                earlier = result.get("note")
+                result = {**result, "note": f"{earlier}\n\n{note}" if earlier else note}
         return result
 
     return ToolSpec(

@@ -825,8 +825,16 @@ def make_record_choice_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
             rationale=str(tool_input["rationale"]),
             question=str(tool_input.get("question") or ""),
         )
-        manifest.record_choice(choice)
-        return {"recorded": True, "name": choice.name, "settled_by": settled_by.value}
+        stored = manifest.record_choice(choice)
+        result = {"recorded": True, "name": stored.name, "settled_by": stored.settled_by.value}
+        if stored.settled_by is Settlement.HUMAN and str(stored.taken) != str(choice.taken):
+            # A person's answer is not the agent's to replace; say so, and what to bind.
+            result["note"] = (
+                f"A person already answered {stored.name!r}: {stored.taken!r}. Their answer "
+                f"stands and {choice.taken!r} was not recorded. Read it in your code with "
+                f"{stored.name} = beacon_ws.choice({stored.name!r}, {stored.taken!r})."
+            )
+        return result
 
     return ToolSpec(
         name="record_choice",

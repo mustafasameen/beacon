@@ -213,3 +213,84 @@ def test_the_existing_guards_still_run_before_the_choice_is_looked_up():
     with pytest.raises(ToolError, match="not among"):
         tool.handler(_ask(recommended="mode"))
     assert manifest.notes == []
+
+
+# -- the same decision under another name, a person's answer, and what the record keeps ------
+
+
+def test_options_that_are_a_technical_choice_under_another_name_are_refused():
+    manifest = _manifest(_choice("aggregation", ChoiceKind.TECHNICAL))
+    answerer, seen = _answerer("median")
+    tool = make_ask_person_tool(manifest, answerer=answerer)
+
+    with pytest.raises(ToolError) as caught:
+        tool.handler(_ask(name="how_to_combine"))
+
+    assert "'aggregation'" in str(caught.value) and "another name" in str(caught.value)
+    assert seen == []
+    assert [c.name for c in manifest.choices] == ["aggregation"], "nothing new is recorded"
+    assert any("its options are those of 'aggregation'" in n for n in manifest.notes)
+
+
+def test_a_value_choice_a_person_settled_is_not_asked_again():
+    settled = _choice("aggregation", ChoiceKind.VALUE)
+    settled.settled_by = Settlement.HUMAN
+    settled.taken, settled.alternatives = "median", ["mean"]
+    manifest = _manifest(settled)
+    answerer, seen = _answerer("mean")
+    tool = make_ask_person_tool(manifest, answerer=answerer)
+
+    result = tool.handler(_ask(question="Average or median, for the made-up county?"))
+
+    assert seen == [], "a person who has answered is not asked again"
+    assert result["answer"] == "median" and result["asked_again"] is False
+    assert manifest.choices[0].taken == "median"
+    assert any("it was not re-asked" in n for n in manifest.notes)
+
+
+def test_replacing_a_recorded_value_choices_options_keeps_the_old_ones_in_the_notes():
+    manifest = _manifest(_choice("aggregation", ChoiceKind.VALUE))
+    tool = make_ask_person_tool(manifest, answerer=lambda _p: "trimmed mean")
+
+    tool.handler(_ask(options=["mean", "trimmed mean", "median"]))
+
+    assert manifest.choices[0].taken == "trimmed mean"
+    note = next(n for n in manifest.notes if "was recorded as 'mean'" in n)
+    assert "['median']" in note and "'trimmed mean'" in note
+
+
+def test_a_refused_ask_does_not_leave_its_declared_question_blocking_the_analysis():
+    from beacon.agent.preflight import Preflight
+
+    preflight = Preflight(declared=True, open_questions=[QUESTION])
+    manifest = _manifest(_choice("aggregation", ChoiceKind.TECHNICAL))
+    tool = make_ask_person_tool(manifest, preflight=preflight)
+
+    with pytest.raises(ToolError) as caught:
+        tool.handler(_ask())
+
+    assert preflight.outstanding == []
+    assert preflight.refused == {QUESTION}
+    preflight.require_ready()
+    assert "no longer blocks run_code" in str(caught.value)
+    assert "carry on with the analysis" in str(caught.value)
+
+
+def test_record_choice_never_overwrites_an_answer_a_person_gave():
+    settled = _choice("aggregation", ChoiceKind.VALUE)
+    settled.settled_by = Settlement.HUMAN
+    settled.taken, settled.alternatives = "median", ["mean"]
+    manifest = _manifest(settled)
+    record = make_record_choice_tool(manifest=manifest, stage="analysis")
+
+    result = record.handler({
+        "name": "aggregation", "taken": "mean", "alternatives": ["median"], "kind": "technical",
+        "rationale": "the agent's own preference",
+    })
+
+    kept = manifest.choices[0]
+    assert (kept.taken, kept.kind, kept.settled_by) == (
+        "median", ChoiceKind.VALUE, Settlement.HUMAN
+    )
+    assert "Their answer stands" in result["note"]
+    assert any("was not applied" in n for n in manifest.notes)
