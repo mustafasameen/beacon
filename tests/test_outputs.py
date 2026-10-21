@@ -417,24 +417,23 @@ def test_the_agent_s_figures_survive_a_run_whose_geometry_cannot_be_matched():
 # --------------------------------------------------------------------------------------
 
 
-def test_the_transcript_is_written_after_the_analysis_products(tmp_path):
-    """A logging failure must never cost a run its answer.
+def test_the_transcript_and_the_manifest_are_written_first_and_each_part_is_guarded(tmp_path):
+    """A run that fails while writing its outputs must still be diagnosable.
 
-    Ordering plus the try/except is the whole guarantee: everything a reader opens is already on
-    disk before the record of how it got there is attempted.
+    The transcript and the manifest go first, before any part that can fail, and each part is
+    written inside its own guard, so a logging failure never costs a run its answer and a failed
+    part never costs the run its records.
     """
     import inspect
 
     from beacon.agent import orchestrate
 
     source = inspect.getsource(orchestrate.write_outputs)
-    assert source.index('written["report"]') < source.index("write_run_log"), (
-        "the report must be written before the transcript is attempted"
-    )
-    after = source.partition("write_run_log")[2]
-    assert "except Exception" in source.partition("write_run_log")[0][-400:] or (
-        "except Exception" in after[:400]
-    ), "the transcript write must be wrapped"
+    first = source.index("    write_records()")
+    for later in ("ranking.to_csv", 'written["report"]', "_copy_agent_figures", "sweep_table_rows"):
+        assert first < source.index(later), later
+    for name in ("ranking", "answer", "maps", "report", "review", "sweep", "choice_effects"):
+        assert f'with part("{name}"):' in source, name
 
 
 def test_the_tradeoff_curve_is_drawn_from_achieved_totals_on_both_objectives(tmp_path):

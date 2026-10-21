@@ -56,6 +56,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -165,7 +166,12 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
     was stopped (the spend limit, or its batch gone) is ``stopped``, writes no outputs and is not
     delivered, whatever it had saved by then.
     """
-    from beacon.agent.orchestrate import run_everything, write_outputs
+    from beacon.agent.orchestrate import (
+        OutputsIncomplete,
+        run_everything,
+        traceback_tail,
+        write_outputs,
+    )
     from beacon.agent.runtime import AgentRuntime
     from beacon.agent.workspace import Workspace
     from beacon.manifest import Manifest
@@ -185,6 +191,10 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
     runtime: Any = None
     stopped_because: list[str] = []
     post_run: list[dict[str, Any]] = []
+    #: Each phase's wall-clock start and seconds; ``seconds`` is None while it runs.
+    phases: dict[str, dict[str, Any]] = {}
+    phase_started: dict[str, float] = {}
+    current: list[str] = []
 
     def usage() -> list[dict[str, int]]:
         # The runtime starts a fresh list for each loop, so it is read when asked for.
@@ -202,7 +212,19 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
     def save_progress(_record: Any = None) -> None:
         _write_json(run_dir / PROGRESS_NAME, {
             "usage": usage(), "questions": answerer.questions + post_run,
+            "phase": current[-1] if current else None, "phases": phases,
         })
+
+    def on_phase(name: str, event: str) -> None:
+        # Written as each phase starts and ends, so a run killed at its time limit still says
+        # which phase it was in and how long the others took.
+        if event == "start":
+            current.append(name)
+            phase_started[name] = time.monotonic()
+            phases[name] = {"started_at": _now(), "seconds": None}
+        elif name in phase_started:
+            phases[name]["seconds"] = round(time.monotonic() - phase_started[name], 1)
+        save_progress()
 
     runtime = AgentRuntime(
         model=route.model,
@@ -215,6 +237,9 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
     )
 
     status, error = "ok", None
+    trace: str | None = None
+    output_failures: list[dict[str, str]] = []
+    written: list[str] = []
     try:
         with ExecutionSandbox(timeout=300, workdir=workdir) as sandbox:
             run = run_everything(
@@ -226,30 +251,58 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
                 k=int(spec.get("top_k") or 20),
                 answerer=answerer,
                 measure_noise_floor=bool(spec.get("measure_noise_floor", True)),
+                on_phase=on_phase,
             )
         if getattr(run.analyst.result, "stopped", False):
             status = "stopped"
             error = f"stopped before it finished: {', '.join(stopped_because) or 'asked to stop'}"
         else:
             post_run.extend(_settle_by_default(run))
-            write_outputs(run, run_dir, model=spec["model"])
+            on_phase("outputs", "start")
+            try:
+                written = sorted(p.name for p in write_outputs(
+                    run, run_dir, model=spec["model"]).values())
+            finally:
+                on_phase("outputs", "end")
+    except OutputsIncomplete as exc:
+        # Everything that could be written was; the run is failed, and says what it has.
+        status = "failed"
+        error = str(exc)[:2000]
+        written = sorted(Path(p).name for p in exc.written.values())
+        output_failures = [
+            {"part": f["part"], "error": redact(f["error"]), "traceback": redact(f["traceback"])}
+            for f in exc.failures
+        ]
+        trace = output_failures[0]["traceback"] if output_failures else None
     except Exception as exc:  # noqa: BLE001 -- one run's failure is a status, not a crash
         stopped = stopped_because or getattr(getattr(exc, "result", None), "stopped", False)
         status = "stopped" if stopped else "failed"
         error = f"{type(exc).__name__}: {exc}"[:2000]
         if stopped_because:
             error = f"stopped before it finished: {', '.join(stopped_because)}. {error}"
+        trace = redact(traceback_tail(traceback.format_exc()))
         _write_partial_transcript(exc, manifest, run_dir, spec["model"])
 
     result = {
         "status": status,
         "error": redact(error),
         "seconds": round(time.monotonic() - started, 1),
+        "phase": current[-1] if current else None,
+        "phases": {name: entry["seconds"] for name, entry in phases.items()},
         "usage": usage(),
         "questions": answerer.questions + post_run,
         "fetches": len(manifest.fetches),
         "cache_hits": sum(1 for f in manifest.fetches if f.from_cache),
     }
+    if trace:
+        result["traceback"] = trace
+        _append_text(run_dir / CHILD_LOG_NAME, f"[{_now()}] the run failed ({status}):\n{trace}\n")
+    if output_failures:
+        result["output_failures"] = output_failures
+        result["written"] = written
+        for failure in output_failures[1:]:
+            _append_text(run_dir / CHILD_LOG_NAME,
+                         f"[{_now()}] {failure['part']} also failed:\n{failure['traceback']}\n")
     save_progress()
     _write_json(run_dir / DONE_NAME, result)
     return result
@@ -406,17 +459,35 @@ def execute_in_child(spec: dict[str, Any], timeout: float) -> dict[str, Any]:
     if finished and result is not None:
         return {**result, "seconds": seconds}
     progress = _read_json(run_dir / PROGRESS_NAME) or {}
+    phase = progress.get("phase")
     return {
         "status": "timeout" if not finished else "failed",
         "error": (
-            f"killed after {timeout:g} seconds"
+            f"killed after {timeout:g} seconds" + (f", in the {phase} phase" if phase else "")
             if not finished
             else f"the run process exited with code {code} and reported nothing"
         ),
         "seconds": seconds,
+        "phase": phase,
+        "phases": _phase_seconds(progress.get("phases")),
         "usage": progress.get("usage") or [],
         "questions": progress.get("questions") or [],
     }
+
+
+def _phase_seconds(phases: Any) -> dict[str, float | None]:
+    """Each phase's seconds; one that never ended is timed from its start until now."""
+    out: dict[str, float | None] = {}
+    for name, entry in (phases or {}).items():
+        seconds = entry.get("seconds") if isinstance(entry, dict) else None
+        if seconds is None and isinstance(entry, dict) and entry.get("started_at"):
+            try:
+                began = datetime.fromisoformat(str(entry["started_at"]))
+                seconds = round((datetime.now(timezone.utc) - began).total_seconds(), 1)
+            except ValueError:
+                seconds = None
+        out[name] = seconds
+    return out
 
 
 # -- the batch -------------------------------------------------------------------------------
@@ -555,6 +626,8 @@ def run_batch(
                     "run_dir": str(relative),
                     "status": status,
                     "seconds": outcome.get("seconds", round(time.monotonic() - started, 1)),
+                    "phase": outcome.get("phase"),
+                    "phases": outcome.get("phases") or {},
                     "tokens": token_totals(usage),
                     "unpriced_calls": unpriced,
                     "cost_usd": cost,
@@ -592,6 +665,12 @@ def _read_json(path: Path) -> Any:
 def _append(path: Path, entry: dict[str, Any]) -> None:
     with open(path, "a") as handle:
         handle.write(json.dumps(entry, default=str) + "\n")
+
+
+def _append_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as handle:
+        handle.write(text)
 
 
 def _now() -> str:

@@ -206,7 +206,14 @@ def main() -> int:
             print(f"FAILED at {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
 
-    written = write_outputs(run, out, model="replayed")
+    from beacon.agent.orchestrate import OutputsIncomplete
+
+    try:
+        written = write_outputs(run, out, model="replayed")
+    except OutputsIncomplete as exc:
+        for failure in exc.failures:
+            print(f"FAILED to write {failure['part']}: {failure['error']}", file=sys.stderr)
+        return 1
     print(f"replayed cleanly; {len(written)} artifact(s) written to {out}")
     for name in sorted(written):
         print(f"  {name}")

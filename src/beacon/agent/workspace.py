@@ -23,6 +23,7 @@ reads from, here as files rather than an in-memory knowledge graph.
 
 from __future__ import annotations
 
+import inspect
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,8 @@ from typing import Any
 
 import geopandas as gpd
 import pandas as pd
+
+from beacon.agent.answer_sections import _clean_sections, _section_entry
 
 #: Written into the workspace as ``beacon_ws.py`` for generated code to import. Kept small and
 #: dependency-free on purpose: every symbol here is one the model has to be told about in a tool
@@ -708,6 +711,9 @@ def save_number(value, what, headline="__unset__", sections="__unset__"):
     The rest of the run is unchanged. The number is recomputed under every alternative you
     recorded, exactly as a ranking would be, and how far it moves is what the choice cost. Read
     every discretionary value through beacon_ws.choice() as you would for any other analysis.
+
+    ``headline`` and ``sections`` are your own account of the answer, as for save_result:
+    sections is a list of {'heading': ..., 'body': ...} entries.
     """
     try:
         number = float(value)
@@ -732,6 +738,9 @@ def save_number(value, what, headline="__unset__", sections="__unset__"):
         headline = ""
     if sections == "__unset__":
         sections = None
+    # The same rule as save_result, before anything is written: a shape the report cannot read
+    # is refused here, where the next cell can fix it, rather than when the report is written.
+    sections = _clean_sections(sections)
 
     # Written into the same file a ranking uses, one row, so everything that reads a result
     # keeps working. What tells the two apart is `kind` in the metadata, and the parts of the
@@ -970,33 +979,7 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
     # confident wrong answer about what the analysis traded away.
     if sections == "__unset__":
         sections = None
-    if sections is not None:
-        if not isinstance(sections, (list, tuple)):
-            raise ValueError(
-                "sections is a list of {'heading': ..., 'body': ...} entries. Got: %r"
-                % (sections,)
-            )
-        cleaned_sections = []
-        for entry in sections:
-            if isinstance(entry, (list, tuple)) and len(entry) == 2:
-                entry = {"heading": entry[0], "body": entry[1]}
-            if isinstance(entry, dict) and entry.get("body") is None:
-                # "text" and "content" mean the same thing here, and a run has been lost at the
-                # last step for using one of them. The name a caller reaches for is not worth a
-                # failed analysis when the intent is unambiguous.
-                for alias in ("text", "content", "prose"):
-                    if entry.get(alias):
-                        entry = {**entry, "body": entry[alias]}
-                        break
-            if not isinstance(entry, dict) or not entry.get("heading") or not entry.get("body"):
-                raise ValueError(
-                    "each section needs a 'heading' and a 'body', both non-empty. Got: %r"
-                    % (entry,)
-                )
-            cleaned_sections.append(
-                {"heading": str(entry["heading"]).strip(), "body": str(entry["body"]).strip()}
-            )
-        sections = cleaned_sections
+    sections = _clean_sections(sections)
 
     if objectives == "__unset__":
         objectives = None
@@ -1129,6 +1112,12 @@ def save_result(frame, unit_column, score_column, what, units, geometry_from="__
     return len(out)
 
 '''
+
+# The sections rule is shared with the report writer, so its source is appended to the helper
+# rather than written twice: save_result and save_number call _clean_sections at run time.
+_HELPER += "\n\n" + "\n\n".join(
+    inspect.getsource(function) for function in (_section_entry, _clean_sections)
+)
 
 
 @dataclass

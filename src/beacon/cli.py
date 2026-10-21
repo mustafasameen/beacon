@@ -399,11 +399,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     print()
     print(summarise(run.verified))
 
-    written = write_outputs(run, out, model=config.model())
+    from beacon.agent.orchestrate import OutputsIncomplete
+
+    failures: list[dict[str, str]] = []
+    try:
+        written = write_outputs(run, out, model=config.model())
+    except OutputsIncomplete as exc:
+        written, failures = exc.written, exc.failures
     print()
     print(f"{len(written)} output file(s) written to {out}")
     for name, path in sorted(written.items()):
         print(f"  {name:12s} {path.name}")
+    for failure in failures:
+        print(f"  not written: {failure['part']} ({failure['error']})")
+    if failures:
+        print("the run is incomplete; delivery.json in the output folder has each traceback")
+        return 1
     return 0
 
 

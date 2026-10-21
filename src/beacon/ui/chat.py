@@ -942,9 +942,15 @@ def _run_initial(prompt: str) -> None:
     except Exception:  # noqa: BLE001 -- follow-up convenience only; must not lose the report
         traceback.print_exc()
 
+    from beacon.agent.orchestrate import OutputsIncomplete
+
     written: dict[str, Path] = {}
     try:
         written = write_outputs(full_run, workdir)
+    except OutputsIncomplete as exc:
+        written = exc.written
+        parts = ", ".join(failure["part"] for failure in exc.failures)
+        _send_error(f"I finished the analysis and wrote its files, except: {parts}.")
     except Exception as exc:  # noqa: BLE001
         traceback.print_exc()
         _send_error(f"I finished the analysis but could not write the output files: {exc}")

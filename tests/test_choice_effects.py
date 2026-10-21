@@ -7,6 +7,8 @@ real (scripted) run through ``write_outputs`` to read the file back from disk.
 
 from __future__ import annotations
 
+import pytest
+
 import json
 
 import pandas as pd
@@ -298,7 +300,12 @@ def test_a_failure_to_build_the_entries_is_noted_and_loses_nothing(tmp_path, mon
         raise ValueError("made up")
 
     monkeypatch.setattr(orchestrate, "choice_effects", broken)
-    written = write_outputs(run, tmp_path / "out", model="a-model")
+    with pytest.raises(orchestrate.OutputsIncomplete) as failed:
+        write_outputs(run, tmp_path / "out", model="a-model")
 
+    written = failed.value.written
     assert "choice_effects" not in written and "report" in written and "manifest" in written
-    assert any(n.startswith("choice_effects: could not be written") for n in run.manifest.notes)
+    assert [f["part"] for f in failed.value.failures] == ["choice_effects"]
+    assert "ValueError: made up" in failed.value.failures[0]["traceback"]
+    assert any(n.startswith("outputs: choice_effects could not be written")
+               for n in run.manifest.notes)

@@ -17,18 +17,21 @@ Design lineage: The entry point. Runs the agent, then stages 7-10 around it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import queue
 import re
 import shutil
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from beacon.agent.analyst import ANSWER_CALLS, result_meta_of, AnalystRun, run_analyst
 from beacon.agent import report_sections as sections
+from beacon.agent.answer_sections import _section_entry
 from beacon.agent.replay import (
     DELIVERED_STATE_FILES,
     Sweep,
@@ -421,8 +424,15 @@ def run_everything(
     answerer: Any = None,
     on_sweep_progress: Any = None,
     on_analysis_ready: Any = None,
+    on_phase: Any = None,
 ) -> FullRun:
     """Run the agent, replay it under its own alternatives, grade the result.
+
+    ``on_phase(name, event)`` is told when each phase starts and ends (``event`` is ``"start"``
+    or ``"end"``, the end told even when the phase raises), so a caller can see where a run spent
+    its time and where it was when it was stopped. The phases are ``agent`` (the analysis loop),
+    ``sweep``, ``noise_floor`` and ``review`` (the decomposition, the routing, the checks, the
+    trade-off and the equity spread). Writing the outputs is the caller's own phase.
 
     ``floor_draws`` replays of the delivered analysis measure the noise floor, run on the sweep's
     workers. Each costs about as much as one sweep configuration, so two hundred add well under a
@@ -438,14 +448,15 @@ def run_everything(
     """
     manifest = manifest or Manifest(run_id="beacon", prompt=prompt)
 
-    analyst = run_analyst(
-        prompt=prompt,
-        runtime=runtime,
-        manifest=manifest,
-        workspace=workspace,
-        sandbox=sandbox,
-        answerer=answerer,
-    )
+    with run_phase(on_phase, "agent"):
+        analyst = run_analyst(
+            prompt=prompt,
+            runtime=runtime,
+            manifest=manifest,
+            workspace=workspace,
+            sandbox=sandbox,
+            answerer=answerer,
+        )
 
     # The answer exists now. Hand it over before the sweep runs: the sweep is the slow part
     # and it can fail -- one live run lost a finished analysis, five figures and a written
@@ -473,14 +484,15 @@ def run_everything(
     # answered, with real numbers, about a unit that was never on the page.
     delivered_state = snapshot_results(workspace)
     try:
-        sweep = run_sweep(
-            max_configurations=_configuration_cap(max_configurations),
-            sandbox=sandbox,
-            workspace=workspace,
-            code=code,
-            choices=choices,
-            on_progress=on_sweep_progress,
-        )
+        with run_phase(on_phase, "sweep"):
+            sweep = run_sweep(
+                max_configurations=_configuration_cap(max_configurations),
+                sandbox=sandbox,
+                workspace=workspace,
+                code=code,
+                choices=choices,
+                on_progress=on_sweep_progress,
+            )
     finally:
         restore_results(workspace, delivered_state)
 
@@ -496,17 +508,63 @@ def run_everything(
     svi_frame: Any = None
     svi_resample: Any = None
     if measure_noise_floor:
-        floor, detail, svi_frame, svi_resample = measure_run_floor(
-            manifest,
-            workspace=workspace,
-            sandbox=sandbox,
-            code=code,
-            delivered=[str(u) for u in analyst.ranking["unit"].head(k)],
-            k=k,
-            draws=floor_draws,
-            answer_is_number=any(r.ok and r.value is not None for r in sweep.results),
+        with run_phase(on_phase, "noise_floor"):
+            floor, detail, svi_frame, svi_resample = measure_run_floor(
+                manifest,
+                workspace=workspace,
+                sandbox=sandbox,
+                code=code,
+                delivered=[str(u) for u in analyst.ranking["unit"].head(k)],
+                k=k,
+                draws=floor_draws,
+                answer_is_number=any(r.ok and r.value is not None for r in sweep.results),
+            )
+
+    with run_phase(on_phase, "review"):
+        verified, trade, equity = _review(
+            manifest=manifest, workspace=workspace, analyst=analyst, sweep=sweep, k=k,
+            floor=floor, detail=detail, code=code, svi_frame=svi_frame,
+            svi_resample=svi_resample,
         )
 
+    return FullRun(
+        analyst=analyst,
+        sweep=sweep,
+        verified=verified,
+        manifest=manifest,
+        workspace=workspace,
+        analysis_code=code,
+        floor_detail=detail,
+        tradeoff=trade,
+        equity=equity,
+    )
+
+
+@contextlib.contextmanager
+def run_phase(on_phase: Any, name: str) -> Any:
+    """Tell ``on_phase`` that a phase starts and, however it ends, that it ended."""
+    _tell(on_phase, name, "start")
+    try:
+        yield
+    finally:
+        _tell(on_phase, name, "end")
+
+
+def _tell(on_phase: Any, name: str, event: str) -> None:
+    if on_phase is None:
+        return
+    try:
+        on_phase(name, event)
+    except Exception:  # noqa: BLE001 -- watching a run must never change it
+        traceback.print_exc()
+
+
+def _review(
+    *, manifest: Manifest, workspace: Workspace, analyst: AnalystRun, sweep: Sweep, k: int,
+    floor: float | None, detail: dict[str, Any] | None, code: str, svi_frame: Any,
+    svi_resample: Any,
+) -> tuple[VerifiedRun, Any, dict[str, Any] | None]:
+    """Decompose, route and check the run, then its trade-off and its equity spread."""
     plural = str(dict(analyst.result_meta).get("units") or "units").strip()
     try:
         state = state_from_workspace(workspace, analyst.ranking, region_fips=_region_fips(manifest))
@@ -549,17 +607,7 @@ def run_everything(
     except Exception as exc:  # noqa: BLE001 -- the ranking must not be lost to this measurement
         manifest.note(f"equity spread not measured ({type(exc).__name__}: {exc})"[:300])
 
-    return FullRun(
-        analyst=analyst,
-        sweep=sweep,
-        verified=verified,
-        manifest=manifest,
-        workspace=workspace,
-        analysis_code=code,
-        floor_detail=detail,
-        tradeoff=trade,
-        equity=equity,
-    )
+    return verified, trade, equity
 
 
 def _code_ran(record: Any) -> bool:
@@ -1340,9 +1388,36 @@ def _delivery_notes(run: FullRun) -> list[str]:
     return [n[len("delivered: "):] for n in run.manifest.notes if str(n).startswith("delivered: ")]
 
 
+def readable_sections(sections: Any) -> tuple[list[dict[str, str]], list[str]]:
+    """The analysis's own sections the report can show, and a description of each it cannot.
+
+    Read entry by entry with the helper's own rule (:func:`_section_entry`), so one malformed
+    entry, from a run saved before the rule covered every way of saving, costs that entry and not
+    the report.
+    """
+    if not sections:
+        return [], []
+    if not isinstance(sections, (list, tuple)):
+        return [], [f"the sections are a {type(sections).__name__}, not a list of sections"]
+    shown: list[dict[str, str]] = []
+    skipped: list[str] = []
+    for number, entry in enumerate(sections, start=1):
+        section = _section_entry(entry)
+        if section is None:
+            skipped.append(f"section {number} ({repr(entry)[:80]})")
+        else:
+            shown.append(section)
+    return shown, skipped
+
+
 def _report(run: FullRun) -> str:
     """A plain-language account of what the agent did and what the grading found."""
     v = run.verified
+    sections_shown, sections_skipped = readable_sections(result_meta_of(run).get("sections"))
+    for skipped in sections_skipped:
+        note = f"report: {skipped} could not be read as a heading and a body, so it is left out"
+        if note not in run.manifest.notes:
+            run.manifest.note(note)
     lines = [
         "# BEACON run report",
         "",
@@ -1359,17 +1434,20 @@ def _report(run: FullRun) -> str:
     ]
     for note in _delivery_notes(run):
         lines += [f"**Delivered.** {note}", ""]
+    for skipped in sections_skipped:
+        lines += [
+            f"**Delivery note.** The analysis wrote {skipped}, which is not a heading and a "
+            "body, so it is left out of this report.",
+            "",
+        ]
 
     # The agent's own account, in the parts it chose, before anything of ours. What a question
     # needs said about its answer is a property of the question, and a fixed set of headings
     # answers whichever question it was written for. Everything after this is the evidence for
     # the answer rather than the answer, and stays in the same place in every run so a reader
     # auditing two runs can compare them.
-    for section in result_meta_of(run).get("sections") or []:
-        heading = str(section.get("heading", "")).strip()
-        body = str(section.get("body", "")).strip()
-        if heading and body:
-            lines += [f"## {heading}", "", body, ""]
+    for section in sections_shown:
+        lines += [f"## {section['heading']}", "", section["body"], ""]
 
     lines += [
         f"## {sections.AGENT_DID}",
@@ -1939,6 +2017,29 @@ def _copy_agent_figures(run: FullRun, directory: Path) -> list[Path]:
     return sorted(copies, key=lambda path: (path.suffix.lower() == ".pdf", path.name))
 
 
+#: Lines of a failed part's traceback kept in the run's records.
+TRACEBACK_LINES = 40
+
+#: The file that says which outputs a run wrote and which failed, with their tracebacks.
+DELIVERY_FILE = "delivery.json"
+
+
+class OutputsIncomplete(BeaconError):
+    """Some outputs could not be written. Everything else was, and ``written`` says what."""
+
+    def __init__(self, failures: list[dict[str, str]], written: dict[str, Path]) -> None:
+        self.failures = failures
+        self.written = written
+        parts = ", ".join(failure["part"] for failure in failures)
+        first = failures[0]["error"] if failures else ""
+        super().__init__(f"outputs incomplete: {parts} could not be written ({first})")
+
+
+def traceback_tail(text: str, lines: int = TRACEBACK_LINES) -> str:
+    """The last ``lines`` lines of a traceback, where the cause is."""
+    return "\n".join(text.rstrip("\n").splitlines()[-lines:])
+
+
 def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -> dict[str, Path]:
     """Write what a person can open without the process that produced it.
 
@@ -1948,143 +2049,205 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
     fresh request, so it cannot disagree with the numbers it draws, and it is drawn in every
     ranking run, so every run has one system map that looks the same. The figures the agent saved
     in its workspace are copied to ``agent_figures/`` and registered beside it.
+
+    The transcript and the manifest are written first, before anything that can fail, so every
+    run can be diagnosed, and both are written again at the end with everything that happened.
+    Each other part is written on its own: one that raises is recorded, with its traceback, in
+    the manifest's notes and in ``delivery.json``, and the parts after it are still written.
+    ``delivery.json`` lists what was written and what failed. When any part failed, this raises
+    :class:`OutputsIncomplete` after everything else has been written.
     """
     directory = Path(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
     written: dict[str, Path] = {}
+    failures: list[dict[str, str]] = []
+
+    @contextlib.contextmanager
+    def part(name: str) -> Any:
+        try:
+            yield
+        except Exception as exc:  # noqa: BLE001 -- recorded, and the other parts still run
+            error = f"{type(exc).__name__}: {exc}"[:500]
+            failures.append({
+                "part": name,
+                "error": error,
+                "traceback": traceback_tail(traceback.format_exc()),
+            })
+            run.manifest.note(f"outputs: {name} could not be written ({error})"[:300])
+
+    def write_manifest() -> Path:
+        manifest_path = directory / f"manifest-{run.manifest.run_id}.json"
+        manifest_path.write_text(json.dumps(run.manifest.to_dict(), indent=2, default=str))
+        return manifest_path
+
+    def write_records() -> None:
+        from beacon.agent.runlog import write_run_log
+
+        for name, write in (
+            ("transcript", lambda: write_run_log(run, directory, model=model)),
+            ("manifest", write_manifest),
+        ):
+            before = len(failures)
+            with part(name):
+                written[name] = write()
+            if len(failures) == before:
+                # Written now, so an earlier failure to write it no longer leaves it missing.
+                failures[:] = [f for f in failures if f["part"] != name]
+
+    # Every defect found in this system so far was found by watching a live run, and a run that
+    # failed while writing its outputs used to leave neither record behind. Both go first.
+    write_records()
 
     ranking = run.analyst.ranking
-    path = directory / "ranking.csv"
-    ranking.to_csv(path, index=False)
-    written["ranking"] = path
+    with part("ranking"):
+        path = directory / "ranking.csv"
+        ranking.to_csv(path, index=False)
+        written["ranking"] = path
 
     # The delivered answer's own description, kept in the run directory rather than left in the
     # workspace. The sweep re-executes the analysis once per configuration and each execution
     # rewrites the workspace's result files, so after a run those hold the last configuration's
     # output rather than the answer that was delivered. Anything reading them afterwards -- a
     # report, an audit, a person -- would be reading a different analysis.
-    answer_path = directory / "answer.json"
-    answer_path.write_text(json.dumps(dict(run.analyst.result_meta), indent=2, default=str))
-    written["answer"] = answer_path
+    with part("answer"):
+        answer_path = directory / "answer.json"
+        answer_path.write_text(json.dumps(dict(run.analyst.result_meta), indent=2, default=str))
+        written["answer"] = answer_path
 
     # The floor is a distribution over a thousand resampling draws, and the report quotes one
     # number out of it. Written whole because the two things anyone does with a floor need the
     # rest: drawing it as a band rather than a line, which is what it is, and checking that the
     # quoted figure is the one the run claims. Neither is possible from a scalar in prose.
     if run.floor_detail:
-        floor_path = directory / "noise_floor.json"
-        floor_path.write_text(json.dumps(run.floor_detail, indent=2, default=str))
-        written["noise_floor"] = floor_path
+        with part("noise_floor"):
+            floor_path = directory / "noise_floor.json"
+            floor_path.write_text(json.dumps(run.floor_detail, indent=2, default=str))
+            written["noise_floor"] = floor_path
 
     # Same reasoning as the floor: the report quotes a handful of numbers out of a per-group
     # distribution, and anyone auditing which groups the discretion moved needs the rest.
     if run.equity:
-        from dataclasses import asdict, is_dataclass
+        with part("equity_spread"):
+            from dataclasses import asdict, is_dataclass
 
-        equity_path = directory / "equity_spread.json"
-        equity_path.write_text(
-            json.dumps(
-                {
-                    key: (asdict(value) if is_dataclass(value) else value)
-                    for key, value in run.equity.items()
-                },
-                indent=2,
-                default=str,
+            equity_path = directory / "equity_spread.json"
+            equity_path.write_text(
+                json.dumps(
+                    {
+                        key: (asdict(value) if is_dataclass(value) else value)
+                        for key, value in run.equity.items()
+                    },
+                    indent=2,
+                    default=str,
+                )
             )
-        )
-        written["equity_spread"] = equity_path
+            written["equity_spread"] = equity_path
 
     # The priority set now exists on disk, so the run has delivered. Set here because this is
     # where it becomes true: a run that reports itself as having produced nothing, while shipping
     # a ranking, a map and a report, teaches a reader to ignore the field.
-    run.manifest.delivered = True
+    run.manifest.delivered = "ranking" in written and "answer" in written
 
     # The agent saves its figures in its workspace, which is not this directory, so they are
     # copied here. This runs after its loop and before any figure of ours is written below.
-    drawn_by_agent = _copy_agent_figures(run, directory)
+    drawn_by_agent: list[Path] = []
+    with part("agent_figures"):
+        drawn_by_agent = _copy_agent_figures(run, directory)
 
-    # Registered before and outside the geometry branch. Nested inside it, a run whose units
-    # could not be matched to a staged layer -- which is a fact about OUR map, not about the
-    # agent's -- silently showed none of the figures the agent drew. One live run produced
-    # three good ones and displayed nothing.
-    if drawn_by_agent:
-        written["map"] = drawn_by_agent[0]
-        for extra, path in enumerate(drawn_by_agent[1:], start=2):
-            written[f"figure {extra}"] = path
-        # Deliberately NOT a "map:" note. The report renders those under "Outputs that could
-        # not be produced", and the agent drawing its own figures is the intended path, not a
-        # failure -- filing it there reads as though something went wrong on every good run.
-        run.manifest.notes.append(
-            f"figures: drawn by the agent for this question, copied to {AGENT_FIGURES}/ -- "
-            + ", ".join(p.name for p in drawn_by_agent)
-        )
-
-    geometry = _geometry_for(run)
-    if geometry is not None:
-        joined = geometry.merge(ranking, on="unit", how="left")
-        gj = directory / "ranking.geojson"
-        joined.to_file(gj, driver="GeoJSON")
-        written["geojson"] = gj
-
-        top = joined.nlargest(run.verified.k, "score")
-        tj = directory / f"priority_top{run.verified.k}.geojson"
-        top.to_file(tj, driver="GeoJSON")
-        written["priority"] = tj
-
-        try:
-            # Also when the agent drew figures of its own. Runs are read and compared side by
-            # side, and that needs one map drawn the same way in every run; the agent's figures
-            # are what it chose to show for this question, and they go beside this one, under
-            # "figure 1" onwards, rather than instead of it.
-            png = _write_map(
-                joined, directory / "priority_map.png", run.manifest.prompt, run.verified.k
-            )
-            if png:
-                if drawn_by_agent:
-                    written["figure 1"] = drawn_by_agent[0]
-                written["map"] = png
-        except Exception as exc:  # noqa: BLE001 -- a missing figure must not lose the run's data
-            # Recorded, not swallowed. Silently, this left the run shipping the sweep's
-            # frequency map as its only figure, which reads as though the diagnostic were the
-            # finding. The report's "Outputs that could not be produced" section reads this.
+        # Registered before and outside the geometry branch. Nested inside it, a run whose units
+        # could not be matched to a staged layer -- which is a fact about OUR map, not about the
+        # agent's -- silently showed none of the figures the agent drew. One live run produced
+        # three good ones and displayed nothing.
+        if drawn_by_agent:
+            written["map"] = drawn_by_agent[0]
+            for extra, path in enumerate(drawn_by_agent[1:], start=2):
+                written[f"figure {extra}"] = path
+            # Deliberately NOT a "map:" note. The report renders those under "Outputs that
+            # could not be produced", and the agent drawing its own figures is the intended
+            # path, not a failure -- filing it there reads as though something went wrong on
+            # every good run.
             run.manifest.notes.append(
-                f"map: the priority map could not be drawn ({type(exc).__name__}: {exc})"
+                f"figures: drawn by the agent for this question, copied to {AGENT_FIGURES}/ -- "
+                + ", ".join(p.name for p in drawn_by_agent)
             )
 
-        try:
-            frequency = geometry.copy()
-            frequency["selected_share"] = (
-                frequency["unit"].map(run.verified.selection_frequency).fillna(0.0)
-            )
-            plural = _unit_word(run)
-            written["frequency_map"] = _write_frequency_map(
-                frequency,
-                directory / "selection_frequency_map.png",
-                run.verified.configurations,
-                unit_word=plural[:-1] if plural.endswith("s") else plural,
-            )
-        except Exception:  # noqa: BLE001
-            pass
+    with part("maps"):
+        geometry = _geometry_for(run)
+        if geometry is not None:
+            joined = geometry.merge(ranking, on="unit", how="left")
+            gj = directory / "ranking.geojson"
+            joined.to_file(gj, driver="GeoJSON")
+            written["geojson"] = gj
 
-        try:
-            written.update(_write_alternative_maps(run, geometry, directory))
-        except Exception:  # noqa: BLE001
-            pass
+            top = joined.nlargest(run.verified.k, "score")
+            tj = directory / f"priority_top{run.verified.k}.geojson"
+            top.to_file(tj, driver="GeoJSON")
+            written["priority"] = tj
 
-    report_path = directory / "report.md"
-    report_path.write_text(_report(run))
-    written["report"] = report_path
+            try:
+                # Also when the agent drew figures of its own. Runs are read and compared side
+                # by side, and that needs one map drawn the same way in every run; the agent's
+                # figures are what it chose to show for this question, and they go beside this
+                # one, under "figure 1" onwards, rather than instead of it.
+                png = _write_map(
+                    joined, directory / "priority_map.png", run.manifest.prompt, run.verified.k
+                )
+                if png:
+                    if drawn_by_agent:
+                        written["figure 1"] = drawn_by_agent[0]
+                    written["map"] = png
+            except Exception as exc:  # noqa: BLE001 -- a missing figure must not lose the data
+                # Recorded, not swallowed. Silently, this left the run shipping the sweep's
+                # frequency map as its only figure, which reads as though the diagnostic were
+                # the finding. The report's "Outputs that could not be produced" section reads
+                # this.
+                run.manifest.notes.append(
+                    f"map: the priority map could not be drawn ({type(exc).__name__}: {exc})"
+                )
+
+            try:
+                frequency = geometry.copy()
+                frequency["selected_share"] = (
+                    frequency["unit"].map(run.verified.selection_frequency).fillna(0.0)
+                )
+                plural = _unit_word(run)
+                written["frequency_map"] = _write_frequency_map(
+                    frequency,
+                    directory / "selection_frequency_map.png",
+                    run.verified.configurations,
+                    unit_word=plural[:-1] if plural.endswith("s") else plural,
+                )
+            except Exception as exc:  # noqa: BLE001 -- a supplementary map, noted when missing
+                run.manifest.notes.append(
+                    "map: the selection frequency map could not be drawn "
+                    f"({type(exc).__name__}: {exc})"
+                )
+
+            try:
+                written.update(_write_alternative_maps(run, geometry, directory))
+            except Exception as exc:  # noqa: BLE001 -- a supplementary map, noted when missing
+                run.manifest.notes.append(
+                    f"map: the alternatives maps could not be drawn ({type(exc).__name__}: {exc})"
+                )
+
+    with part("report"):
+        report_path = directory / "report.md"
+        report_path.write_text(_report(run))
+        written["report"] = report_path
 
     # The review is written as its own two artefacts as well as being embedded in the report.
     # The JSON is what a calibration pass reads: every check carries a stable id and an
     # ``expert_agrees`` slot, so several people marking the same run produce comparable rows
     # without anyone hand-transcribing findings out of prose. The markdown is the same
     # assessment for a person who is not going to open a JSON file.
-    try:
+    with part("review"):
         from beacon.agent.verify import inert_choices
 
         assessment = review_of(
-            run, extra_findings=inert_choices(run.sweep, run.manifest, run.analysis_code, run.verified.k)
+            run,
+            extra_findings=inert_choices(
+                run.sweep, run.manifest, run.analysis_code, run.verified.k
+            ),
         )
         review_path = directory / "review.json"
         review_path.write_text(json.dumps(assessment.to_dict(), indent=2, default=str))
@@ -2092,38 +2255,24 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
         review_md = directory / "review.md"
         review_md.write_text(assessment.to_markdown())
         written["review_md"] = review_md
-    except Exception as exc:  # noqa: BLE001 -- a failed review must not lose a finished run
-        run.manifest.notes.append(f"review: could not be written ({type(exc).__name__}: {exc})")
 
-    sweep_rows = sweep_table_rows(run.sweep.results, run.verified.k)
-    import pandas as pd
+    with part("sweep"):
+        import pandas as pd
 
-    sweep_path = directory / "sweep.csv"
-    pd.DataFrame(sweep_rows).to_csv(sweep_path, index=False)
-    written["sweep"] = sweep_path
+        sweep_rows = sweep_table_rows(run.sweep.results, run.verified.k)
+        sweep_path = directory / "sweep.csv"
+        pd.DataFrame(sweep_rows).to_csv(sweep_path, index=False)
+        written["sweep"] = sweep_path
 
     # What each choice did and how the gate routed it, for whoever reads the run afterwards. Read
     # back instead of worked out again from the sweep and the report, which can disagree with the
     # gate. Never part of what an expert is shown: it says how the run was routed.
-    try:
+    with part("choice_effects"):
         effects_path = directory / "choice_effects.json"
         effects_path.write_text(json.dumps(choice_effects(run), indent=2))
         written["choice_effects"] = effects_path
-    except Exception as exc:  # noqa: BLE001 -- a finished run must not be lost to this record
-        run.manifest.notes.append(
-            f"choice_effects: could not be written ({type(exc).__name__}: {exc})"
-        )
 
-    manifest_path = directory / f"manifest-{run.manifest.run_id}.json"
-    manifest_path.write_text(json.dumps(run.manifest.to_dict(), indent=2, default=str))
-    written["manifest"] = manifest_path
-
-    # Every defect found in this system so far was found by watching a live run, and none of
-    # those runs left a record -- the terminal output they were read from is long gone. The
-    # call's Results section asks for a "discussion of failure cases"; this is its source.
-    # Wrapped because a run that produced a real answer must not lose it to a logging failure.
-    # The frontier and the curve it implies. Written before the transcript so a run that fails
-    # to log still ships the analysis products.
+    # The frontier and the curve it implies.
     trade = getattr(run, "tradeoff", None)
     if trade is not None and getattr(trade, "sweep", None):
         try:
@@ -2150,13 +2299,20 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
                 f"tradeoff: the curve could not be written ({type(exc).__name__}: {exc})"
             )
 
+    # Again, now with every note this function added and the delivered flag set.
+    write_records()
+
     try:
-        from beacon.agent.runlog import write_run_log
+        delivery_path = directory / DELIVERY_FILE
+        delivery_path.write_text(json.dumps({
+            "complete": not failures,
+            "written": {name: Path(path).name for name, path in sorted(written.items())},
+            "failed": failures,
+        }, indent=2))
+        written["delivery"] = delivery_path
+    except Exception:  # noqa: BLE001 -- the manifest and the batch record still say what failed
+        traceback.print_exc()
 
-        written["transcript"] = write_run_log(run, directory, model=model)
-    except Exception as exc:  # noqa: BLE001
-        run.manifest.notes.append(
-            f"transcript: the run log could not be written ({type(exc).__name__}: {exc})"
-        )
-
+    if failures:
+        raise OutputsIncomplete(failures, written)
     return written

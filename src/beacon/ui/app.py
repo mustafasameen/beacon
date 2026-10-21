@@ -288,7 +288,16 @@ def _ask(run, run_dir: Path) -> bool:
             answers=answers,
             announce_summary=False,
         )
-        written = write_outputs(run, run_dir)
+        from beacon.agent.orchestrate import OutputsIncomplete
+
+        try:
+            written = write_outputs(run, run_dir)
+        except OutputsIncomplete as exc:
+            written = exc.written
+            st.warning(
+                "Some outputs could not be written: "
+                + ", ".join(failure["part"] for failure in exc.failures)
+            )
         (run_dir / "transcript.md").write_text(render_transcript(run))
         import pickle
 
