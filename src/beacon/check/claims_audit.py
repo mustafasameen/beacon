@@ -18,7 +18,8 @@ The rules, by kind:
   For the answer, when its score column is not in the dictionary, the kind is the one its lineage
   derived (:mod:`beacon.check.lineage`, ``lineage.json``), and undecidable without one.
   :func:`audit_answer_label` checks answer.json's own ``what`` that way, and
-  :func:`audit_choice_labels` reads a recorded choice's name as the label of the column it took.
+  :func:`audit_choice_labels` reads a recorded choice's name as the label of the column it took,
+  and the question a person was asked about it as a second, separate label.
 * ``robustness``: the output claimed to be stable must be one the sweep measured: the top-k set
   for a ranking, ``answer_value`` for a single number, or the answer as one recorded choice that
   the sweep varied moves. A referent that is not the answer, a recorded choice or a known output
@@ -418,11 +419,13 @@ def audit_choice_labels(run_dir: Path, dictionary: FieldDictionary) -> list[Audi
     A choice named ``life_safety_metric`` that took a dollar column has labelled a money column as
     people, whatever its report says later. Only choices whose taken value is a column the field
     dictionary documents for a source the run fetched are audited. The label is the choice's name
-    with underscores read as spaces and, when a person was asked, the question they were shown;
-    never the rationale, which is the agent's own account. Each alternative that is a documented
-    column is audited the same way, and the evidence says whether any of them holds a kind the
-    label names: a choice that offered no column of the right kind could not have been answered
-    consistently. A run whose files cannot be read has no choices to audit.
+    with underscores read as spaces, as claim ``choice.<name>``. When a person was asked, the
+    question they were shown is audited as its own claim, ``choice.<name>.question``, and the two
+    verdicts stand apart: the kinds the two texts name are never pooled. The rationale is never
+    read; it is the agent's own account. Each alternative that is a documented column is audited
+    the same way, and the evidence says whether any of them holds a kind the label names: a choice
+    that offered no column of the right kind could not have been answered consistently. A run
+    whose files cannot be read has no choices to audit.
     """
     try:
         run = _Run.read(Path(run_dir))
@@ -435,39 +438,57 @@ def audit_choice_labels(run_dir: Path, dictionary: FieldDictionary) -> list[Audi
         if not isinstance(taken, str) or not dictionary.definitions(taken, fetched):
             continue
         name = str(choice.get("name") or "")
+        alternatives = choice.get("alternatives") or []
         label = " ".join(name.replace("_", " ").split())
+        results.append(
+            _choice_label(run, dictionary, f"choice.{name}", name, label, taken, alternatives)
+        )
         question = str(choice.get("question") or "").strip()
         if question and choice.get("settled_by") == "human":
-            label = f"{label}. {question}"
-        claim = LinkedClaim(f"choice.{name}", label, "metric_label", taken)
-        verdict, reason, evidence = _metric_label(run, claim, dictionary)
-        named = set(evidence.get("label_kinds") or [])
-        offered = []
-        for alternative in choice.get("alternatives") or []:
-            if not isinstance(alternative, str) or not dictionary.definitions(alternative):
-                continue
-            other = LinkedClaim(claim.claim_id, label, "metric_label", alternative)
-            alt_verdict, _reason, alt_evidence = _metric_label(run, other, dictionary)
-            offered.append({
-                "column": alternative,
-                "verdict": alt_verdict,
-                "column_kinds": alt_evidence.get("column_kinds") or [],
-            })
-        matching = [o["column"] for o in offered if named & set(o["column_kinds"])]
-        if named:
-            reason += (
-                f"; the alternatives {', '.join(matching)} hold {_listed(named)}"
-                if matching
-                else f"; no offered alternative is a {_listed(named)} column"
-            )
-        evidence |= {
-            "label": label,
-            "choice": name,
-            "alternatives": offered,
-            "alternative_matches_label": bool(matching),
-        }
-        results.append(_result(claim, verdict, reason, {"rule": "metric_label", **evidence}))
+            results.append(_choice_label(
+                run, dictionary, f"choice.{name}.question", name, question, taken, alternatives
+            ))
     return results
+
+
+def _choice_label(
+    run: _Run,
+    dictionary: FieldDictionary,
+    claim_id: str,
+    name: str,
+    label: str,
+    taken: str,
+    alternatives: list[Any],
+) -> AuditResult:
+    """One text a choice gives the column it took, audited against it and its alternatives."""
+    claim = LinkedClaim(claim_id, label, "metric_label", taken)
+    verdict, reason, evidence = _metric_label(run, claim, dictionary)
+    named = set(evidence.get("label_kinds") or [])
+    offered = []
+    for alternative in alternatives:
+        if not isinstance(alternative, str) or not dictionary.definitions(alternative):
+            continue
+        other = LinkedClaim(claim_id, label, "metric_label", alternative)
+        alt_verdict, _reason, alt_evidence = _metric_label(run, other, dictionary)
+        offered.append({
+            "column": alternative,
+            "verdict": alt_verdict,
+            "column_kinds": alt_evidence.get("column_kinds") or [],
+        })
+    matching = [o["column"] for o in offered if named & set(o["column_kinds"])]
+    if named:
+        reason += (
+            f"; the alternatives {', '.join(matching)} hold {_listed(named)}"
+            if matching
+            else f"; no offered alternative is a {_listed(named)} column"
+        )
+    evidence |= {
+        "label": label,
+        "choice": name,
+        "alternatives": offered,
+        "alternative_matches_label": bool(matching),
+    }
+    return _result(claim, verdict, reason, {"rule": "metric_label", **evidence})
 
 
 def _column_of(run: _Run, referent: str) -> str | None:

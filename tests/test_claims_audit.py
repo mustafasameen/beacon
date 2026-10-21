@@ -275,7 +275,7 @@ def test_only_choices_that_took_a_column_of_a_fetched_source_are_audited(tmp_pat
     assert audit_choice_labels(run, DICTIONARY) == []
 
 
-def test_the_question_is_read_only_when_a_person_was_asked(tmp_path):
+def test_the_question_is_its_own_claim_only_when_a_person_was_asked(tmp_path):
     asked = "Which column measures dollar loss?"
     run = _run(tmp_path, fetched=("made_up_hazard",), choices=[
         _metric_choice("life_safety_metric", "LOSS_X", ["POP_N"], question=asked,
@@ -284,13 +284,20 @@ def test_the_question_is_read_only_when_a_person_was_asked(tmp_path):
                        rationale="dollar loss is what matters"),
     ])
 
-    asked_result, unasked_result = audit_choice_labels(run, DICTIONARY)
+    results = {r.claim_id: r for r in audit_choice_labels(run, DICTIONARY)}
 
-    assert asked_result.evidence["label"] == f"life safety metric. {asked}"
-    assert set(asked_result.evidence["label_kinds"]) == {"money", "people"}
-    assert asked_result.verdict == "consistent"
-    assert unasked_result.evidence["label"] == "harm metric"            # no question, no rationale
-    assert unasked_result.verdict == "undecidable"
+    assert set(results) == {
+        "choice.life_safety_metric", "choice.life_safety_metric.question", "choice.harm_metric",
+    }
+    name = results["choice.life_safety_metric"]
+    question = results["choice.life_safety_metric.question"]
+    assert name.evidence["label"] == "life safety metric"
+    assert name.evidence["label_kinds"] == ["people"] and name.verdict == "inconsistent"
+    assert question.evidence["label"] == asked
+    assert question.evidence["label_kinds"] == ["money"] and question.verdict == "consistent"
+    unasked = results["choice.harm_metric"]
+    assert unasked.evidence["label"] == "harm metric"                # no question, no rationale
+    assert unasked.verdict == "undecidable"
 
 
 def test_unreadable_files_leave_the_run_labels_unaudited_not_raised(tmp_path):
