@@ -1812,7 +1812,8 @@ def _check_sentinel_propagation(
         )
         if id_column is None or not (read & fields):
             continue
-        columns = sorted((read - masked) & fields)
+        # the id column is read alongside, and a code that also subscripts it would ask for it twice
+        columns = sorted(((read - masked) & fields) - {id_column})
         if not columns:
             looked += 1
             continue

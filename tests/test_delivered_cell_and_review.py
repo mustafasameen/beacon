@@ -168,6 +168,7 @@ READS = "t = beacon_ws.load('made_up')\nt['score'] = t['EP_MADE'] * 2\n"
     ("code", "verdict"),
     [
         (READS, "fail"),
+        (READS + "ids = t['GEOID']\n", "fail"),
         (READS.replace("t['score']", "t = t[t['EP_MADE'] >= 0]\nt['score']"), "pass"),
         (READS.replace(".load('made_up')", ".load('made_up').replace(-999, float('nan'))"),
          "pass"),
