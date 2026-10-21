@@ -323,17 +323,58 @@ def test_stability_under_one_choice_compares_configurations_that_differ_only_in_
     assert _verdict(stable, _claim("robustness", "fill", "robust to the fill")) == "undecidable"
 
 
-def test_stability_under_a_choice_the_sweep_did_not_vary_is_inconsistent(tmp_path):
+def test_stability_under_a_choice_the_sweep_did_not_vary_is_undecidable(tmp_path):
     rows = _ranking_sweep(*["U01|U02"] * 3)
     for row in rows:
         row["pinned"] = 3
     run = _run(tmp_path, choices=[WEIGHTING, FILL, PINNED], sweep=rows)
 
-    assert _verdict(run, _claim("robustness", "pinned", "robust to it")) == "inconsistent"
+    one_level = audit_claim(run, _claim("robustness", "pinned", "robust to it"), DICTIONARY)
+    assert one_level.verdict == "undecidable"
+    assert one_level.reason == "the sweep did not vary 'pinned'"
+    assert one_level.evidence["levels"] == ["3"]
 
     rows = _ranking_sweep(*["U01|U02"] * 3)
-    absent = _run(tmp_path, choices=[WEIGHTING, FILL, PINNED], sweep=rows)
-    assert _verdict(absent, _claim("robustness", "pinned", "robust to it")) == "inconsistent"
+    absent = _run(tmp_path / "absent", choices=[WEIGHTING, FILL, PINNED], sweep=rows)
+    not_in_sweep = audit_claim(absent, _claim("robustness", "pinned", "robust to it"), DICTIONARY)
+    assert not_in_sweep.verdict == "undecidable"
+    assert not_in_sweep.reason == "the sweep did not vary 'pinned'"
+
+
+def test_a_choice_that_took_one_level_among_the_configurations_that_ran_was_not_varied(tmp_path):
+    rows = _ranking_sweep(*["U01|U02"] * 3, ok=[True, False, False])
+    run = _run(tmp_path, choices=[WEIGHTING, FILL], sweep=rows)
+
+    result = audit_claim(run, _claim("robustness", "weighting", "robust to the weighting"),
+                         DICTIONARY)
+
+    assert result.verdict == "undecidable"
+    assert result.reason == "the sweep did not vary 'weighting'"
+
+
+def test_a_sweep_with_one_configuration_that_ran_compares_nothing(tmp_path):
+    one = _run(tmp_path, sweep=_ranking_sweep("U01|U02"))
+    others_failed = _run(
+        tmp_path / "failed",
+        sweep=_ranking_sweep(*["U01|U02"] * 3, ok=[True, False, False]),
+    )
+    number = _run(tmp_path / "number", kind="number", value=7.0, sweep=[
+        {"weighting": 0.2, "ok": True, "top_k": "(the answer)", "answer_value": 7.0},
+    ])
+
+    for run, referents in ((one, ("answer", "top_k")), (others_failed, ("answer", "top_k")),
+                           (number, ("answer", "answer_value"))):
+        for referent in referents:
+            result = audit_claim(run, _claim("robustness", referent, "it is stable"), DICTIONARY)
+            assert result.verdict == "undecidable", (run, referent)
+            assert "only one configuration" in result.reason
+            assert result.evidence["configurations"] == 1
+
+
+def test_two_configurations_that_agree_are_still_enough_to_call_an_output_stable(tmp_path):
+    run = _run(tmp_path, sweep=_ranking_sweep("U01|U02", "U01|U02"))
+
+    assert _verdict(run, _claim("robustness", "answer", "it is stable")) == "consistent"
 
 
 def test_a_choice_never_varied_alone_cannot_be_judged_by_rule(tmp_path):

@@ -17,12 +17,16 @@ The rules, by kind:
   when either side names no kind at all. Never string similarity between label and definition.
 * ``robustness``: the output claimed to be stable must be one the sweep measured: the top-k set
   for a ranking, ``answer_value`` for a single number, or the answer as one recorded choice that
-  the sweep varied moves. A referent that names a known output the sweep did not measure is
-  inconsistent. The known outputs are ``top_k``, ``answer_value``, the columns of
+  the sweep varied moves. A referent that is not the answer, a recorded choice or a known output
+  is undecidable; the known outputs are ``top_k``, ``answer_value``, the columns of
   ``ranking.csv``, the score columns ``answer.json`` names, and the files in the run directory.
-  A referent that names none of them, and no recorded choice, is undecidable. A measured output
-  that stayed the same in every configuration that ran is consistent; one that moved is
-  undecidable here, because whether it moved too much for the wording is a judgement.
+  Any other referent is inconsistent when nothing was measured: no sweep.csv, no configuration
+  that ran, or a known output the sweep did not measure. A measured output that stayed the same
+  in every configuration that ran is consistent when at least two ran; with one there is nothing
+  to compare, so it is undecidable. A recorded choice the sweep did not vary, because sweep.csv
+  lacks it or it took one level among the configurations that ran, is undecidable. An output
+  that moved is undecidable here, because whether it moved too much for the wording is a
+  judgement.
 * ``noise_floor``: a statement is read by what it claims. One that quotes a number is compared
   with the floor: a floor computed over top-k sets is inconsistent with a single-number answer,
   a number quoted when no floor was measured is inconsistent, and a number quoted for a measured
@@ -398,6 +402,13 @@ def _known_outputs(run: _Run) -> set[str]:
 
 
 def _stability(outputs: list[Any], described: str, measured: str):
+    if len(outputs) == 1:
+        return (
+            "undecidable",
+            "only one configuration of the sweep ran, so there is nothing to compare "
+            f"{described} with",
+            {"configurations": 1},
+        )
     distinct = _distinct(outputs)
     evidence: dict[str, Any] = {"configurations": len(outputs), "distinct_outputs": len(distinct)}
     if len(distinct) == 1:
@@ -422,14 +433,11 @@ def _stability(outputs: list[Any], described: str, measured: str):
 
 
 def _stable_under(run: _Run, ran: list, choice: str, measured: str, described: str):
-    if choice not in ran[0]:
-        return "inconsistent", f"the sweep did not vary {choice!r}", {"choice": choice}
-    levels = {row[choice] for row in ran}
+    levels = {row[choice] for row in ran} if choice in ran[0] else set()
     if len(levels) < 2:
         return (
-            "inconsistent",
-            f"{choice!r} took one value in every configuration that ran, so its effect was not "
-            "measured",
+            "undecidable",
+            f"the sweep did not vary {choice!r}",
             {"choice": choice, "levels": sorted(levels)},
         )
     if measured not in ran[0]:
