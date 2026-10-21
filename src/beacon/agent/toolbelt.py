@@ -550,7 +550,9 @@ def make_ask_person_tool(
     ``None`` when no person is reachable. With no answerer the question is still recorded and
     the agent's own recommendation stands, marked as having been nobody's decision -- a batch
     run that blocked forever on an unanswerable question would be worse than one that proceeds
-    and says plainly that it was never asked.
+    and says plainly that it was never asked. An answerer that is not a person carries an
+    ``answered_by`` label (a batch run's answerer is ``batch-default``); what it picks is bound
+    like any answer but recorded as a default under that label, never as a person's choice.
     """
 
     # What has already been put to a person on this run, so the same decision is not asked
@@ -734,6 +736,9 @@ def make_ask_person_tool(
         tick(question, tool_input.get("also_settles"))
 
         answer = None
+        # An answerer that is not a person says so with an ``answered_by`` label, and what it
+        # picks is recorded as a default under that label rather than as a person's answer.
+        automatic = str(getattr(answerer, "answered_by", "") or "").strip()
         if answerer is not None:
             try:
                 answer = answerer(payload)
@@ -745,7 +750,9 @@ def make_ask_person_tool(
         # person who typed "2" was recorded as never having answered.
         resolved = resolve_answer(answer, options)
         said = ""
-        if resolved is not None:
+        if resolved is not None and automatic:
+            settled_by, taken = Settlement.DEFAULT, resolved
+        elif resolved is not None:
             settled_by, taken = Settlement.HUMAN, resolved
         else:
             settled_by, taken = Settlement.DEFAULT, recommended
@@ -791,12 +798,21 @@ def make_ask_person_tool(
                 said=said,
             )
         )
-        manifest.note(
-            f"ask_person [{gap_kind}] {choice_name}: {question} -> {taken!r} "
-            f"({'a person chose this' if settled_by is Settlement.HUMAN else 'nobody was asked; the agent proposed it'})"
-        )
+        chose_for_nobody = bool(automatic) and resolved is not None
+        if settled_by is Settlement.HUMAN:
+            how = "a person chose this"
+        elif chose_for_nobody:
+            how = f"answered by {automatic}; nobody was asked"
+        else:
+            how = "nobody was asked; the agent proposed it"
+        manifest.note(f"ask_person [{gap_kind}] {choice_name}: {question} -> {taken!r} ({how})")
         if settled_by is Settlement.HUMAN:
             who = "A person chose this."
+        elif chose_for_nobody:
+            who = (
+                f"No person was asked: {automatic} chose {taken!r} on their behalf, and the run "
+                "records it as a default, not as a person's answer."
+            )
         elif said:
             who = (
                 f"A person answered {said!r}, which is not one of the options you offered, so it "
@@ -811,7 +827,9 @@ def make_ask_person_tool(
         result = {
             "answer": taken,
             "answered_by": (
-                "human" if settled_by is Settlement.HUMAN else ("unmatched" if said else "nobody")
+                "human"
+                if settled_by is Settlement.HUMAN
+                else automatic if chose_for_nobody else ("unmatched" if said else "nobody")
             ),
             "said": said,
             "choice_name": choice_name,

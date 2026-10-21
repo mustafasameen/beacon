@@ -292,7 +292,8 @@ class AgentResult:
     #: from ``hit_step_cap``: the budget was not spent, the answer was abandoned.
     stopped: bool = False
     #: Token counts per model call, in order, including repair calls. What a run cost is
-    #: otherwise invisible: the endpoint reports it on every response and nothing kept it.
+    #: otherwise invisible: the endpoint reports it on every response and nothing kept it. An
+    #: empty entry is a call whose response reported no usage, which is unknown, not free.
     usage: list[dict[str, int]] = field(default_factory=list)
 
 
@@ -669,9 +670,9 @@ class AgentRuntime:
                 if _is_truncated_stream(response):
                     _REJECTS_STREAMING.add(self.model)
                     response = self._send_unstreamed(build())
-            counts = _usage_of(response)
-            if counts:
-                getattr(self, "_usage", []).append(counts)
+            # One entry per call, empty when the response reported no usage, so a call that
+            # cost something unknown is still counted rather than missing from the record.
+            getattr(self, "_usage", []).append(_usage_of(response))
             return response
 
         kwargs = build()
