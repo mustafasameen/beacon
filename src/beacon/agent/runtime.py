@@ -267,6 +267,9 @@ class ToolCallRecord:
     input: dict[str, Any]
     output: Any
     is_error: bool
+    #: What the tool had done when a check after it refused the call, if anything: the code
+    #: ran and its result stands, and only the gate's objection went back to the model.
+    ran: Any = None
 
 
 @dataclass
@@ -763,6 +766,7 @@ def _execute_tool(block: Any, tool_by_name: dict[str, ToolSpec]) -> ToolCallReco
             input=fallback_input,
             output=str(exc),
             is_error=True,
+            ran=getattr(exc, "ran", None),
         )
     return ToolCallRecord(
         tool_use_id=tool_use_id, name=name, input=parsed_input, output=output, is_error=False

@@ -50,6 +50,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from itertools import pairwise
+from pathlib import Path
 from typing import Any, Literal
 
 from beacon.check import critic as legacy_critic
@@ -570,6 +571,8 @@ def _normalise_layers(layers: Any) -> dict[str, dict[str, Any]]:
                 "fields": list(getattr(spec, "fields", []) or []),
                 "epsg": getattr(spec, "epsg", None),
                 "source": getattr(spec, "source", ""),
+                "path": str(getattr(spec, "path", "") or ""),
+                "format": getattr(spec, "format", ""),
             }
     return out
 
@@ -1691,6 +1694,219 @@ def _check_uncertainty(manifest: Manifest, sensitivity: Sensitivity | None) -> l
 # --------------------------------------------------------------------------------------
 
 
+def _check_unrecorded_data_handling(analysis_code: str | None) -> list[Check]:
+    """Missing-data and filtering values the delivered code holds as literals.
+
+    The run notes each one when the cell that saves the answer runs, and asks for it to be
+    recorded as a choice or marked structural. Whatever is still a literal in the delivered code
+    was never varied by the sweep, so the reported robustness says nothing about it.
+    """
+    check_id = "uncertainty.unrecorded_data_handling"
+    title = "Missing-data and filtering decisions are recorded choices"
+    if not analysis_code:
+        return [Check(
+            id=check_id, dimension="uncertainty", title=title, verdict="not_checked",
+            finding="The delivered analysis code did not reach this review.", confidence="low",
+        )]
+    from beacon.agent.data_handling import scan
+
+    found = scan(analysis_code)
+    if not found.flagged:
+        marked = len(found.structural)
+        return [Check(
+            id=check_id, dimension="uncertainty", title=title, verdict="pass",
+            finding=(
+                "Every missing-data or filtering value in the delivered code is read through a "
+                "recorded choice"
+                + (f" or marked structural ({marked} marked)." if marked else ".")
+            ),
+        )]
+    return [Check(
+        id=check_id,
+        dimension="uncertainty",
+        title=title,
+        verdict="warning",
+        finding=(
+            f"{len(found.flagged)} missing-data or filtering decision(s) in the delivered code "
+            "are literals that are neither recorded choices nor marked structural, so the sweep "
+            "never varied them and the reported robustness does not cover them."
+        ),
+        evidence="; ".join(flag.describe() for flag in found.flagged[:10]),
+        remedy=(
+            "Record each as a choice with its alternatives and read it through "
+            "beacon_ws.choice, or mark the line `# structural: <reason>`."
+        ),
+        expert_action=(
+            "Judge whether each listed value could reasonably have been set differently; if it "
+            "could, treat the answer's stability as unmeasured along it."
+        ),
+        confidence="medium",
+    )]
+
+
+#: Values publishers write in place of a number they could not report: the SVI's -999 and its
+#: wider variants, and the American Community Survey's negative annotation codes.
+PUBLISHER_SENTINELS = frozenset({
+    -999.0, -9999.0, -99999.0, -111111111.0, -222222222.0, -333333333.0, -555555555.0,
+    -666666666.0, -888888888.0, -999999999.0,
+})
+
+#: Calls that, applied to a column, remove or replace a code before it is used.
+_MASKING_CALLS = frozenset({
+    "replace", "where", "mask", "isin", "clip", "between", "gt", "ge", "lt", "le", "eq", "ne",
+})
+
+
+def _check_sentinel_propagation(
+    analysis_code: str | None, layers: dict[str, Any] | None, ranking: Any, meta: dict[str, Any]
+) -> list[Check]:
+    """Units scored from a publisher's missing-value code in a column the analysis reads.
+
+    A code such as -999 is not a value, and arithmetic on it produces a score that looks like
+    any other. For each staged layer, the columns the code reads by name are searched for the
+    codes; a unit carrying one in a column the code never masks, and still holding a finite
+    score in the delivered ranking, is reported by its id. A column counts as masked when the
+    code compares it, replaces values in it or bounds it, or replaces codes across a whole table.
+    """
+    check_id = "data.sentinel_propagation"
+    title = "Publisher missing-value codes do not reach the answer"
+
+    def not_checked(why: str) -> list[Check]:
+        return [Check(
+            id=check_id, dimension="data_validity", title=title, verdict="not_checked",
+            finding=why, confidence="low",
+        )]
+
+    if not analysis_code or ranking is None or not layers:
+        return not_checked("The analysis code, the ranking or the staged layers did not reach "
+                           "this review.")
+    import ast
+
+    try:
+        tree = ast.parse(analysis_code)
+    except SyntaxError:
+        return not_checked("The delivered analysis code does not parse.")
+    read, masked, masks_all = _columns_read_and_masked(tree)
+    if masks_all or not read:
+        return [Check(
+            id=check_id, dimension="data_validity", title=title, verdict="pass",
+            finding=(
+                "The code replaces codes across whole tables."
+                if masks_all
+                else "The code reads no column by name."
+            ),
+        )]
+
+    scored = _finite_scores(ranking, meta)
+    if not scored:
+        return not_checked("The delivered ranking holds no finite scores to compare.")
+    carrying: dict[str, set[str]] = {}
+    looked = 0
+    for name, spec in layers.items():
+        fields = {str(f) for f in spec.get("fields") or []}
+        path = Path(str(spec.get("path") or ""))
+        id_column = next(
+            (c for c in (meta.get("source_unit_column"), "GEOID", "FIPS", "GEO_ID")
+             if c and c in fields),
+            None,
+        )
+        if id_column is None or not (read & fields):
+            continue
+        columns = sorted((read - masked) & fields)
+        if not columns:
+            looked += 1
+            continue
+        if not path.is_file() or spec.get("format") not in ("parquet", "geoparquet"):
+            continue
+        import pandas as pd
+
+        try:
+            frame = pd.read_parquet(path, columns=[id_column, *columns])
+        except Exception:  # noqa: BLE001 -- an unreadable layer is not checked, not a crash
+            continue
+        looked += 1
+        for column in columns:
+            codes = pd.to_numeric(frame[column], errors="coerce").isin(PUBLISHER_SENTINELS)
+            for unit in frame.loc[codes, id_column].astype(str):
+                carrying.setdefault(unit, set()).add(f"{name}.{column}")
+    if not looked:
+        return not_checked("No staged layer could be matched to the ranked units by an id column.")
+    hits = sorted(unit for unit in carrying if unit in scored)
+    if not hits:
+        return [Check(
+            id=check_id, dimension="data_validity", title=title, verdict="pass",
+            finding="No ranked unit carries a publisher code in a column the code reads unmasked.",
+        )]
+    return [Check(
+        id=check_id,
+        dimension="data_validity",
+        title=title,
+        verdict="fail",
+        finding=(
+            f"{len(hits)} ranked unit(s) carry a publisher missing-value code in a column the "
+            "analysis reads and never masks, and still received a finite score."
+        ),
+        evidence="; ".join(f"{u}: {', '.join(sorted(carrying[u]))}" for u in hits[:10]),
+        remedy=(
+            "Mask the codes before computing the score (replace them with a missing value, or "
+            "keep only values the quantity can take), through a recorded choice."
+        ),
+        expert_action="Check the listed units' scores; each was computed from a code, not data.",
+    )]
+
+
+def _columns_read_and_masked(tree: Any) -> tuple[set[str], set[str], bool]:
+    """Columns the code reads by name, those it masks, and whether it masks whole tables."""
+    import ast
+
+    def names_in(node: Any) -> set[str]:
+        found: set[str] = set()
+        for child in ast.walk(node):
+            if not isinstance(child, ast.Subscript):
+                continue
+            index = child.slice
+            items = index.elts if isinstance(index, (ast.Tuple, ast.List)) else [index]
+            found |= {
+                i.value for i in items if isinstance(i, ast.Constant) and isinstance(i.value, str)
+            }
+        return found
+
+    read = names_in(tree)
+    masked: set[str] = set()
+    masks_all = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            masked |= names_in(node)
+        elif isinstance(node, ast.Call):
+            if any(k.arg == "na_values" for k in node.keywords):
+                masks_all = True
+            func = node.func
+            if not isinstance(func, ast.Attribute) or func.attr not in _MASKING_CALLS:
+                continue
+            if func.attr == "replace" and not (
+                isinstance(func.value, ast.Subscript) and names_in(func.value)
+            ):
+                masks_all = True
+            masked |= names_in(func.value) | {
+                n for arg in [*node.args, *(k.value for k in node.keywords)] for n in names_in(arg)
+            }
+    return read, masked, masks_all
+
+
+def _finite_scores(ranking: Any, meta: dict[str, Any]) -> set[str]:
+    """The ranked units whose score is a finite number."""
+    columns = list(getattr(ranking, "columns", []))
+    unit = "unit" if "unit" in columns else meta.get("unit_column")
+    score = "score" if "score" in columns else meta.get("score_column")
+    if unit not in columns or score not in columns:
+        return set()
+    import pandas as pd
+
+    values = pd.to_numeric(ranking[score], errors="coerce")
+    finite = values.notna() & values.abs().ne(float("inf"))
+    return {str(u) for u in ranking.loc[finite, unit]}
+
+
 def _check_external_evidence() -> list[Check]:
     """Reported as unimplemented rather than omitted.
 
@@ -1732,6 +1948,7 @@ def run(
     layers: dict[str, Any] | None = None,
     top_k: list[str] | None = None,
     extra_findings: list[Finding] | None = None,
+    analysis_code: str | None = None,
 ) -> Review:
     """Review one finished run and recommend what should happen to it.
 
@@ -1741,16 +1958,19 @@ def run(
 
     ``extra_findings`` folds in problems found elsewhere -- the existing critic's output, and
     the code-level checks in :mod:`beacon.agent.verify` -- so one review covers the run rather
-    than a reader assembling three lists.
+    than a reader assembling three lists. ``analysis_code`` is the delivered analysis, the cell
+    the sweep replayed; the checks that read code report ``not_checked`` without it.
     """
     meta = dict(result_meta or {})
     layers = _normalise_layers(layers)
     checks: list[Check] = []
     checks += _check_task_alignment(manifest, meta, ranking, layers)
     checks += _check_data_validity(manifest, meta, ranking, layers, state=state)
+    checks += _check_sentinel_propagation(analysis_code, layers, ranking, meta)
     checks += _check_spatial_consistency(manifest, meta, layers, state)
     checks += _check_computation(meta, ranking, top_k)
     checks += _check_uncertainty(manifest, sensitivity)
+    checks += _check_unrecorded_data_handling(analysis_code)
     checks += _check_external_evidence()
 
     # The existing critic keeps running. It is deterministic, already trusted, and covers

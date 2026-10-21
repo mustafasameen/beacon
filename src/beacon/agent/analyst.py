@@ -30,6 +30,7 @@ from typing import Any
 
 import pandas as pd
 
+from beacon.agent import data_handling
 from beacon.agent.preflight import Preflight, make_declare_tool
 from beacon.agent.runtime import AgentResult, AgentRuntime
 from beacon.agent.toolbelt import make_ask_person_tool, make_fetch_tool, make_inspect_tool
@@ -355,6 +356,11 @@ Rules that matter:
 two things against each other -- a composite that already blends them will double-count.
 - If the request is ambiguous in a way that changes the answer, record the reading you took as a \
 choice with its alternatives rather than picking silently.
+- Treat missing data and filters the same way. A fill value, a missing-value code, a threshold \
+that drops rows and a clip bound are each a choice: record it with its alternatives and read it \
+through beacon_ws.choice. A literal that is structural rather than a choice, such as a code the \
+publisher documents as missing, stays a literal with `# structural: <reason>` at the end of its \
+line.
 - If the request contradicts itself, or supports two readings that give different answers, or \
 turns on what matters rather than what is true, call ask_person BEFORE you commit to a reading. \
 Ask because of the kind of gap it is, not because you feel unsure -- a contradiction has no \
@@ -566,6 +572,9 @@ def build_tools(
     #: The last code that saved a result, so record_choice can check a late choice
     #: against it. Shared between the two tools rather than recomputed.
     state: dict[str, str] = {}
+    #: The data-handling notes already written, so a cell run several times does not repeat
+    #: itself in the record.
+    noted: set[tuple[str, ...]] = set()
     run_code = make_run_code_tool(
         sandbox=sandbox,
         manifest=manifest,
@@ -595,13 +604,17 @@ def build_tools(
         code = payload.get("code") or ""
         if _saves_the_answer(code):
             state["saved_code"] = code
+        advice = _literal_advice(result, code)
+        if advice and isinstance(result, dict):
+            earlier = result.get("note")
+            result = {**result, "note": f"{earlier}\n\n{advice}" if earlier else advice}
         unbound = _unbound_choices(manifest, code)
         if unbound and _saves_the_answer(code):
             named = ", ".join(repr(c.name) for c in unbound)
             lines = "\n".join(
                 f"    {c.name} = beacon_ws.choice({c.name!r}, {c.taken!r})" for c in unbound
             )
-            raise ToolError(
+            message = (
                 f"the analysis saved a result without reading {named}. Each was recorded with "
                 "alternatives, so the code must read it rather than hard-code it -- otherwise "
                 "the run cannot show what the other options would have done.\n\n"
@@ -612,7 +625,41 @@ def build_tools(
                 "think one is not really discretionary, bind it anyway and say so in its "
                 "rationale."
             )
+            # The cell ran and its answer stands, so what ran goes with the refusal: the replay
+            # and the rebuild select the cell that produced the delivered answer, and this is it.
+            raise ToolError(f"{message}\n\n{advice}" if advice else message, ran=result)
         return result
+
+    def _literal_advice(result: Any, code: str) -> str:
+        """Note each missing-data or filtering literal in the answer cell; never refuse it.
+
+        Only the cell that saves the answer is scanned, and only when it ran: it is the cell
+        the sweep replays, so it is the only place a recorded choice can be varied. The code
+        scanned is the code that actually ran, which differs from the agent's when the repair
+        loop rewrote it. The call stays a success, so the replay keeps the delivered cell; each
+        literal is written to the run's notes once, and those left in the delivered code are
+        listed by the review.
+        """
+        ran = result.get("source") if isinstance(result, dict) else None
+        ran = ran if isinstance(ran, str) and ran.strip() else code
+        if not (isinstance(result, dict) and result.get("ok")) or not _saves_the_answer(ran):
+            return ""
+        found = data_handling.scan(ran)
+        for flag, reason in found.structural:
+            if ("structural", *flag.key, reason) not in noted:
+                noted.add(("structural", *flag.key, reason))
+                manifest.note(
+                    f"data handling: line {flag.line} `{flag.text}` is kept as structural: "
+                    f"{reason}"
+                )
+        for flag in found.flagged:
+            if ("flagged", *flag.key) not in noted:
+                noted.add(("flagged", *flag.key))
+                manifest.note(
+                    f"data handling: {flag.describe()}; not recorded as a choice or marked "
+                    "structural, so the sweep cannot vary it."
+                )
+        return data_handling.note_for(found.flagged) if found.flagged else ""
 
     guarded = ToolSpec(
         name=run_code.name,
