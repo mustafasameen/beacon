@@ -3,7 +3,10 @@
 Each claim gets a runtime of its own, so nothing one check saw or concluded reaches the next.
 The three tools work on the verifier's copy of the run and change nothing in it: ``list_files``
 and ``read_file`` only read, and ``probe`` runs in :mod:`beacon.sandbox` on a fresh copy of the
-copy, with no network, so a probe that writes leaves no trace for the next call.
+copy, with no network and its file access confined to that copy, so a probe that writes leaves
+no trace for the next call and a probe cannot read anything the copy does not hold. Where the
+platform cannot confine a probe's files, probes are not run at all unless the caller has said
+explicitly that running them unconfined is acceptable.
 
 The budget is enforced by the tools, not asked for: a sixth call, in whatever turn it comes, is
 refused with a message to give the verdict now. A check that ends without a readable verdict is
@@ -57,13 +60,16 @@ def check_claim(
     *,
     audit_reason: str,
     budget: int = CALL_BUDGET,
+    probes_allowed: bool = True,
 ) -> tuple[Check, Any]:
     """Check one claim in a fresh context. Returns the verdict and the runtime's result."""
     calls = {"used": 0}
     probes: list[dict[str, Any]] = []
     tools = [
         _budgeted(tool, calls, budget)
-        for tool in (_list_files(copy_dir), _read_file(copy_dir), _probe(copy_dir, probes))
+        for tool in (
+            _list_files(copy_dir), _read_file(copy_dir), _probe(copy_dir, probes, probes_allowed)
+        )
     ]
     shown = {
         "text": claim.text,
@@ -159,8 +165,13 @@ def _read_file(copy_dir: Path) -> ToolSpec:
     )
 
 
-def _probe(copy_dir: Path, probes: list[dict[str, Any]]) -> ToolSpec:
+def _probe(copy_dir: Path, probes: list[dict[str, Any]], allowed: bool = True) -> ToolSpec:
     def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
+        if not allowed:
+            raise ToolError(
+                "probes are not run here: this platform cannot keep a probe's file access to "
+                "the copy of the run. Decide from list_files and read_file."
+            )
         code = tool_input.get("code")
         if not isinstance(code, str) or not code.strip():
             raise ToolError("probe needs 'code', a short Python script that prints its findings.")
@@ -185,7 +196,7 @@ def run_probe(code: str, source_dir: Path, *, timeout: float = PROBE_TIMEOUT) ->
     with tempfile.TemporaryDirectory(prefix="beacon-probe-") as scratch:
         workdir = Path(scratch) / "run"
         shutil.copytree(source_dir, workdir)
-        with ExecutionSandbox(timeout=timeout, workdir=workdir) as sandbox:
+        with ExecutionSandbox(timeout=timeout, workdir=workdir, confine_files=True) as sandbox:
             result = sandbox.run(code)
     return {
         "ok": result.ok,

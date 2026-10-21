@@ -63,6 +63,11 @@ def _run(program_path: str) -> int:
 
     from beacon.sandbox.policy import install_guard
 
+    if os.environ.get("BEACON_CONFINE_FILES") == "1":
+        _confine_opens(
+            os.environ.get("BEACON_READ_ROOTS", ""), os.environ.get("BEACON_WRITE_ROOTS", "")
+        )
+
     allow_network = os.environ.get("BEACON_ALLOW_NETWORK") == "1"
     sandbox_globals: dict[str, object] = {
         "__name__": "__main__",
@@ -86,6 +91,39 @@ def _run(program_path: str) -> int:
         traceback.print_exc()
         return 1
     return 0
+
+
+def _confine_opens(read_roots: str, write_roots: str) -> None:
+    """Refuse every Python-level ``open`` outside the run's own roots.
+
+    An audit hook, so it sees ``open``, ``io.open`` and ``os.open`` alike, and it cannot be
+    removed once installed. It does not see files a native library opens by itself, which is
+    why it is not called isolation: the operating-system profile is, where there is one.
+    """
+    def real(paths: str) -> list[str]:
+        return [os.path.realpath(p) for p in paths.split(os.pathsep) if p]
+
+    reads, writes = real(read_roots), real(write_roots)
+
+    def inside(path: str, roots: list[str]) -> bool:
+        return any(path == root or path.startswith(root.rstrip(os.sep) + os.sep) for root in roots)
+
+    writing_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+    def hook(event: str, args: tuple) -> None:
+        if event != "open" or not args or args[0] is None or isinstance(args[0], int):
+            return
+        path = os.path.realpath(os.path.join(os.getcwd(), os.fsdecode(args[0])))
+        mode = args[1] if len(args) > 1 else None
+        flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+        writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or bool(
+            flags & writing_flags
+        )
+        if not inside(path, writes if writing else reads + writes):
+            action = "write" if writing else "read"
+            raise PermissionError(f"beacon sandbox: {path} is outside what this run may {action}")
+
+    sys.addaudithook(hook)
 
 
 def main() -> int:

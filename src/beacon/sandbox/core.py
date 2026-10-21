@@ -43,7 +43,7 @@ from typing import IO
 
 from beacon.manifest import Manifest
 from beacon.sandbox.limits import build_preexec_fn
-from beacon.sandbox.network import wrap_for_network_guard
+from beacon.sandbox.network import wrap_for_sandbox
 from beacon.sandbox.result import ExecutionResult
 
 #: The child-side bootstrap script, invoked by absolute path so this works regardless of
@@ -101,8 +101,15 @@ class ExecutionSandbox:
         max_output_bytes: int = 1_000_000,
         allow_network: bool = False,
         workdir: str | Path | None = None,
+        confine_files: bool = False,
     ) -> None:
         """Configure a sandbox. Nothing here creates a process or a directory yet.
+
+        ``confine_files`` keeps the run to its own working directory: it may read there, in the
+        Python installation and in beacon's source, and write only there. On macOS the
+        operating system enforces this; elsewhere a Python-level guard refuses ``open`` calls
+        outside those places, which native libraries reading files on their own do not pass
+        through (see :func:`beacon.sandbox.network.file_isolation_available`).
 
         ``workdir``, when given, names a directory the caller wants to keep using (and is
         responsible for cleaning up); the sandbox creates it if missing but does not
@@ -120,6 +127,7 @@ class ExecutionSandbox:
         self.max_memory_mb = max_memory_mb
         self.max_output_bytes = max_output_bytes
         self.allow_network = allow_network
+        self.confine_files = confine_files
         self._explicit_workdir = Path(workdir) if workdir is not None else None
         self._workdir: Path | None = None
         self._owns_workdir = False
@@ -168,10 +176,19 @@ class ExecutionSandbox:
             program_path.write_text(code, encoding="utf-8")
 
             command = [sys.executable, "-u", str(_BOOTSTRAP_SCRIPT), str(program_path)]
-            command = wrap_for_network_guard(
-                command, allow_network=self.allow_network, scratch_dir=scratch_dir
+            reads, writes = self._file_roots(workdir, scratch_dir)
+            command = wrap_for_sandbox(
+                command,
+                allow_network=self.allow_network,
+                scratch_dir=scratch_dir,
+                read_roots=reads if self.confine_files else None,
+                write_roots=writes if self.confine_files else None,
             )
             env = self._build_child_env(scratch_dir)
+            if self.confine_files:
+                env["BEACON_CONFINE_FILES"] = "1"
+                env["BEACON_READ_ROOTS"] = os.pathsep.join(reads)
+                env["BEACON_WRITE_ROOTS"] = os.pathsep.join(writes)
             preexec_fn = build_preexec_fn(timeout=self.timeout, max_memory_mb=self.max_memory_mb)
 
             stdout_capture = _OutputCapture(self.max_output_bytes)
@@ -224,6 +241,20 @@ class ExecutionSandbox:
             artifacts=artifacts,
             code=code,
         )
+
+    def _file_roots(self, workdir: Path, scratch_dir: Path) -> tuple[list[str], list[str]]:
+        """Where a confined run may read, and where it may write.
+
+        It reads its own directory, its scratch directory, the interpreter's installation and
+        installed packages, beacon's source and the plotting cache; it writes only its own
+        directory, its scratch directory and that cache.
+        """
+        import site
+
+        writes = [str(workdir), str(scratch_dir), str(_MPL_CACHE_DIR)]
+        installed = {sys.prefix, sys.base_prefix, sys.exec_prefix, *site.getsitepackages()}
+        reads = sorted({*installed, str(_SRC_DIR), "/dev", "/usr/share/zoneinfo"})
+        return reads, writes
 
     def _build_child_env(self, scratch_dir: Path) -> dict[str, str]:
         """Build the child's environment explicitly rather than inheriting the parent's.

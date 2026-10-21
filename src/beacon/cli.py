@@ -737,6 +737,33 @@ def cmd_manifest(args: argparse.Namespace) -> int:
 from beacon.agent.runtime import DEFAULT_MAX_STEPS
 
 
+def cmd_verify(args: argparse.Namespace) -> int:
+    """Verify a delivered run and write verification.json beside it."""
+    from beacon.check.field_dictionary import FieldDictionary
+    from beacon.pricing import load_prices
+    from beacon.verify import verify_run
+
+    record = verify_run(
+        args.path,
+        passes=args.passes,
+        model=args.model,
+        dictionary=FieldDictionary.load(args.dictionary) if args.dictionary else None,
+        prices=load_prices(args.prices) if args.prices else None,
+        max_usd=args.max_usd,
+        max_claims=args.max_claims,
+        unsafe_no_file_isolation=args.unsafe_no_file_isolation,
+    )
+    spend = record["spend"]
+    print(
+        f"{len(record['findings'])} finding(s), {len(record['candidates'])} candidate(s); "
+        f"${spend['spent_usd']:.2f} spent, {spend['unpriced_calls']} unpriced call(s); "
+        f"probes {record['probes']}"
+        + (f"; stopped: {spend['stopped']}" if spend["stopped"] else "")
+    )
+    print(f"written to {Path(args.path) / 'verification.json'}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="beacon",
@@ -888,6 +915,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_coverage.add_argument("runs", nargs="+", help="run directories, each from the same request")
     p_coverage.set_defaults(func=cmd_coverage)
+
+    p_verify = subparsers.add_parser(
+        "verify", help="check a delivered run's report against its own outputs"
+    )
+    p_verify.add_argument("path", type=Path, metavar="RUN_DIR", help="a delivered run directory")
+    p_verify.add_argument("--passes", type=int, default=3, help="independent passes (default 3)")
+    p_verify.add_argument(
+        "--model", help="model for both roles, with its route: anthropic:<id> or gateway:<id>"
+    )
+    p_verify.add_argument("--prices", type=Path, help="price table (default: BEACON_PRICES)")
+    p_verify.add_argument(
+        "--max-usd", type=float, dest="max_usd", default=3.0, help="spend limit (default 3)"
+    )
+    p_verify.add_argument(
+        "--max-claims", type=int, dest="max_claims", default=40,
+        help="claims checked by the model per pass (default 40)",
+    )
+    p_verify.add_argument(
+        "--dictionary", type=Path, help="field dictionary (default: BEACON_FIELD_DICTIONARY)"
+    )
+    p_verify.add_argument(
+        "--unsafe-no-file-isolation", action="store_true", dest="unsafe_no_file_isolation",
+        help="run probes even where the platform cannot confine their files to the run copy",
+    )
+    p_verify.set_defaults(func=cmd_verify)
 
     p_manifest = subparsers.add_parser("manifest", help="summarise a written manifest")
     p_manifest.add_argument("path", type=Path, metavar="PATH", help="path to a manifest JSON file")

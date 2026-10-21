@@ -5,59 +5,47 @@ as the run's own transcript header records it, so a run is verified by the model
 it unless someone chooses otherwise. Only the header's model name is read; the conversation
 below it is never opened.
 
-Routing follows the batch runner's rule. A model whose name starts with ``claude-`` goes to the
-Anthropic API directly with ``ANTHROPIC_API_KEY``, never through a base URL set in the
-environment; every other model goes to ``BEACON_BASE_URL`` with ``BEACON_API_KEY``. Keys are
-read from the environment and are never printed or written.
+Models are named with their route, ``anthropic:<id>`` or ``gateway:<id>``, and routed by
+:mod:`beacon.routing`. A run made by the batch runner records its model that way. A run made by
+``beacon run`` records the bare name it sent, and is routed the way that command routed it: to
+the gateway when ``BEACON_BASE_URL`` is set, to Anthropic otherwise.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from beacon import config
+from beacon.routing import ANTHROPIC_API, ROUTE_KINDS, Route, make_client, route_for
 
-#: Anthropic's own endpoint, named so a gateway set in the environment is never used for it.
-ANTHROPIC_API = "https://api.anthropic.com"
+__all__ = ["ANTHROPIC_API", "ROLES", "Route", "analyst_model", "make_client", "model_for",
+           "route_for"]
 
 ROLES = ("claims", "checker")
 
 
-@dataclass(frozen=True)
-class Route:
-    model: str
-    base_url: str
-    key_variable: str
-
-
-def route_for(model: str) -> Route:
-    if model.startswith("claude-"):
-        return Route(model, ANTHROPIC_API, "ANTHROPIC_API_KEY")
-    return Route(model, os.environ.get("BEACON_BASE_URL", "").strip(), "BEACON_API_KEY")
-
-
-def make_client(route: Route) -> Any:
-    import anthropic
-
-    key = os.environ.get(route.key_variable, "").strip()
-    return anthropic.Anthropic(api_key=key, base_url=route.base_url)
-
-
 def model_for(role: str, run_dir: Path, chosen: str | None = None) -> str:
-    """The model for one role: the one chosen, else the verifier variable, else the analyst's."""
+    """The model for one role, with its route: the one chosen, else the verifier variable, else
+    the analyst's."""
     if role not in ROLES:
         raise ValueError(f"unknown verifier role {role!r}; the roles are {', '.join(ROLES)}")
     config.load_env()
-    return (
+    name = (
         chosen
         or os.environ.get("BEACON_VERIFIER_MODEL", "").strip()
         or analyst_model(run_dir)
         or config.model()
     )
+    return with_route(name)
+
+
+def with_route(name: str) -> str:
+    """``name`` with its route, adding the one ``beacon run`` would have used when it has none."""
+    if name.partition(":")[0] in ROUTE_KINDS:
+        return name
+    return f"gateway:{name}" if config.base_url() else f"anthropic:{name}"
 
 
 def analyst_model(run_dir: Path) -> str | None:

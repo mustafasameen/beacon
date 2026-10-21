@@ -35,8 +35,12 @@ Give each claim a referent, the thing in the outputs it is about, as exactly one
 - an output file name: ranking.csv, sweep.csv, noise_floor.json, answer.json;
 - the name of a recorded choice, when the claim is about a setting the analysis chose or about \
 how the answer responds to that setting;
-- "answer", for the delivered answer itself. A claim that the top set or the delivered \
-number is stable has the referent "answer".
+- "answer", for the delivered answer itself.
+
+Any statement that the top set, the ranking, the priority list or the delivered number is \
+stable, robust or unchanged across the choices the run varied has the referent "answer", never \
+ranking.csv, sweep.csv or a column: the run measured the stability of the answer, and that is \
+what such a statement is about.
 
 For a claim that states a number, give stated_value as that number exactly as written, without \
 units, thousands separators or a percent sign; otherwise null. Give line, the report line the \
@@ -70,9 +74,13 @@ Print what you need; the printed output is returned.
 
 Decide one verdict:
 - supported: the files show the claim is true.
-- contradicted: the files show the claim is false. A contradiction must rest on a probe: \
-write a probe whose printed output shows the contradiction, and quote that output. It will be \
-run again on a fresh copy, and a contradiction it does not reproduce is discarded.
+- contradicted: the files show the claim is false. A contradiction must rest on a probe that \
+computes, from the data files, the value the claim states, and prints it on its own line as \
+COMPUTED: {"value": <number>}. That value is compared with the claim's stated value by fixed \
+rules, the probe is run again on a fresh copy and on a copy whose numbers are perturbed, and a \
+contradiction that is not reproduced, or whose value does not depend on the data, is not \
+reported as a finding. A claim that states no number can be contradicted only as a candidate \
+for a person to check.
 - cannot_tell: the files do not settle it, or you ran out of calls.
 
 Quote evidence word for word, naming the file and line, or "probe" with no line for a probe's \
@@ -100,6 +108,8 @@ READ_FILE = (
 PROBE = (
     "Run a short Python script in a sandbox on a fresh copy of the run, with no network, and "
     "return what it printed. The working directory is the copy, so open files by their names "
-    "there (for example pandas.read_csv('ranking.csv')). Argument: 'code'. Print everything you "
-    "want to see; nothing else is returned."
+    "there (for example pandas.read_csv('ranking.csv')); nothing outside the copy can be "
+    "opened. Argument: 'code'. Print everything you want to see; nothing else is returned. A "
+    "probe a contradiction rests on prints the value it computed on one line as "
+    "COMPUTED: {\"value\": <number>}."
 )
