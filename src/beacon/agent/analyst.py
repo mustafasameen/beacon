@@ -883,8 +883,8 @@ def build_tools(
             return result
 
         return [
-            make_list_sources_tool(),
-            make_describe_source_tool(),
+            make_list_sources_tool(manifest),
+            make_describe_source_tool(manifest),
             make_resolve_region_tool(manifest=manifest),
             make_fetch_tool(workspace, manifest),
             make_inspect_tool(workspace),
@@ -897,8 +897,8 @@ def build_tools(
         ]
 
     return [
-        make_list_sources_tool(),
-        make_describe_source_tool(),
+        make_list_sources_tool(manifest),
+        make_describe_source_tool(manifest),
         make_readings_tool(),
         make_take_reading_tool(manifest=manifest, stage=STAGE),
         make_resolve_region_tool(manifest=manifest),

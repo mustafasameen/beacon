@@ -74,16 +74,36 @@ class ToolSpec:
 # ------------------------------------------------------------------------------------------
 
 
-def make_list_sources_tool() -> ToolSpec:
+def _release_text(name: str, manifest: Manifest | None) -> dict[str, Any] | None:
+    """The text for the data release a run with an as-of date is served, or ``None``.
+
+    A source's class describes its newest release. A run answering as of an earlier date is
+    served the release public then (:mod:`beacon.sources.vintages`), and is told about that one.
+    """
+    as_of = getattr(manifest, "as_of", None)
+    if not as_of:
+        return None
+    from beacon.sources import vintages
+    from beacon.sources.as_of import parse_as_of
+
+    return vintages.describe_for(name, parse_as_of(as_of))
+
+
+def make_list_sources_tool(manifest: Manifest | None = None) -> ToolSpec:
     """Build the ``list_sources`` tool: every registered source, by name and description.
 
     Reads the live registry at call time (not at tool-build time), so a source registered
-    after this tool was constructed is still visible -- there is no snapshot to go stale.
+    after this tool was constructed is still visible -- there is no snapshot to go stale. With a
+    manifest that has an as-of date, a source served an older release is described as that one.
     """
 
     def handler(_tool_input: dict[str, Any]) -> dict[str, str]:
         sources = source_registry.registered()
-        return {name: _source_description(cls) for name, cls in sorted(sources.items())}
+        listed = {}
+        for name, cls in sorted(sources.items()):
+            override = _release_text(name, manifest)
+            listed[name] = override["description"] if override else _source_description(cls)
+        return listed
 
     return ToolSpec(
         name="list_sources",
@@ -101,8 +121,12 @@ def make_list_sources_tool() -> ToolSpec:
     )
 
 
-def make_describe_source_tool() -> ToolSpec:
-    """Build the ``describe_source`` tool: what one registered source provides and takes."""
+def make_describe_source_tool(manifest: Manifest | None = None) -> ToolSpec:
+    """Build the ``describe_source`` tool: what one registered source provides and takes.
+
+    With a manifest that has an as-of date, a source served an older release is described as
+    that release (its fields and parameters), not as the newest one.
+    """
 
     def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
         name = tool_input.get("name")
@@ -124,6 +148,13 @@ def make_describe_source_tool() -> ToolSpec:
         county_filter_example = getattr(cls, "COUNTY_FILTER_EXAMPLE", None)
         if county_filter_example:
             result["county_filter_example"] = county_filter_example
+        override = _release_text(name, manifest)
+        if override:
+            result["description"] = override["handbook"]
+            if "parameters" in override:
+                result["parameters"] = override["parameters"]
+            if "county_filter_example" in override:
+                result["county_filter_example"] = override["county_filter_example"]
         return result
 
     return ToolSpec(
