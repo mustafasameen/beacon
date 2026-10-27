@@ -13,9 +13,11 @@ them by surprise.
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import Any, ClassVar
 
-from beacon.sources.base import ArcGISFeatureSource
+from beacon.manifest import Manifest
+from beacon.sources import nri_archive, vintages
+from beacon.sources.base import ArcGISFeatureSource, Payload
 from beacon.sources.registry import register
 
 
@@ -104,6 +106,15 @@ class ExpectedAnnualLoss(ArcGISFeatureSource):
     resolution of the weakest hazard model contributing to it as much as the tract's real
     exposure. FEMA also asks that any use cite the dataset name, version and access date.
 
+    **As-of mode.** The live service holds only the newest version. In a run with an as-of date
+    (see :mod:`beacon.sources.vintages`) earlier than v1.20.0's public date (2025-12-20) this
+    source serves v1.19.0 (March 2023) from a local copy of FEMA's own download, named by the
+    ``BEACON_NRI_ARCHIVE_V119`` environment variable, and never calls the live service; with no
+    file it fails with an error instead of serving a newer version. See
+    :mod:`beacon.sources.nri_archive` for the file, the supported ``where`` clauses and how
+    geometry is provided, and ``docs/vintages.md``. A run with no as-of date, or one on or after
+    that date, is served by the live layer exactly as above.
+
     **Count-only queries work.** ``ArcGISFeatureSource.expected_body_type`` resolves the expected
     body type per call, returning ``"json"`` when ``count_only=True`` instead of trusting the
     class-level ``expects="geojson"``, so a count-only call validates correctly and succeeds
@@ -131,3 +142,19 @@ class ExpectedAnnualLoss(ArcGISFeatureSource):
     #: Harris County, TX. Same field and value as ``probe_params`` above, since ``STCOFIPS``
     #: is both this layer's liveness-probe filter and its documented county join key.
     COUNTY_FILTER_EXAMPLE = "STCOFIPS='48201'"
+
+    def fetch(self, manifest: Manifest, **params: Any) -> Payload | None:
+        """Fetch from the live layer, or from the v1.19.0 archive when the as-of date requires it.
+
+        The archive path answers every call itself (a count, a page, a whole county) in the live
+        payload's shape and does not reach ``Source.fetch``, so no request to the live service
+        can be made on it. Every other run takes the path it always did.
+        """
+        self._bind_as_of(manifest)
+        if vintages.uses_archive(self.name, self.as_of):
+            return nri_archive.serve(self, manifest, self.as_of, **params)
+        if self.as_of is not None:
+            caveat = vintages.describe_nri_live_caveat(self.as_of)
+            if caveat:
+                vintages.note_once(manifest, caveat)
+        return super().fetch(manifest, **params)
