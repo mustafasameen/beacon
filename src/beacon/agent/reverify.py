@@ -113,6 +113,8 @@ def _choices_from_manifest(raw: dict[str, Any]) -> list[Choice]:
                 stage=entry.get("stage", ""),
                 settled_by=Settlement(entry.get("settled_by", "default")),
                 answered_by=str(entry.get("answered_by") or ""),
+                evidence_family=entry.get("evidence_family"),
+                library_alternatives=entry.get("library_alternatives"),
             )
         )
     return rebuilt

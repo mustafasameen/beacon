@@ -4,6 +4,8 @@ The plain arm is the other side of a controlled comparison with BEACON: the same
 
 Select it with `--arm plain` on `scripts/run_batch.py` (`arm="plain"` on `run_everything`, `run_analyst` and `build_tools`). The default is `beacon`, and with the default nothing behaves differently from before.
 
+`--arm plain_evidence` is the same plain agent shown a request's evidence file after its prompt; see `docs/evidence_arm.md`.
+
 ## Same in both arms
 
 - The model, `AgentRuntime` (the loop, retries, prompt caching, the checkpoint and resume path, the repair model call) and the step cap.

@@ -121,6 +121,16 @@ class ReplayResult:
         column = "unit" if "unit" in self.ranking.columns else self.ranking.columns[0]
         return [str(g) for g in self.ranking[column].head(k)]
 
+    def ranked_units(self) -> list[str]:
+        """Every unit of the ranking in rank order, or an empty list for a failed replay.
+
+        What :meth:`top_k` takes the head of: the same column, in the order the analysis saved.
+        """
+        if self.ranking is None or self.ranking.empty:
+            return []
+        column = "unit" if "unit" in self.ranking.columns else self.ranking.columns[0]
+        return [str(g) for g in self.ranking[column]]
+
 
 @dataclass
 class Sweep:

@@ -131,6 +131,14 @@ class Choice:
     #: Movement of the priority set when this choice alone varies, in the noise floor's units.
     #: This is what the routing gate compares against the floor.
     movement: float | None = None
+    #: The family of the run's evidence file this choice belongs to, when the agent said so
+    #: (``record_choice``'s ``evidence_family``). ``None`` is the ordinary case, and every run
+    #: that has no evidence file.
+    evidence_family: str | None = None
+    #: How each value of this choice maps to the evidence library's name for it within the family,
+    #: or to ``None`` when the library has no counterpart. Keyed by the value as text (see
+    #: :func:`beacon.agent.evidence.spell`). Set exactly when ``evidence_family`` is.
+    library_alternatives: dict[str, str | None] | None = None
 
     def __post_init__(self) -> None:
         if not self.alternatives:
@@ -144,6 +152,16 @@ class Choice:
                 f"choice {self.stage}.{self.name!r} is value-laden and cannot be settled "
                 "by measurement; route it to a person or record it as a default"
             )
+
+
+def _choice_record(choice: Choice) -> dict[str, Any]:
+    """One choice as the manifest writes it. The evidence tags appear only when they are set."""
+    record = {**asdict(choice), "kind": choice.kind.value, "settled_by": choice.settled_by.value}
+    if record.get("evidence_family") is None:
+        record.pop("evidence_family", None)
+    if record.get("library_alternatives") is None:
+        record.pop("library_alternatives", None)
+    return record
 
 
 #: The prefix ``ask_person`` uses when the agent gives it no name of its own.
@@ -176,6 +194,10 @@ class Manifest:
     #: What each as-of filter removed, one entry per page fetched: the source, the date fields
     #: read, and the records seen, kept and removed. Empty without an as-of date.
     as_of_filters: list[dict[str, Any]] = field(default_factory=list)
+    #: The evidence file the run was shown (absolute path) and the MD5 of its bytes. ``None`` for
+    #: a run that had none, which is every run outside the evidence comparison.
+    evidence_path: str | None = None
+    evidence_md5: str | None = None
 
     # -- recording ---------------------------------------------------------------
 
@@ -351,14 +373,16 @@ class Manifest:
             "delivered": self.delivered,
             "stopped_at": self.stopped_at,
             "fetches": [asdict(f) for f in self.fetches],
-            "choices": [
-                {**asdict(c), "kind": c.kind.value, "settled_by": c.settled_by.value}
-                for c in self.choices
-            ],
+            "choices": [_choice_record(c) for c in self.choices],
             "notes": self.notes,
             **(
                 {"as_of": self.as_of, "as_of_filters": self.as_of_filters}
                 if self.as_of
+                else {}
+            ),
+            **(
+                {"evidence_path": self.evidence_path, "evidence_md5": self.evidence_md5}
+                if self.evidence_path
                 else {}
             ),
         }

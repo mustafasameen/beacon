@@ -29,7 +29,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from beacon.agent.analyst import ANSWER_CALLS, ARMS, result_meta_of, AnalystRun, run_analyst
+from beacon.agent.analyst import (
+    ANSWER_CALLS,
+    ARMS,
+    PLAIN_ARMS,
+    result_meta_of,
+    AnalystRun,
+    run_analyst,
+)
 from beacon.agent import report_sections as sections
 from beacon.agent.answer_sections import _section_entry
 from beacon.agent.replay import (
@@ -95,7 +102,8 @@ class FullRun:
     #: Per-group exclusion spread across the sweep and under resampling, both in shares of the
     #: group's population. ``None`` when the floor was not measured or the units are not tracts.
     equity: dict[str, Any] | None = None
-    #: Which arm of the comparison produced this run: ``"beacon"`` or ``"plain"``.
+    #: Which arm of the comparison produced this run: ``"beacon"``, ``"plain"`` or
+    #: ``"plain_evidence"``.
     arm: str = "beacon"
     #: The size of the priority set, for a run that has no ``verified`` to say.
     k: int | None = None
@@ -435,13 +443,16 @@ def run_everything(
     on_analysis_ready: Any = None,
     on_phase: Any = None,
     arm: str = "beacon",
+    evidence: dict[str, Any] | None = None,
 ) -> FullRun:
     """Run the agent, replay it under its own alternatives, grade the result.
 
     ``arm="plain"`` runs the agent phase alone, with the plain analyst (see
     :data:`~beacon.agent.analyst.PLAIN_SYSTEM`): no sweep, no noise floor, no review, no equity
     spread and no trade-off. It returns a :class:`FullRun` with ``sweep`` and ``verified`` set to
-    ``None``.
+    ``None``. ``arm="plain_evidence"`` is the same run with a checked evidence file (``evidence``,
+    see :func:`~beacon.agent.analyst.run_analyst`) shown in its prompt. The BEACON arm given
+    ``evidence`` runs as usual, shown the same block and its tagging fields.
 
     ``on_phase(name, event)`` is told when each phase starts and ends (``event`` is ``"start"``
     or ``"end"``, the end told even when the phase raises), so a caller can see where a run spent
@@ -474,6 +485,7 @@ def run_everything(
             sandbox=sandbox,
             answerer=answerer,
             arm=arm,
+            evidence=evidence,
         )
 
     # The answer exists now. Hand it over before the sweep runs: the sweep is the slow part
@@ -489,7 +501,7 @@ def run_everything(
 
             traceback.print_exc()
 
-    if arm == "plain":
+    if arm in PLAIN_ARMS:
         # The agent phase is the whole run. The code that saved the answer is kept for the
         # record, but a run whose answer was saved some other way is not failed for it: nothing
         # here replays it.
@@ -497,7 +509,7 @@ def run_everything(
             code = _last_successful_code(analyst)
         except BeaconError:
             code = ""
-        manifest.note("arm: plain; no sweep, noise floor, review, equity spread or trade-off ran")
+        manifest.note(f"arm: {arm}; no sweep, noise floor, review, equity spread or trade-off ran")
         return FullRun(
             analyst=analyst,
             sweep=None,
@@ -1523,8 +1535,9 @@ def _data_chosen_lines_plain(run: FullRun) -> list[str]:
 
 
 def _is_plain(run: Any) -> bool:
-    """Whether ``run`` came from the plain-agent arm. A run object without an arm is a BEACON run."""
-    return getattr(run, "arm", "beacon") == "plain"
+    """Whether ``run`` came from a plain-agent arm (with or without evidence). A run object
+    without an arm is a BEACON run."""
+    return getattr(run, "arm", "beacon") in PLAIN_ARMS
 
 
 def _table_cell(value: Any) -> str:
@@ -1551,6 +1564,25 @@ def _ranking_table(run: FullRun) -> list[str]:
         shown = f"{score:,.4g}" if score == score else row["score"]
         lines.append(f"| {rank} | {_table_cell(row['unit'])} | {_table_cell(shown)} |")
     return lines
+
+
+#: The statement of the arm in a plain-family report, under the reliability heading.
+_ARM_STATEMENT = {
+    "plain": (
+        "**Arm: plain.** This run is from the plain-agent arm of the comparison: the same model, "
+        "data sources, code execution, step cap and answer files as a BEACON run, with none "
+        "of BEACON's procedures. The agent recorded no choices, was given no written readings, "
+        "was not able to ask a person anything, and nothing checked its answer afterwards."
+    ),
+    "plain_evidence": (
+        "**Arm: plain_evidence.** This run is from the plain-agent arm of the comparison with "
+        "evidence: the same model, data sources, code execution, step cap and answer files as a "
+        "BEACON run, with none of BEACON's procedures, and a block of evidence from earlier "
+        "floods in other counties after its instructions (evidence_block.txt). The agent "
+        "recorded no choices, was given no written readings, was not able to ask a person "
+        "anything, and nothing checked its answer afterwards."
+    ),
+}
 
 
 def _report_plain(run: FullRun) -> str:
@@ -1612,10 +1644,7 @@ def _report_plain(run: FullRun) -> str:
         "",
         f"## {sections.RELIABILITY_REVIEW}",
         "",
-        "**Arm: plain.** This run is from the plain-agent arm of the comparison: the same model, "
-        "data sources, code execution, step cap and answer files as a BEACON run, with none "
-        "of BEACON's procedures. The agent recorded no choices, was given no written readings, "
-        "was not able to ask a person anything, and nothing checked its answer afterwards.",
+        _ARM_STATEMENT[getattr(run, "arm", "plain")],
         "",
         "Not run: plain arm.",
         "",
@@ -2075,6 +2104,39 @@ def sweep_table_rows(results: list[Any], k: int) -> list[dict[str, Any]]:
     return rows
 
 
+def sweep_full_rows(results: list[Any], k: int) -> list[dict[str, Any]]:
+    """The rows of ``sweep.csv`` with the whole ranking in place of the top k.
+
+    Row for row the same as :func:`sweep_table_rows` (same order, the same choice columns, the same
+    ``ok``, the same ``answer_value`` when there is one), with ``top_k`` replaced by ``ranking``:
+    every unit of the configuration's ranking in rank order, ``|``-joined, and empty for a replay
+    that failed.
+    """
+    rows = sweep_table_rows(results, k)
+    full = []
+    for row, result in zip(rows, results):
+        row = {key: value for key, value in row.items() if key != "top_k"}
+        row["ranking"] = "|".join(result.ranked_units())
+        full.append(row)
+    return full
+
+
+def write_sweep_full(path: str | Path, rows: list[dict[str, Any]]) -> Path:
+    """Write ``rows`` as a gzipped CSV whose bytes depend on nothing but the rows (no timestamp)."""
+    import gzip
+    import io
+
+    import pandas as pd
+
+    path = Path(path)
+    text = pd.DataFrame(rows).to_csv(index=False)
+    with open(path, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as handle:
+            with io.TextIOWrapper(handle, encoding="utf-8", newline="") as writer:
+                writer.write(text)
+    return path
+
+
 #: How the gate's comparison of a movement with the floor reads in ``choice_effects.json``. The
 #: gate separates a movement at the floor, within the floor's own uncertainty, from one below it;
 #: the file keeps one word for both, since neither clears the floor.
@@ -2267,7 +2329,9 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
 
     def write_manifest() -> Path:
         manifest_path = directory / f"manifest-{run.manifest.run_id}.json"
-        record = {**run.manifest.to_dict(), "arm": "plain"} if plain else run.manifest.to_dict()
+        record = (
+            {**run.manifest.to_dict(), "arm": run.arm} if plain else run.manifest.to_dict()
+        )
         manifest_path.write_text(json.dumps(record, indent=2, default=str))
         return manifest_path
 
@@ -2304,7 +2368,7 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
         answer_path = directory / "answer.json"
         answer = dict(run.analyst.result_meta)
         if plain:
-            answer["arm"] = "plain"
+            answer["arm"] = run.arm
         answer_path.write_text(json.dumps(answer, indent=2, default=str))
         written["answer"] = answer_path
 
@@ -2462,6 +2526,13 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
             pd.DataFrame(sweep_rows).to_csv(sweep_path, index=False)
             written["sweep"] = sweep_path
 
+            # The same rows with every unit of each configuration's ranking, for choosing among
+            # the replayed alternatives afterwards: the top k alone cannot say where a unit that
+            # missed the cut stood.
+            full_path = directory / "sweep_full.csv.gz"
+            write_sweep_full(full_path, sweep_full_rows(run.sweep.results, run.verified.k))
+            written["sweep_full"] = full_path
+
         # What each choice did and how the gate routed it, for whoever reads the run afterwards. Read
         # back instead of worked out again from the sweep and the report, which can disagree with the
         # gate. Never part of what an expert is shown: it says how the run was routed.
@@ -2508,7 +2579,7 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
             "failed": failures,
         }
         if plain:
-            delivery["arm"] = "plain"
+            delivery["arm"] = run.arm
         delivery_path.write_text(json.dumps(delivery, indent=2))
         written["delivery"] = delivery_path
     except Exception:  # noqa: BLE001 -- the manifest and the batch record still say what failed

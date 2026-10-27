@@ -33,6 +33,7 @@ from typing import Any
 import pandas as pd
 
 from beacon.agent import data_handling
+from beacon.agent import evidence as evidence_module
 from beacon.agent.preflight import Preflight, make_declare_tool
 from beacon.agent.runtime import AgentResult, AgentRuntime
 from beacon.agent.toolbelt import make_ask_person_tool, make_fetch_tool, make_inspect_tool
@@ -383,11 +384,17 @@ in the same voice: you are telling someone what you found, not filing a report a
 """
 
 
-#: The two arms of the controlled comparison. ``beacon`` is the system as built; ``plain`` is a
+#: The arms of the controlled comparison. ``beacon`` is the system as built; ``plain`` is a
 #: tool-using agent with the same model, data sources, code execution, step cap and output
 #: contract and none of BEACON's procedures: no recorded choices, no readings, no questions to a
-#: person, and no checking afterwards. See ``docs/plain_arm.md``.
-ARMS = ("beacon", "plain")
+#: person, and no checking afterwards. See ``docs/plain_arm.md``. ``plain_evidence`` is the plain
+#: agent that is also shown a run's evidence file, rendered as one block appended to its prompt;
+#: ``beacon`` is shown the same block when its request has an evidence file. See
+#: ``docs/evidence_arm.md``.
+ARMS = ("beacon", "plain", "plain_evidence")
+
+#: The arms that run the agent phase alone, with the plain prompt and the plain belt.
+PLAIN_ARMS = ("plain", "plain_evidence")
 
 #: What ``PLAIN_SYSTEM`` takes out of ``SYSTEM``: each span runs from its first words to its last
 #: (both inclusive) and is deleted whole. A span is a paragraph, a step, a bullet or one sentence
@@ -698,6 +705,7 @@ def build_tools(
     preflight: Preflight | None = None,
     state: dict[str, str] | None = None,
     arm: str = "beacon",
+    evidence: dict[str, Any] | None = None,
 ) -> list[ToolSpec]:
     """Assemble the analyst's tool belt.
 
@@ -720,6 +728,11 @@ def build_tools(
     ``run_code`` keeps its repair loop and loses the preflight gate and the refusal of an unbound
     choice, since there is nothing to declare and no choice to bind. It still notes whether a
     cell saved a result, which is what the reminder before a run ends with no answer reads.
+    ``arm="plain_evidence"`` builds the same belt.
+
+    ``evidence`` is a run's checked evidence file. In the BEACON arm it gives ``record_choice``
+    its two tagging fields; without it the belt is as it always was. The plain belt has no
+    ``record_choice`` to give them to, and ignores it.
     """
     if arm not in ARMS:
         raise ValueError(f"arm must be one of {', '.join(ARMS)}; got {arm!r}")
@@ -850,7 +863,7 @@ def build_tools(
         handler=_run_guarded,
     )
 
-    if arm == "plain":
+    if arm in PLAIN_ARMS:
 
         def _run_plain(payload: dict[str, Any]) -> Any:
             """Run the cell and note whether it saved the answer; gate and refuse nothing."""
@@ -892,7 +905,12 @@ def build_tools(
         make_fetch_tool(workspace, manifest),
         make_inspect_tool(workspace),
         guarded,
-        _guard_late_choices(make_record_choice_tool(manifest=manifest, stage=STAGE), state),
+        _guard_late_choices(
+            make_record_choice_tool(
+                manifest=manifest, stage=STAGE, **({"evidence": evidence} if evidence else {})
+            ),
+            state,
+        ),
         make_ask_person_tool(manifest, answerer=answerer, preflight=preflight),
         make_declare_tool(preflight, manifest),
     ]
@@ -909,12 +927,21 @@ def run_analyst(
     answerer: Any = None,
     preflight: Preflight | None = None,
     arm: str = "beacon",
+    evidence: dict[str, Any] | None = None,
 ) -> AnalystRun:
     """Run the analyst loop against ``prompt`` and return the ranking it produced, or raise.
 
     ``arm="plain"`` runs the plain-agent arm: ``PLAIN_SYSTEM`` and the belt ``build_tools``
     builds for it. The runtime, the sandbox, the workspace, the step cap and the reminder before
     a run ends with no answer are the same in both arms.
+
+    ``evidence`` is the run's evidence file, read and checked
+    (:func:`beacon.agent.evidence.load_evidence`). ``arm="plain_evidence"`` requires it: it runs
+    the plain agent with ``PLAIN_SYSTEM`` followed by the rendered block. The BEACON arm given it
+    appends the same block and then the decision checklist to ``SYSTEM``, tags choices with
+    families, and is reminded once, before it ends, of any family no choice is tagged with. The
+    plain arm refuses it, since it would be shown nothing. Without ``evidence`` the prompt, the
+    belt and the reminders are exactly what they were.
 
     ``workspace`` and ``sandbox`` must share a working directory: the workspace stages layers
     into it and the sandbox executes generated code inside it, and if they diverge the agent's
@@ -928,6 +955,10 @@ def run_analyst(
     """
     if arm not in ARMS:
         raise ValueError(f"arm must be one of {', '.join(ARMS)}; got {arm!r}")
+    if arm == "plain_evidence" and not evidence:
+        raise ValueError("arm plain_evidence needs an evidence file; none was given")
+    if arm == "plain" and evidence:
+        raise ValueError("arm plain is shown no evidence; use plain_evidence or beacon")
     state: dict[str, str] = {}
     tools = build_tools(
         workspace=workspace,
@@ -939,8 +970,12 @@ def run_analyst(
         preflight=preflight,
         state=state,
         arm=arm,
+        evidence=evidence,
     )
     reminded: list[bool] = []
+    #: The families the agent was reminded of, once. Only the BEACON arm tags choices.
+    tag_reminded: list[bool] = []
+    tagging = bool(evidence) and arm == "beacon"
 
     def before_end() -> str | None:
         """One more turn, once, for a run about to end with no answer after a save failed.
@@ -949,19 +984,47 @@ def run_analyst(
         the run ends with nothing to deliver. Told plainly, once, it can fix the cell.
         """
         why = state.get("unsaved")
-        if reminded or why is None or _saved_stamp(workspace.directory) is not None:
-            return None
-        reminded.append(True)
-        manifest.note("analyst: the loop was ending with no saved result; the agent was told once")
-        return (
-            "No result was saved, so this run has no answer yet. The last cell that called "
-            "save_result or save_number did not save one. What it said:\n\n"
-            f"{why}\n\n"
-            "Fix that cell and run it again. If the run ends now, it ends without an answer."
-        )
+        if not (reminded or why is None or _saved_stamp(workspace.directory) is not None):
+            reminded.append(True)
+            manifest.note(
+                "analyst: the loop was ending with no saved result; the agent was told once"
+            )
+            return (
+                "No result was saved, so this run has no answer yet. The last cell that called "
+                "save_result or save_number did not save one. What it said:\n\n"
+                f"{why}\n\n"
+                "Fix that cell and run it again. If the run ends now, it ends without an answer."
+            )
+        # The second reminder, for a BEACON run with an evidence file, once: a family of the
+        # evidence that no recorded choice is tagged with. Only when there is an answer to tag.
+        if tagging and not tag_reminded and _saved_stamp(workspace.directory) is not None:
+            missing = evidence_module.untagged_families(evidence, manifest.choices)
+            if missing:
+                tag_reminded.append(True)
+                manifest.note(
+                    "analyst: the loop was ending with no choice tagged with "
+                    f"{', '.join(missing)}; the agent was told once"
+                )
+                return evidence_module.reminder_text(evidence, missing)
+        return None
 
-    system = PLAIN_SYSTEM if arm == "plain" else SYSTEM
+    if arm in PLAIN_ARMS:
+        system = PLAIN_SYSTEM
+    else:
+        system = SYSTEM
+    if evidence:
+        system = evidence_module.compose_system(
+            system, evidence_module.render_evidence(evidence), checklist=arm == "beacon"
+        )
     result = runtime.run(system=system, prompt=prompt, tools=tools, before_end=before_end)
+    if tagging:
+        left = evidence_module.untagged_families(evidence, manifest.choices)
+        if left:
+            manifest.note(
+                "evidence: no recorded choice is tagged with "
+                f"{', '.join(left)}"
+                + ("; the agent was reminded once" if tag_reminded else "")
+            )
 
     if result.refused:
         raise AnalysisFailed(

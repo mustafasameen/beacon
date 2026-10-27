@@ -8,7 +8,10 @@
 ISO date (``"2024-09-20"``): the run then answers as of that date, and the storm and fire sources
 return only records dated strictly before it (``docs/as_of.md``). The prompt is not changed. The
 date is in ``batch_spec.json``, ``batch_run.json``, the manifest and the transcript's run event.
-Each (request, model, replicate)
+A request may also carry an ``"evidence"`` path (absolute, or relative to the requests file): a
+file of held-out evidence about the analyst's judgement calls, checked against its schema when the
+requests are loaded (``docs/evidence_arm.md``). The BEACON arm and ``--arm plain_evidence`` show
+the rendered evidence to the agent; ``--arm plain`` does not. Each (request, model, replicate)
 runs into ``<out>/<request id>/<model>/rep<n>/`` and writes the same outputs ``beacon run``
 writes. One line per attempt goes to ``<out>/batch_log.jsonl``: the ids, the model, the attempt,
 the status, the seconds, the tokens, the priced cost, the cache hits and the questions asked.
@@ -47,7 +50,11 @@ code execution, step cap and output contract, with the plain analyst
 agent's loop: no sweep, noise floor, review or questions. The default, ``--arm beacon``, is the
 system as it was. The arm is in ``batch_spec.json``, ``batch_run.json`` and every line of
 ``batch_log.jsonl``. The layout is the same in both, so give each arm an ``--out`` of its own; a
-batch refuses an ``--out`` whose log holds runs of the other arm.
+batch refuses an ``--out`` whose log holds runs of the other arm. ``--arm plain_evidence`` is the
+plain arm shown the request's evidence block after its prompt; every request in the batch needs an
+evidence file, and the batch is not started otherwise. A run shown evidence writes
+``evidence_block.txt`` in its directory and records ``evidence_path`` and ``evidence_md5`` in
+``batch_run.json`` and its manifest.
 
 Questions. Nobody can answer during a batch, so ``ask_person`` is answered by ``batch-default``:
 the option the agent proposed, or the first option when it proposed none. The choice is recorded
@@ -96,11 +103,17 @@ DONE_NAME = "batch_run.json"
 PROGRESS_NAME = "batch_progress.json"
 SPEC_NAME = "batch_spec.json"
 CHILD_LOG_NAME = "batch_child.log"
+#: Written beside a run's outputs when it was shown evidence: the block, word for word.
+EVIDENCE_BLOCK_NAME = "evidence_block.txt"
 
 BATCH_DEFAULT = "batch-default"
 
 #: The arms of the comparison a batch can run. ``beacon`` is the default and the system as built.
-ARMS = ("beacon", "plain")
+ARMS = ("beacon", "plain", "plain_evidence")
+
+#: The arms that run the agent's loop alone, and the arms shown a request's evidence file.
+PLAIN_ARMS = ("plain", "plain_evidence")
+EVIDENCE_ARMS = ("beacon", "plain_evidence")
 
 #: Attempts a run gets across invocations of the batch, the first included.
 MAX_ATTEMPTS = 2
@@ -181,6 +194,7 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
     was stopped (the spend limit, or its batch gone) is ``stopped``, writes no outputs and is not
     delivered, whatever it had saved by then.
     """
+    from beacon.agent.evidence import evidence_md5 as file_md5, load_evidence, render_evidence
     from beacon.agent.orchestrate import (
         OutputsIncomplete,
         run_everything,
@@ -204,6 +218,13 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
     answerer = BatchAnswerer()
     as_of = spec.get("as_of") or request.get("as_of") or None
     manifest = Manifest(prompt=request["prompt"], as_of=as_of)
+    #: The evidence file this run is shown, when it is. The plain arm is shown none, whatever its
+    #: request carries.
+    evidence_source = (
+        (spec.get("evidence") or request.get("evidence") or None) if arm in EVIDENCE_ARMS else None
+    )
+    evidence: dict[str, Any] | None = None
+    evidence_md5: str | None = None
     started = time.monotonic()
     runtime: Any = None
     stopped_because: list[str] = []
@@ -258,6 +279,16 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
     output_failures: list[dict[str, str]] = []
     written: list[str] = []
     try:
+        if arm == "plain_evidence" and not evidence_source:
+            raise ValueError("arm plain_evidence needs an evidence file; this request has none")
+        if evidence_source:
+            evidence = load_evidence(evidence_source)
+            evidence_md5 = file_md5(evidence_source)
+            manifest.evidence_path = str(Path(evidence_source).resolve())
+            manifest.evidence_md5 = evidence_md5
+            # Exactly the words the agent is shown, before it starts: a run that fails still
+            # leaves the block it saw.
+            (run_dir / EVIDENCE_BLOCK_NAME).write_text(render_evidence(evidence), encoding="utf-8")
         with ExecutionSandbox(timeout=300, workdir=workdir) as sandbox:
             run = run_everything(
                 prompt=request["prompt"],
@@ -270,13 +301,14 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
                 measure_noise_floor=bool(spec.get("measure_noise_floor", True)),
                 on_phase=on_phase,
                 arm=arm,
+                evidence=evidence,
             )
         if getattr(run.analyst.result, "stopped", False):
             status = "stopped"
             error = f"stopped before it finished: {', '.join(stopped_because) or 'asked to stop'}"
         else:
-            # The plain arm has no routing gate, so there is nothing to settle.
-            if arm != "plain":
+            # The plain arms have no routing gate, so there is nothing to settle.
+            if arm not in PLAIN_ARMS:
                 post_run.extend(_settle_by_default(run))
             on_phase("outputs", "start")
             try:
@@ -316,6 +348,12 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
         "cache_hits": sum(1 for f in manifest.fetches if f.from_cache),
         # Only for a run that answered as of a date; without one the file is as it was.
         **({"as_of": as_of, "as_of_filters": manifest.as_of_filters} if as_of else {}),
+        # Only for a run that was shown an evidence file; without one the file is as it was.
+        **(
+            {"evidence_path": manifest.evidence_path, "evidence_md5": evidence_md5}
+            if manifest.evidence_path
+            else {}
+        ),
     }
     if trace:
         result["traceback"] = trace
@@ -531,7 +569,15 @@ def safe_name(name: str) -> str:
     return cleaned or "unnamed"
 
 
-def load_requests(path: Path) -> list[dict[str, str]]:
+def load_requests(path: Path, arm: str = "beacon") -> list[dict[str, str]]:
+    """The requests in ``path``, checked. Raises ``ValueError`` naming the first thing wrong.
+
+    A request's ``evidence`` is a path, absolute or relative to this file's directory; it is
+    replaced by the absolute path, and the file it names is read and checked against the schema
+    (:func:`beacon.agent.evidence.load_evidence`). With ``arm="plain_evidence"`` every request
+    must have one.
+    """
+    from beacon.agent.evidence import EvidenceError, load_evidence
     from beacon.sources.as_of import parse_as_of
 
     requests = json.loads(path.read_text())
@@ -554,6 +600,35 @@ def load_requests(path: Path) -> list[dict[str, str]]:
                     f"{path}: request {index} has an 'as_of' that is not an ISO date "
                     f"such as 2024-09-20 ({exc})"
                 ) from exc
+        if request.get("evidence") is not None:
+            if not isinstance(request["evidence"], str) or not request["evidence"].strip():
+                raise ValueError(
+                    f"{path}: request {index} has an 'evidence' that is not a file path: "
+                    f"{request['evidence']!r}"
+                )
+            located = Path(request["evidence"]).expanduser()
+            if not located.is_absolute():
+                located = path.resolve().parent / located
+            located = located.resolve()
+            try:
+                evidence = load_evidence(located)
+            except EvidenceError as exc:
+                raise ValueError(
+                    f"{path}: request {index} ({request['id']!r}) has an evidence file that "
+                    f"does not fit the schema: {exc}"
+                ) from exc
+            if request.get("as_of") and evidence["as_of"] > request["as_of"].strip():
+                raise ValueError(
+                    f"{path}: request {index} ({request['id']!r}) is as of {request['as_of']} "
+                    f"but its evidence file is as of {evidence['as_of']}, which is later: the "
+                    "evidence would include floods after the request"
+                )
+            request["evidence"] = str(located)
+        elif arm == "plain_evidence":
+            raise ValueError(
+                f"{path}: request {index} ({request['id']!r}) has no 'evidence' file, and the "
+                "plain_evidence arm shows each request its evidence"
+            )
         name = safe_name(request["id"])
         if name in seen:
             raise ValueError(f"{path}: two requests share the directory name {name!r}")
@@ -581,6 +656,13 @@ def run_batch(
     """Run every (request, model, replicate) that has not been delivered yet."""
     if arm not in ARMS:
         raise ValueError(f"arm must be one of {', '.join(ARMS)}; got {arm!r}")
+    if arm == "plain_evidence":
+        lacking = [str(r.get("id")) for r in requests if not r.get("evidence")]
+        if lacking:
+            raise ValueError(
+                f"the plain_evidence arm shows each request its evidence, and these have none: "
+                f"{', '.join(lacking)}"
+            )
     for spec in models:
         route_for(spec)
     out.mkdir(parents=True, exist_ok=True)
@@ -649,6 +731,11 @@ def run_batch(
                     "price": price,
                     "remaining_usd": None if max_usd is None else max_usd - spent,
                     **({"as_of": request["as_of"]} if request.get("as_of") else {}),
+                    **(
+                        {"evidence": request["evidence"]}
+                        if request.get("evidence") and arm in EVIDENCE_ARMS
+                        else {}
+                    ),
                 }
                 say(f"run {relative} (attempt {before + 1})")
                 started = time.monotonic()
@@ -755,7 +842,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-steps", type=int, default=60, dest="max_steps")
     parser.add_argument(
         "--arm", choices=ARMS, default="beacon",
-        help="beacon (the system as built) or plain (the plain-agent arm); use an --out per arm",
+        help="beacon (the system as built), plain (the plain-agent arm) or plain_evidence "
+        "(the plain agent shown each request's evidence file); use an --out per arm",
     )
     args = parser.parse_args(argv)
 
@@ -777,7 +865,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for spec in args.models:
             route_for(spec)
-        requests = load_requests(args.requests)
+        requests = load_requests(args.requests, arm=args.arm)
         prices = load_prices(args.prices)
     except (OSError, ValueError) as exc:
         print(f"batch not started: {exc}")

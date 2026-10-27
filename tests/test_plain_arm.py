@@ -93,8 +93,8 @@ def test_the_plain_agent_can_still_save_a_ranking_or_a_number():
     assert "save_result" in PLAIN_SYSTEM and "save_number" in PLAIN_SYSTEM
 
 
-def test_an_arm_that_is_not_one_of_the_two_is_refused(tmp_path):
-    assert ARMS == ("beacon", "plain")
+def test_an_arm_that_is_not_one_of_the_known_arms_is_refused(tmp_path):
+    assert ARMS == ("beacon", "plain", "plain_evidence")
     with ExecutionSandbox(timeout=60, workdir=tmp_path) as sandbox:
         with pytest.raises(ValueError, match="arm must be one of"):
             _belt(tmp_path, sandbox, "third")

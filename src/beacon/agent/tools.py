@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from beacon import knowledge
+from beacon.agent import evidence as evidence_module
 from beacon.manifest import Choice, ChoiceKind, Manifest, Settlement
 from beacon.sandbox import ExecutionResult, ExecutionSandbox, run_with_repair
 from beacon.sources import registry as source_registry
@@ -775,12 +776,19 @@ def _refuse_prose_reading(name: str, taken: Any) -> None:
         )
 
 
-def make_record_choice_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
+def make_record_choice_tool(
+    *, manifest: Manifest, stage: str, evidence: dict[str, Any] | None = None
+) -> ToolSpec:
     """Build the ``record_choice`` tool, bound to one manifest and the stage calling it.
 
     ``stage`` is supplied by whoever builds the tool, not by the model -- the caller already
     knows which stage it is wiring the tool into, and asking the model to state it correctly
     on every call would only add a way for the record to be wrong.
+
+    ``evidence`` is the run's evidence file, checked and loaded (:mod:`beacon.agent.evidence`).
+    With it the tool takes two more fields, ``evidence_family`` and ``library_alternatives``,
+    which tag the choice with the family of the evidence it belongs to; they are in its schema
+    only then. Without it, passing either is an error and the tool is as it always was.
     """
 
     def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
@@ -823,6 +831,28 @@ def make_record_choice_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
         # it just read instead -- so the refusal lives here, where the recording happens.
         _refuse_prose_reading(str(tool_input["name"]), tool_input["taken"])
 
+        tags: dict[str, Any] = {}
+        passed = [
+            f for f in ("evidence_family", "library_alternatives") if tool_input.get(f) is not None
+        ]
+        if passed and evidence is None:
+            raise ToolError(
+                f"{' and '.join(passed)} can only be used in a run that has an evidence file, and "
+                "this run has none. Record the choice again without "
+                f"{'it' if len(passed) == 1 else 'them'}."
+            )
+        if evidence is not None and passed:
+            try:
+                family, mapping = evidence_module.check_tags(
+                    evidence,
+                    family=tool_input.get("evidence_family"),
+                    library_alternatives=tool_input.get("library_alternatives"),
+                    values=[tool_input["taken"], *alternatives],
+                )
+            except evidence_module.EvidenceError as exc:
+                raise ToolError(str(exc)) from exc
+            tags = {"evidence_family": family, "library_alternatives": mapping}
+
         choice = Choice(
             stage=stage,
             name=str(tool_input["name"]),
@@ -832,6 +862,7 @@ def make_record_choice_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
             settled_by=settled_by,
             rationale=str(tool_input["rationale"]),
             question=str(tool_input.get("question") or ""),
+            **tags,
         )
         stored = manifest.record_choice(choice)
         result = {"recorded": True, "name": stored.name, "settled_by": stored.settled_by.value}
@@ -843,6 +874,62 @@ def make_record_choice_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
                 f"{stored.name} = beacon_ws.choice({stored.name!r}, {stored.taken!r})."
             )
         return result
+
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": (
+                    "Short, stable identifier for this choice, e.g. 'at_risk_time_horizon'."
+                ),
+            },
+            "taken": {
+                "description": (
+                    "The option actually used: a string, number, boolean, or small JSON object."
+                ),
+            },
+            "alternatives": {
+                "type": "array",
+                "items": {},
+                "minItems": 1,
+                "description": (
+                    "Every option that was not taken but reasonably could have been. "
+                    "Required, non-empty."
+                ),
+            },
+            "kind": {
+                "type": "string",
+                "enum": [k.value for k in ChoiceKind],
+                "description": (
+                    "'rule', 'technical', or 'value' -- see the tool description for "
+                    "what each implies about how the choice gets settled."
+                ),
+            },
+            "rationale": {
+                "type": "string",
+                "description": (
+                    "One or two sentences on why 'taken' was preferred over the alternatives. "
+                    "Write it to the person, not about them: 'I used both coastal and "
+                    "riverine flood loss because Harris County touches Galveston Bay', not "
+                    "'the coastal component was included'."
+                ),
+            },
+            "question": {
+                "type": "string",
+                "description": (
+                    "The decision as a question a non-specialist would recognise. Required "
+                    "for a value-laden choice, because a person is going to be asked it. "
+                    "'How much should economic loss count against social vulnerability?' "
+                    "not 'loss_weight'. Name the place and the thing at stake where you can."
+                ),
+            },
+        },
+        "required": ["name", "taken", "alternatives", "kind", "rationale"],
+        "additionalProperties": False,
+    }
+    if evidence is not None:
+        input_schema["properties"].update(evidence_module.tag_schema(evidence))
 
     return ToolSpec(
         name="record_choice",
@@ -862,58 +949,6 @@ def make_record_choice_tool(*, manifest: Manifest, stage: str) -> ToolSpec:
             "not call this for something the request left completely unspecified that you "
             "have not actually resolved -- that belongs in the Frame's 'gaps' instead."
         ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": (
-                        "Short, stable identifier for this choice, e.g. 'at_risk_time_horizon'."
-                    ),
-                },
-                "taken": {
-                    "description": (
-                        "The option actually used: a string, number, boolean, or small JSON object."
-                    ),
-                },
-                "alternatives": {
-                    "type": "array",
-                    "items": {},
-                    "minItems": 1,
-                    "description": (
-                        "Every option that was not taken but reasonably could have been. "
-                        "Required, non-empty."
-                    ),
-                },
-                "kind": {
-                    "type": "string",
-                    "enum": [k.value for k in ChoiceKind],
-                    "description": (
-                        "'rule', 'technical', or 'value' -- see the tool description for "
-                        "what each implies about how the choice gets settled."
-                    ),
-                },
-                "rationale": {
-                    "type": "string",
-                    "description": (
-                        "One or two sentences on why 'taken' was preferred over the alternatives. "
-                        "Write it to the person, not about them: 'I used both coastal and "
-                        "riverine flood loss because Harris County touches Galveston Bay', not "
-                        "'the coastal component was included'."
-                    ),
-                },
-                "question": {
-                    "type": "string",
-                    "description": (
-                        "The decision as a question a non-specialist would recognise. Required "
-                        "for a value-laden choice, because a person is going to be asked it. "
-                        "'How much should economic loss count against social vulnerability?' "
-                        "not 'loss_weight'. Name the place and the thing at stake where you can."
-                    ),
-                },
-            },
-            "required": ["name", "taken", "alternatives", "kind", "rationale"],
-            "additionalProperties": False,
-        },
+        input_schema=input_schema,
         handler=handler,
     )

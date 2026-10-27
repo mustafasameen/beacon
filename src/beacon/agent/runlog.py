@@ -110,6 +110,15 @@ def events_for(run: Any, model: str | None = None) -> list[dict[str, Any]]:
                 if getattr(manifest, "as_of", None)
                 else {}
             ),
+            # Only for a run that was shown an evidence file; without one the event is as it was.
+            **(
+                {
+                    "evidence_path": manifest.evidence_path,
+                    "evidence_md5": getattr(manifest, "evidence_md5", None),
+                }
+                if getattr(manifest, "evidence_path", None)
+                else {}
+            ),
         }
     )
 
@@ -159,6 +168,15 @@ def events_for(run: Any, model: str | None = None) -> list[dict[str, Any]]:
                 # Present only when a person answered in words the run could not bind. A sweep
                 # over many runs counting these is counting the times the options were wrong.
                 "said": _clip(getattr(choice, "said", "")),
+                # Present only on a choice the agent tagged with a family of the evidence.
+                **(
+                    {
+                        "evidence_family": choice.evidence_family,
+                        "library_alternatives": _clip(getattr(choice, "library_alternatives", None)),
+                    }
+                    if getattr(choice, "evidence_family", None)
+                    else {}
+                ),
             }
         )
 
