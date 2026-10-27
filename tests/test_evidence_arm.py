@@ -85,7 +85,7 @@ EVIDENCE = {
 
 GOLDEN = """\
 Evidence from earlier floods in other counties
-This was computed before this request from 12 past flood events in 7 other counties; none is about this county. Each alternative is scored by how much of the later flood damage fell in the tracts it ranks highest (AUC: 1 is perfect, about 0.5 is a random order), averaged over the events, with a 95% interval. "Not beaten" marks the alternatives that no other alternative beats with an interval excluding zero. Whether this evidence applies here is your judgement.
+This was computed before this request from 12 past flood events in 7 other counties; none is about this county. Each alternative is scored by how much of the later flood damage fell in the tracts it ranks highest (AUC: higher is better, about 0.5 is a random order), averaged over the events, with a 95% interval. "Not beaten" marks the alternatives that no other alternative beats with an interval excluding zero. Whether this evidence applies here is your judgement.
 
 Which exposure measure ranks tracts best?
 - Share of the tract in the flood zone: 0.71 [0.60, 0.80]  not beaten
@@ -100,7 +100,7 @@ How should measures be put on a common scale?
 CHECKLIST = (
     "Before you write the analysis code, record each of these decisions with record_choice, with "
     "its alternatives, wherever your analysis makes it: which exposure measure; which flood "
-    "components (inland, coastal or both); how measures are put on a common scale before they "
+    "components (riverine or inland, coastal, or both); how measures are put on a common scale before they "
     "are combined (percentile rank, min-max, z-score, log then min-max); the weights of any "
     "combination; how missing values are handled; which tracts are excluded. When a decision "
     "belongs to a family in the evidence above, set evidence_family and map every value you list "

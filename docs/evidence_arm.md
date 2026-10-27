@@ -41,7 +41,7 @@ Counts are whole numbers of at least 1; `lo` may not exceed `hi`; every `not_bea
 
 ```
 Evidence from earlier floods in other counties
-This was computed before this request from {n_events} past flood events in {n_counties} other counties; none is about this county. Each alternative is scored by how much of the later {outcome} fell in the tracts it ranks highest ({metric}: 1 is perfect, about 0.5 is a random order), averaged over the events, with a 95% interval. "Not beaten" marks the alternatives that no other alternative beats with an interval excluding zero. Whether this evidence applies here is your judgement.
+This was computed before this request from {n_events} past flood events in {n_counties} other counties; none is about this county. Each alternative is scored by how much of the later {outcome} fell in the tracts it ranks highest ({metric}: higher is better, about 0.5 is a random order), averaged over the events, with a 95% interval. "Not beaten" marks the alternatives that no other alternative beats with an interval excluding zero. Whether this evidence applies here is your judgement.
 
 {question}
 - {label}: {mean} [{lo}, {hi}]  not beaten
@@ -63,7 +63,7 @@ The tool's schema lists the valid family keys, and for each family its alternati
 
 After the block, the prompt carries this checklist (`CHECKLIST` in `evidence.py`):
 
-> Before you write the analysis code, record each of these decisions with record_choice, with its alternatives, wherever your analysis makes it: which exposure measure; which flood components (inland, coastal or both); how measures are put on a common scale before they are combined (percentile rank, min-max, z-score, log then min-max); the weights of any combination; how missing values are handled; which tracts are excluded. When a decision belongs to a family in the evidence above, set evidence_family and map every value you list to the library's name for it in library_alternatives.
+> Before you write the analysis code, record each of these decisions with record_choice, with its alternatives, wherever your analysis makes it: which exposure measure; which flood components (riverine or inland, coastal, or both); how measures are put on a common scale before they are combined (percentile rank, min-max, z-score, log then min-max); the weights of any combination; how missing values are handled; which tracts are excluded. When a decision belongs to a family in the evidence above, set evidence_family and map every value you list to the library's name for it in library_alternatives.
 
 When the run is about to end with a saved result and some family has no choice tagged with it, the agent is told once, in the same way a run is told once that a save failed: a message naming those families and their questions, and saying that if the analysis made none of those decisions there is nothing to record. The run may then end whatever it does; the manifest gets a note, `evidence: no recorded choice is tagged with …`, listing the families still untagged. A run with no saved result is not reminded. The default path and the two plain arms are never reminded. As with the other reminder, it gives the loop one extra step, so a run that tags late needs room in its step cap.
 
