@@ -168,7 +168,9 @@ class AmericanCommunitySurvey(Source):
     #: above.
     COUNTY_FILTER_EXAMPLE: str | None = "state='48', county='201'"
 
-    def __init__(self, cache_dir: str | Path | None = None) -> None:
+    def __init__(
+        self, cache_dir: str | Path | None = None, *, cache_max_age: float = 0.0
+    ) -> None:
         api_key = os.environ.get("CENSUS_API_KEY")
         if not api_key:
             raise RuntimeError(
@@ -179,7 +181,7 @@ class AmericanCommunitySurvey(Source):
                 "this source."
             )
         self._api_key = api_key
-        super().__init__(cache_dir=cache_dir)
+        super().__init__(cache_dir=cache_dir, cache_max_age=cache_max_age)
 
     def build_request(self, **params: Any) -> tuple[str, dict[str, Any]]:
         state = params.get("state")
