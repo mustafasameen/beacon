@@ -18,7 +18,8 @@ from typing import Any, ClassVar, Sequence
 import requests
 
 from beacon.errors import AcquisitionError
-from beacon.manifest import Manifest
+from beacon.manifest import Fetch, Manifest
+from beacon.sources import vintages
 from beacon.sources.base import Payload, Source
 from beacon.sources.registry import register
 
@@ -96,6 +97,14 @@ class AmericanCommunitySurvey(Source):
     the API does not return is recorded as missing, never as zero. When the API answers that one
     of those margins is an unknown variable, :meth:`fetch` asks again once with the estimates
     alone, and every margin is then recorded as missing.
+
+    **As-of mode.** The 5-year survey is republished every December or so, and the API serves
+    every year. In a run with an as-of date (see :mod:`beacon.sources.vintages`) ``year`` defaults
+    to the latest 5-year release public strictly before that date, and a later year is refused
+    with an error naming the latest allowed year and its release date. An as-of date before the
+    earliest release held (2023-12-07) is refused, and so is a dataset other than ``acs/acs5``
+    (its 1-year releases have other dates). Without an as-of date ``year`` defaults to 2022 as
+    always.
 
     The response body is the ACS API's usual array-of-arrays: a header row of variable and
     geography codes followed by one row per tract with no field names attached. ``parse`` zips
@@ -183,6 +192,32 @@ class AmericanCommunitySurvey(Source):
         self._api_key = api_key
         super().__init__(cache_dir=cache_dir, cache_max_age=cache_max_age)
 
+    def _release_year(self, year: Any, dataset: Any, given: bool) -> Any:
+        """The ``year`` this call asks for: the default, or the date's ceiling, or a refusal.
+
+        ``year`` is what the call passed, or the module default when it passed none; ``given``
+        says whether it passed one. Without an as-of date this returns ``year`` as it always was.
+        With one, the default is the latest 5-year release public before it and a later year
+        raises :class:`~beacon.sources.vintages.VintageError`.
+        """
+        if self.as_of is None:
+            return year
+        if not str(dataset).startswith("acs/acs5"):
+            raise vintages.VintageError(
+                f"{self.name}: as_of {self.as_of.isoformat()} is only supported for the 5-year "
+                f"dataset (acs/acs5); {dataset!r} has release dates this package does not hold."
+            )
+        if not given or year is None:
+            return vintages.acs_latest_year(self.as_of).detail["year"]
+        try:
+            number = int(year)
+        except (TypeError, ValueError):
+            raise vintages.VintageError(
+                f"{self.name}: year {year!r} is not a four-digit ACS release year"
+            ) from None
+        vintages.acs_year_allowed(number, self.as_of)
+        return year
+
     def build_request(self, **params: Any) -> tuple[str, dict[str, Any]]:
         state = params.get("state")
         if not state:
@@ -191,8 +226,8 @@ class AmericanCommunitySurvey(Source):
                 "sensible default because a nationwide tract query is prohibitively large"
             )
         county = params.get("county")
-        year = params.get("year", DEFAULT_YEAR)
         dataset = params.get("dataset", DEFAULT_DATASET)
+        year = self._release_year(params.get("year", DEFAULT_YEAR), dataset, "year" in params)
         variables = list(params.get("variables", DEFAULT_VARIABLES))
         if params.get("margins", True):
             variables = with_margins(variables)
@@ -226,6 +261,9 @@ class AmericanCommunitySurvey(Source):
         marked recovered, because the estimates it was after did arrive. A 400 that names a
         variable the caller asked for, or any other failure, is not retried this way.
         """
+        self._bind_as_of(manifest)
+        if self.as_of is not None:
+            self._record_release(manifest, params)
         first = len(manifest.fetches)
         payload = super().fetch(manifest, **params)
         if payload is not None:
@@ -255,6 +293,42 @@ class AmericanCommunitySurvey(Source):
             )
         return retried
 
+    def _record_release(self, manifest: Manifest, params: dict[str, Any]) -> None:
+        """Say on the manifest which release an as-of run is served, or record why none is.
+
+        A refusal (a year later than the date allows, a date before the earliest release) is put
+        on the manifest as a failed fetch and re-raised, so the run's record shows the source did
+        not arrive.
+        """
+        dataset = params.get("dataset", DEFAULT_DATASET)
+        try:
+            year = self._release_year(params.get("year", DEFAULT_YEAR), dataset, "year" in params)
+            release = vintages.release_for(self.name, self.as_of)
+        except vintages.VintageError as exc:
+            manifest.record_fetch(
+                Fetch(
+                    source=self.name,
+                    url=f"https://api.census.gov/data/{params.get('year') or 'default'}/{dataset}",
+                    ok=False,
+                    seconds=0.0,
+                    attempts=0,
+                    error=f"{type(exc).__name__}: {exc}",
+                    optional=self.optional,
+                )
+            )
+            raise
+        asked = (
+            "the default for this date"
+            if params.get("year") is None
+            else f"the year asked for ({params['year']})"
+        )
+        vintages.note_once(
+            manifest,
+            f"{self.name}: as-of release served (as_of {self.as_of.isoformat()}): ACS 5-year "
+            f"year {year}, {asked}; the latest release public before the date is "
+            f"{release['release']}, released {release['public']} ({release['citation']})",
+        )
+
     def parse(self, body: Any, **params: Any) -> Payload:
         if not isinstance(body, list) or len(body) < 1:
             raise AcquisitionError(
@@ -271,8 +345,8 @@ class AmericanCommunitySurvey(Source):
             for margin in margins:
                 if record.get(margin) is None:
                     record[margin] = None
-        year = params.get("year", DEFAULT_YEAR)
         dataset = params.get("dataset", DEFAULT_DATASET)
+        year = self._release_year(params.get("year", DEFAULT_YEAR), dataset, "year" in params)
         return Payload(
             data=records,
             source=self.name,
