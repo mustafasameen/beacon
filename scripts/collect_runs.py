@@ -9,8 +9,11 @@ itself unless given. Nothing in a run directory is changed.
 ``runs.csv`` has a row for every run that is in the log or on disk, delivered or not: its ids,
 its status, whether it answered with a ranking or a single number, the noise floor with its
 standard error (or the reason there is none), the sweep's size, how many choices it recorded of
-each kind, and what it spent. A run that was not delivered has its status, its spend and nothing
-else, because nothing it left behind is read.
+each kind, and what it spent. ``arm`` is ``beacon`` or ``plain``: it is read from
+``batch_run.json``, then from the log, then from ``batch_spec.json``, and is ``beacon`` for a run
+none of them names. A plain run has no sweep, so its configurations are empty, and it records no
+choices, so its counts are zero and it has no row in ``choices.csv``. A run that was not delivered
+has its status, its spend and nothing else, because nothing it left behind is read.
 
 ``choices.csv`` has a row for every choice a delivered run recorded: the run's ids, the choice's
 name, kind and settlement, who answered it, how far it moved the priority set, its first-order
@@ -71,12 +74,12 @@ for _path in (REPO / "src", SCRIPTS):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-from run_batch import DONE_NAME, LOG_NAME, safe_name
+from run_batch import DONE_NAME, LOG_NAME, SPEC_NAME, safe_name
 
 from beacon.pricing import token_totals
 
 RUN_COLUMNS = [
-    "request", "domain", "model", "replicate", "run_dir", "answer_kind",
+    "request", "domain", "model", "arm", "replicate", "run_dir", "answer_kind",
     "floor", "floor_standard_error", "floor_reason",
     "configurations", "configurations_failed",
     "choices", "choices_rule", "choices_technical", "choices_value",
@@ -399,6 +402,10 @@ def collect_run(
     last = attempts[-1] if attempts else {}
     done = read_dict(run_dir / DONE_NAME)
     status = text(last.get("status")) or text(done.get("status"))
+    arm = (
+        text(done.get("arm")) or text(last.get("arm"))
+        or text(read_dict(run_dir / SPEC_NAME).get("arm")) or "beacon"
+    )
 
     replicate = whole(last.get("replicate"))
     if replicate is None:
@@ -412,6 +419,7 @@ def collect_run(
         "request": text(last.get("request_id")) or parts[0],
         "domain": text(last.get("domain")),
         "model": model,
+        "arm": arm,
         "replicate": replicate,
         "run_dir": key,
         **tokens,

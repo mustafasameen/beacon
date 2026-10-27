@@ -85,6 +85,9 @@ def events_for(run: Any, model: str | None = None) -> list[dict[str, Any]]:
         {
             "event": "run",
             "run_id": getattr(manifest, "run_id", None),
+            #: Which arm of the comparison wrote the run, so a directory of transcripts from
+            #: both can be told apart without opening anything else.
+            "arm": getattr(run, "arm", "beacon"),
             "prompt": getattr(manifest, "prompt", None),
             "model": model,
             "steps": getattr(result, "steps", None),

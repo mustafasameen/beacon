@@ -375,6 +375,10 @@ def build_packet(run: Run, model: str, packet_dir: Path) -> dict[str, Any]:
     text = (run.path / chosen).read_text(errors="replace")
     data = _read_json(run.path / ANSWER_NAME) if chosen == ANSWER_NAME else None
     if data is not None:
+        # A plain-arm run's answer file says which arm it came from. That is for the key, and an
+        # expert labels without knowing it.
+        if isinstance(data, dict):
+            data = {key: value for key, value in data.items() if key != "arm"}
         data, count = redact_value(data, pattern)
         put(first / chosen, json.dumps(data, indent=2, default=str), count)
     else:

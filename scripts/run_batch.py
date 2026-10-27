@@ -37,6 +37,14 @@ between model calls once it alone would carry the total past the limit, so the l
 by at most one model call. A model call whose response reported no usage is logged as unpriced,
 never as free, and the batch stops once three runs have had one.
 
+Arms. ``--arm plain`` runs the plain-agent arm of the comparison: the same model, data sources,
+code execution, step cap and output contract, with the plain analyst
+(:data:`beacon.agent.analyst.PLAIN_SYSTEM`) and none of BEACON's procedures, and nothing after the
+agent's loop: no sweep, noise floor, review or questions. The default, ``--arm beacon``, is the
+system as it was. The arm is in ``batch_spec.json``, ``batch_run.json`` and every line of
+``batch_log.jsonl``. The layout is the same in both, so give each arm an ``--out`` of its own; a
+batch refuses an ``--out`` whose log holds runs of the other arm.
+
 Questions. Nobody can answer during a batch, so ``ask_person`` is answered by ``batch-default``:
 the option the agent proposed, or the first option when it proposed none. The choice is recorded
 as a default, never as a person's answer. Questions the routing gate raises after the analysis
@@ -86,6 +94,9 @@ SPEC_NAME = "batch_spec.json"
 CHILD_LOG_NAME = "batch_child.log"
 
 BATCH_DEFAULT = "batch-default"
+
+#: The arms of the comparison a batch can run. ``beacon`` is the default and the system as built.
+ARMS = ("beacon", "plain")
 
 #: Attempts a run gets across invocations of the batch, the first included.
 MAX_ATTEMPTS = 2
@@ -178,6 +189,7 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
     from beacon.sandbox import ExecutionSandbox
 
     request = spec["request"]
+    arm = spec.get("arm") or "beacon"
     route = route_for(spec["model"])
     run_dir = Path(spec["run_dir"]).resolve()
     workdir = run_dir / "workspace"
@@ -252,12 +264,15 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
                 answerer=answerer,
                 measure_noise_floor=bool(spec.get("measure_noise_floor", True)),
                 on_phase=on_phase,
+                arm=arm,
             )
         if getattr(run.analyst.result, "stopped", False):
             status = "stopped"
             error = f"stopped before it finished: {', '.join(stopped_because) or 'asked to stop'}"
         else:
-            post_run.extend(_settle_by_default(run))
+            # The plain arm has no routing gate, so there is nothing to settle.
+            if arm != "plain":
+                post_run.extend(_settle_by_default(run))
             on_phase("outputs", "start")
             try:
                 written = sorted(p.name for p in write_outputs(
@@ -281,9 +296,10 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
         if stopped_because:
             error = f"stopped before it finished: {', '.join(stopped_because)}. {error}"
         trace = redact(traceback_tail(traceback.format_exc()))
-        _write_partial_transcript(exc, manifest, run_dir, spec["model"])
+        _write_partial_transcript(exc, manifest, run_dir, spec["model"], arm)
 
     result = {
+        "arm": arm,
         "status": status,
         "error": redact(error),
         "seconds": round(time.monotonic() - started, 1),
@@ -371,7 +387,9 @@ def _settle_by_default(run: Any) -> list[dict[str, Any]]:
     return settled
 
 
-def _write_partial_transcript(exc: Exception, manifest: Any, run_dir: Path, model: str) -> None:
+def _write_partial_transcript(
+    exc: Exception, manifest: Any, run_dir: Path, model: str, arm: str = "beacon"
+) -> None:
     """Keep what the loop did before it failed, the way ``beacon run`` does."""
     partial = getattr(exc, "result", None)
     if partial is None:
@@ -385,6 +403,7 @@ def _write_partial_transcript(exc: Exception, manifest: Any, run_dir: Path, mode
             SimpleNamespace(
                 analyst=SimpleNamespace(result=partial, result_meta={}),
                 manifest=getattr(exc, "manifest", manifest),
+                arm=arm,
             ),
             run_dir,
             model=model,
@@ -538,13 +557,22 @@ def run_batch(
     retry: bool = True,
     execute: Callable[[dict[str, Any], float], dict[str, Any]] = execute_in_child,
     say: Callable[[str], None] = print,
+    arm: str = "beacon",
 ) -> dict[str, Any]:
     """Run every (request, model, replicate) that has not been delivered yet."""
+    if arm not in ARMS:
+        raise ValueError(f"arm must be one of {', '.join(ARMS)}; got {arm!r}")
     for spec in models:
         route_for(spec)
     out.mkdir(parents=True, exist_ok=True)
     log_path = out / LOG_NAME
     logged = _logged_runs(log_path)
+    other = sorted({str(e.get("arm") or "beacon") for e in logged} - {arm})
+    if other:
+        raise ValueError(
+            f"{log_path} holds runs of the {', '.join(other)} arm; this batch is the {arm} arm. "
+            "Give each arm an --out of its own."
+        )
     spent = sum(float(entry.get("cost_usd") or 0.0) for entry in logged)
     unpriced_runs = sum(1 for entry in logged if entry.get("unpriced_calls"))
     attempts: dict[str, int] = {}
@@ -595,6 +623,7 @@ def run_batch(
                     "model": model,
                     "replicate": replicate,
                     "run_dir": str(run_dir.resolve()),
+                    "arm": arm,
                     "top_k": top_k,
                     "max_steps": max_steps,
                     "measure_noise_floor": measure_noise_floor,
@@ -622,6 +651,7 @@ def run_batch(
                     "domain": request["domain"],
                     "model": model,
                     "replicate": replicate,
+                    "arm": arm,
                     "attempt": before + 1,
                     "run_dir": str(relative),
                     "status": status,
@@ -702,6 +732,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--top-k", type=int, default=20, dest="top_k")
     parser.add_argument("--max-steps", type=int, default=60, dest="max_steps")
+    parser.add_argument(
+        "--arm", choices=ARMS, default="beacon",
+        help="beacon (the system as built) or plain (the plain-agent arm); use an --out per arm",
+    )
     args = parser.parse_args(argv)
 
     from beacon import config
@@ -736,18 +770,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"batch not started: set {', '.join(missing)} in the environment")
         return 2
 
-    summary = run_batch(
-        requests,
-        args.models,
-        out=args.out,
-        replicates=args.replicates,
-        timeout=args.timeout,
-        prices=prices,
-        max_usd=args.max_usd,
-        top_k=args.top_k,
-        max_steps=args.max_steps,
-        retry=args.retry,
-    )
+    try:
+        summary = run_batch(
+            requests,
+            args.models,
+            out=args.out,
+            replicates=args.replicates,
+            timeout=args.timeout,
+            prices=prices,
+            max_usd=args.max_usd,
+            top_k=args.top_k,
+            max_steps=args.max_steps,
+            retry=args.retry,
+            arm=args.arm,
+        )
+    except ValueError as exc:
+        print(f"batch not started: {exc}")
+        return 2
     print(
         f"{summary['ran']} run(s) attempted, {summary['failed']} not delivered, "
         f"{summary['skipped']} skipped, {summary['exhausted']} out of attempts; "

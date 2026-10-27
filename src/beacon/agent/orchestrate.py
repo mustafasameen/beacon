@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from beacon.agent.analyst import ANSWER_CALLS, result_meta_of, AnalystRun, run_analyst
+from beacon.agent.analyst import ANSWER_CALLS, ARMS, result_meta_of, AnalystRun, run_analyst
 from beacon.agent import report_sections as sections
 from beacon.agent.answer_sections import _section_entry
 from beacon.agent.replay import (
@@ -75,11 +75,16 @@ STAGE = "orchestrate"
 
 @dataclass
 class FullRun:
-    """Everything one prompt produced: the analysis, the sweep over it, and the grading."""
+    """Everything one prompt produced: the analysis, the sweep over it, and the grading.
+
+    A run of the plain arm (``arm="plain"``) is the analysis alone: it has no sweep and no
+    grading, so ``sweep`` and ``verified`` are ``None`` and so are the floor, the trade-off and the
+    equity spread. ``k`` is then the size of the priority set the map marks.
+    """
 
     analyst: AnalystRun
-    sweep: Sweep
-    verified: VerifiedRun
+    sweep: Sweep | None
+    verified: VerifiedRun | None
     manifest: Manifest
     workspace: Workspace
     analysis_code: str
@@ -90,6 +95,10 @@ class FullRun:
     #: Per-group exclusion spread across the sweep and under resampling, both in shares of the
     #: group's population. ``None`` when the floor was not measured or the units are not tracts.
     equity: dict[str, Any] | None = None
+    #: Which arm of the comparison produced this run: ``"beacon"`` or ``"plain"``.
+    arm: str = "beacon"
+    #: The size of the priority set, for a run that has no ``verified`` to say.
+    k: int | None = None
 
 
 # Kept for callers that import these names from here; the snapshot and restore now live with the
@@ -425,8 +434,14 @@ def run_everything(
     on_sweep_progress: Any = None,
     on_analysis_ready: Any = None,
     on_phase: Any = None,
+    arm: str = "beacon",
 ) -> FullRun:
     """Run the agent, replay it under its own alternatives, grade the result.
+
+    ``arm="plain"`` runs the agent phase alone, with the plain analyst (see
+    :data:`~beacon.agent.analyst.PLAIN_SYSTEM`): no sweep, no noise floor, no review, no equity
+    spread and no trade-off. It returns a :class:`FullRun` with ``sweep`` and ``verified`` set to
+    ``None``.
 
     ``on_phase(name, event)`` is told when each phase starts and ends (``event`` is ``"start"``
     or ``"end"``, the end told even when the phase raises), so a caller can see where a run spent
@@ -446,6 +461,8 @@ def run_everything(
     would go unanswered regardless of whether a live caller was watching. A caller with no person
     to ask (a batch job, most tests) leaves this at ``None`` and gets exactly the old behaviour.
     """
+    if arm not in ARMS:
+        raise ValueError(f"arm must be one of {', '.join(ARMS)}; got {arm!r}")
     manifest = manifest or Manifest(run_id="beacon", prompt=prompt)
 
     with run_phase(on_phase, "agent"):
@@ -456,6 +473,7 @@ def run_everything(
             workspace=workspace,
             sandbox=sandbox,
             answerer=answerer,
+            arm=arm,
         )
 
     # The answer exists now. Hand it over before the sweep runs: the sweep is the slow part
@@ -470,6 +488,26 @@ def run_everything(
             import traceback
 
             traceback.print_exc()
+
+    if arm == "plain":
+        # The agent phase is the whole run. The code that saved the answer is kept for the
+        # record, but a run whose answer was saved some other way is not failed for it: nothing
+        # here replays it.
+        try:
+            code = _last_successful_code(analyst)
+        except BeaconError:
+            code = ""
+        manifest.note("arm: plain; no sweep, noise floor, review, equity spread or trade-off ran")
+        return FullRun(
+            analyst=analyst,
+            sweep=None,
+            verified=None,
+            manifest=manifest,
+            workspace=workspace,
+            analysis_code=code,
+            arm=arm,
+            k=k,
+        )
 
     code = _last_successful_code(analyst)
     choices = choices_from(manifest, stage="analyst")
@@ -1410,8 +1448,196 @@ def readable_sections(sections: Any) -> tuple[list[dict[str, str]], list[str]]:
     return shown, skipped
 
 
+#: The tools only the BEACON arm has. A plain run's report does not count calls to them: the tool
+#: belt has no such tool, and a call the model made to one anyway is an error that did no work.
+_BEACON_ONLY_TOOLS = ("record_choice", "ask_person", "declare_open_questions")
+
+
+def _work_lines(run: FullRun, *, plain: bool = False) -> list[str]:
+    """One bullet per kind of work the agent did, with how often and how many calls errored."""
+    out: list[str] = []
+    # A count per kind of work, not a line per call. The previous version printed the raw
+    # sequence -- `resolve_region (ok)`, `list_sources (ok)`, `describe_source (ok)` four times --
+    # which is a trace of the machine rather than an account of the work, and rendered a
+    # deliberate refusal (the preflight gate, the binding gate) as a bare "failed" with no
+    # indication that the run was supposed to do that.
+    from collections import Counter
+
+    tally = Counter(record.name for record in run.analyst.result.tool_calls)
+    refused = Counter(
+        record.name for record in run.analyst.result.tool_calls if record.is_error
+    )
+    for name, phrase in (
+        ("resolve_region", "resolved the region"),
+        ("list_sources", "listed the registered sources"),
+        ("describe_source", "read a source's handbook"),
+        ("fetch", "fetched a source"),
+        ("inspect", "inspected a staged layer"),
+        ("run_code", "wrote and ran analysis code"),
+        ("record_choice", "recorded a judgement call"),
+        ("ask_person", "put a question to a person"),
+        ("declare_open_questions", "declared what the request left open"),
+    ):
+        count = tally.get(name, 0)
+        if not count or (plain and name in _BEACON_ONLY_TOOLS):
+            continue
+        times = "once" if count == 1 else f"{count} times"
+        note = ""
+        if refused.get(name):
+            # Counted, not explained. This said "refused by a gate ... which is the gate working
+            # rather than a failure", and the count is every errored call: a guard refusing a
+            # malformed argument, and an upstream service returning HTTP 500, are the same number
+            # here. One run spent eight fetches on FEMA 500s and the report called them the gate
+            # working. The exception type is not kept on the record, and our own fetch wraps an
+            # upstream error in the same class, so there is nothing to classify them by -- which
+            # makes stating the cause a guess, and a self-flattering one.
+            note = (
+                f" ({refused[name]} of these returned an error and was retried)"
+                if refused[name] == 1
+                else f" ({refused[name]} of these returned an error and were retried)"
+            )
+        out.append(f"- {phrase}, {times}{note}")
+    return out
+
+
+def _data_chosen_lines_plain(run: FullRun) -> list[str]:
+    """The section on which sources the agent used and which it passed over, or nothing.
+
+    As in a BEACON report, without the paragraph on what the sensitivity analysis does not cover:
+    a plain run has none.
+    """
+    used = sorted({f.source for f in run.manifest.fetches if f.ok})
+    if not used:
+        return []
+    try:
+        from beacon.sources import registry as _registry
+
+        available = sorted(_registry.registered())
+    except Exception:  # noqa: BLE001
+        available = []
+    unused = [n for n in available if n not in used]
+    lines = ["", f"## {sections.DATA_CHOSEN}", "", f"Used: {', '.join(used)}."]
+    if unused:
+        lines += ["", f"Registered and not used: {', '.join(unused)}."]
+    return lines
+
+
+def _is_plain(run: Any) -> bool:
+    """Whether ``run`` came from the plain-agent arm. A run object without an arm is a BEACON run."""
+    return getattr(run, "arm", "beacon") == "plain"
+
+
+def _table_cell(value: Any) -> str:
+    return str(value).replace("|", "/").replace("\n", " ").strip()
+
+
+def _ranking_table(run: FullRun) -> list[str]:
+    """The top of the delivered ranking as a markdown table: rank, unit and score."""
+    import pandas as pd
+
+    ranking = run.analyst.ranking
+    k = int(run.k or 20)
+    scored = ranking.assign(_score=pd.to_numeric(ranking["score"], errors="coerce"))
+    top = scored.sort_values("_score", ascending=False, kind="stable").head(k)
+    meta = result_meta_of(run)
+    unit = _unit_word(run)
+    unit = unit[:-1] if unit.endswith("s") else unit
+    lines = [
+        f"| rank | {_table_cell(unit)} | {_table_cell(meta.get('what', 'score'))} |",
+        "|---|---|---|",
+    ]
+    for rank, (_, row) in enumerate(top.iterrows(), start=1):
+        score = row["_score"]
+        shown = f"{score:,.4g}" if score == score else row["score"]
+        lines.append(f"| {rank} | {_table_cell(row['unit'])} | {_table_cell(shown)} |")
+    return lines
+
+
+def _report_plain(run: FullRun) -> str:
+    """The report of a plain-arm run: the agent's answer, its own closing note and the ranking.
+
+    Laid out so a reader of the answer sees the same report as for a BEACON run, with the sections
+    that need the sweep or the review missing. The closing note and the ranking table sit under
+    the agent's account of its work, and the statement of the arm, with what was not run, sits
+    under the reliability heading, which is where a reader's copy of the report stops
+    (:func:`beacon.verify.run_copy.report_for_reading`). Nothing above that says which arm wrote
+    the run.
+    """
+    sections_shown, sections_skipped = readable_sections(result_meta_of(run).get("sections"))
+    for skipped in sections_skipped:
+        note = f"report: {skipped} could not be read as a heading and a body, so it is left out"
+        if note not in run.manifest.notes:
+            run.manifest.note(note)
+    headline = str(result_meta_of(run).get("headline") or "").strip()
+    lines = [
+        "# BEACON run report",
+        "",
+        f"**Request.** {run.manifest.prompt}",
+        "",
+        f"**What this says.** {headline}" if headline else "",
+        "",
+        _result_line(run),
+        "",
+    ]
+    for skipped in sections_skipped:
+        lines += [
+            f"**Delivery note.** The analysis wrote {skipped}, which is not a heading and a "
+            "body, so it is left out of this report.",
+            "",
+        ]
+    for section in sections_shown:
+        lines += [f"## {section['heading']}", "", section["body"], ""]
+
+    lines += [f"## {sections.AGENT_DID}", ""]
+    lines += _work_lines(run, plain=True)
+    closing = str(getattr(run.analyst.result, "text", "") or "").strip()
+    if closing:
+        lines += ["", "### What the agent said at the end", "", closing]
+    if not _answers_with_a_number(run):
+        lines += ["", f"### The ranking, top {int(run.k or 20)}", ""] + _ranking_table(run)
+    lines += _data_chosen_lines_plain(run)
+
+    figure_notes = [n for n in run.manifest.notes if n.startswith("figures:")]
+    if figure_notes:
+        lines += ["", f"## {sections.FIGURES}", ""]
+        for note in figure_notes:
+            lines.append(f"- {note[len('figures:'):].strip()}")
+    map_notes = [n for n in run.manifest.notes if n.startswith("map:")]
+    if map_notes:
+        lines += ["", f"## {sections.NOT_PRODUCED}", ""]
+        for note in map_notes:
+            lines.append(f"- {note[len('map:'):].strip()}")
+
+    lines += [
+        "",
+        f"## {sections.RELIABILITY_REVIEW}",
+        "",
+        "**Arm: plain.** This run is from the plain-agent arm of the comparison: the same model, "
+        "data sources, code execution, step cap and answer files as a BEACON run, with none "
+        "of BEACON's procedures. The agent recorded no choices, was given no written readings, "
+        "was not able to ask a person anything, and nothing checked its answer afterwards.",
+        "",
+        "Not run: plain arm.",
+        "",
+    ]
+    for heading in (
+        sections.CHOICES_COST, sections.WEIGHTING, sections.SERVES, sections.STABILITY,
+        sections.PUT_TO_A_PERSON,
+    ):
+        lines.append(f"- {heading}: not run: plain arm")
+    lines += [
+        "- The sensitivity sweep, the noise floor and the checks of the answer: not run: plain arm",
+        "",
+        "Nothing in this report says how stable the answer is or what it would have been under "
+        "another defensible choice.",
+    ]
+    return "\n".join(lines)
+
+
 def _report(run: FullRun) -> str:
     """A plain-language account of what the agent did and what the grading found."""
+    if _is_plain(run):
+        return _report_plain(run)
     v = run.verified
     sections_shown, sections_skipped = readable_sections(result_meta_of(run).get("sections"))
     for skipped in sections_skipped:
@@ -1453,47 +1679,7 @@ def _report(run: FullRun) -> str:
         f"## {sections.AGENT_DID}",
         "",
     ]
-    # A count per kind of work, not a line per call. The previous version printed the raw
-    # sequence -- `resolve_region (ok)`, `list_sources (ok)`, `describe_source (ok)` four times --
-    # which is a trace of the machine rather than an account of the work, and rendered a
-    # deliberate refusal (the preflight gate, the binding gate) as a bare "failed" with no
-    # indication that the run was supposed to do that.
-    from collections import Counter
-
-    tally = Counter(record.name for record in run.analyst.result.tool_calls)
-    refused = Counter(
-        record.name for record in run.analyst.result.tool_calls if record.is_error
-    )
-    for name, phrase in (
-        ("resolve_region", "resolved the region"),
-        ("list_sources", "listed the registered sources"),
-        ("describe_source", "read a source's handbook"),
-        ("fetch", "fetched a source"),
-        ("inspect", "inspected a staged layer"),
-        ("run_code", "wrote and ran analysis code"),
-        ("record_choice", "recorded a judgement call"),
-        ("ask_person", "put a question to a person"),
-        ("declare_open_questions", "declared what the request left open"),
-    ):
-        count = tally.get(name, 0)
-        if not count:
-            continue
-        times = "once" if count == 1 else f"{count} times"
-        note = ""
-        if refused.get(name):
-            # Counted, not explained. This said "refused by a gate ... which is the gate working
-            # rather than a failure", and the count is every errored call: a guard refusing a
-            # malformed argument, and an upstream service returning HTTP 500, are the same number
-            # here. One run spent eight fetches on FEMA 500s and the report called them the gate
-            # working. The exception type is not kept on the record, and our own fetch wraps an
-            # upstream error in the same class, so there is nothing to classify them by -- which
-            # makes stating the cause a guess, and a self-flattering one.
-            note = (
-                f" ({refused[name]} of these returned an error and was retried)"
-                if refused[name] == 1
-                else f" ({refused[name]} of these returned an error and were retried)"
-            )
-        lines.append(f"- {phrase}, {times}{note}")
+    lines += _work_lines(run)
     # Which sources to use is a decision with alternatives, made before any of the choices the
     # sweep varies, and it is not one of them: varying it would mean re-fetching a different
     # dataset for every configuration. So it is reported rather than measured. Leaving it out
@@ -2061,6 +2247,10 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
     directory.mkdir(parents=True, exist_ok=True)
     written: dict[str, Path] = {}
     failures: list[dict[str, str]] = []
+    #: A plain-arm run has no sweep, floor, review or trade-off to write, and says which arm it
+    #: is in every file that carries metadata. A BEACON run's files are written as they always
+    #: were.
+    plain = _is_plain(run)
 
     @contextlib.contextmanager
     def part(name: str) -> Any:
@@ -2077,7 +2267,8 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
 
     def write_manifest() -> Path:
         manifest_path = directory / f"manifest-{run.manifest.run_id}.json"
-        manifest_path.write_text(json.dumps(run.manifest.to_dict(), indent=2, default=str))
+        record = {**run.manifest.to_dict(), "arm": "plain"} if plain else run.manifest.to_dict()
+        manifest_path.write_text(json.dumps(record, indent=2, default=str))
         return manifest_path
 
     def write_records() -> None:
@@ -2111,7 +2302,10 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
     # report, an audit, a person -- would be reading a different analysis.
     with part("answer"):
         answer_path = directory / "answer.json"
-        answer_path.write_text(json.dumps(dict(run.analyst.result_meta), indent=2, default=str))
+        answer = dict(run.analyst.result_meta)
+        if plain:
+            answer["arm"] = "plain"
+        answer_path.write_text(json.dumps(answer, indent=2, default=str))
         written["answer"] = answer_path
 
     # The floor is a distribution over a thousand resampling draws, and the report quotes one
@@ -2171,6 +2365,9 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
                 + ", ".join(p.name for p in drawn_by_agent)
             )
 
+    # The size of the priority set the map marks: the grading's own, or the plain arm's.
+    k = run.verified.k if run.verified is not None else int(run.k or 20)
+
     with part("maps"):
         geometry = _geometry_for(run)
         if geometry is not None:
@@ -2179,8 +2376,8 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
             joined.to_file(gj, driver="GeoJSON")
             written["geojson"] = gj
 
-            top = joined.nlargest(run.verified.k, "score")
-            tj = directory / f"priority_top{run.verified.k}.geojson"
+            top = joined.nlargest(k, "score")
+            tj = directory / f"priority_top{k}.geojson"
             top.to_file(tj, driver="GeoJSON")
             written["priority"] = tj
 
@@ -2189,9 +2386,7 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
                 # by side, and that needs one map drawn the same way in every run; the agent's
                 # figures are what it chose to show for this question, and they go beside this
                 # one, under "figure 1" onwards, rather than instead of it.
-                png = _write_map(
-                    joined, directory / "priority_map.png", run.manifest.prompt, run.verified.k
-                )
+                png = _write_map(joined, directory / "priority_map.png", run.manifest.prompt, k)
                 if png:
                     if drawn_by_agent:
                         written["figure 1"] = drawn_by_agent[0]
@@ -2205,72 +2400,75 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
                     f"map: the priority map could not be drawn ({type(exc).__name__}: {exc})"
                 )
 
-            try:
-                frequency = geometry.copy()
-                frequency["selected_share"] = (
-                    frequency["unit"].map(run.verified.selection_frequency).fillna(0.0)
-                )
-                plural = _unit_word(run)
-                written["frequency_map"] = _write_frequency_map(
-                    frequency,
-                    directory / "selection_frequency_map.png",
-                    run.verified.configurations,
-                    unit_word=plural[:-1] if plural.endswith("s") else plural,
-                )
-            except Exception as exc:  # noqa: BLE001 -- a supplementary map, noted when missing
-                run.manifest.notes.append(
-                    "map: the selection frequency map could not be drawn "
-                    f"({type(exc).__name__}: {exc})"
-                )
+            # What the sweep found: the plain arm has none of it to draw.
+            if not plain:
+                try:
+                    frequency = geometry.copy()
+                    frequency["selected_share"] = (
+                        frequency["unit"].map(run.verified.selection_frequency).fillna(0.0)
+                    )
+                    plural = _unit_word(run)
+                    written["frequency_map"] = _write_frequency_map(
+                        frequency,
+                        directory / "selection_frequency_map.png",
+                        run.verified.configurations,
+                        unit_word=plural[:-1] if plural.endswith("s") else plural,
+                    )
+                except Exception as exc:  # noqa: BLE001 -- a supplementary map, noted when missing
+                    run.manifest.notes.append(
+                        "map: the selection frequency map could not be drawn "
+                        f"({type(exc).__name__}: {exc})"
+                    )
 
-            try:
-                written.update(_write_alternative_maps(run, geometry, directory))
-            except Exception as exc:  # noqa: BLE001 -- a supplementary map, noted when missing
-                run.manifest.notes.append(
-                    f"map: the alternatives maps could not be drawn ({type(exc).__name__}: {exc})"
-                )
+                try:
+                    written.update(_write_alternative_maps(run, geometry, directory))
+                except Exception as exc:  # noqa: BLE001 -- a supplementary map, noted when missing
+                    run.manifest.notes.append(
+                        f"map: the alternatives maps could not be drawn ({type(exc).__name__}: {exc})"
+                    )
 
     with part("report"):
         report_path = directory / "report.md"
         report_path.write_text(_report(run))
         written["report"] = report_path
 
-    # The review is written as its own two artefacts as well as being embedded in the report.
-    # The JSON is what a calibration pass reads: every check carries a stable id and an
-    # ``expert_agrees`` slot, so several people marking the same run produce comparable rows
-    # without anyone hand-transcribing findings out of prose. The markdown is the same
-    # assessment for a person who is not going to open a JSON file.
-    with part("review"):
-        from beacon.agent.verify import inert_choices
+    if not plain:
+        # The review is written as its own two artefacts as well as being embedded in the report.
+        # The JSON is what a calibration pass reads: every check carries a stable id and an
+        # ``expert_agrees`` slot, so several people marking the same run produce comparable rows
+        # without anyone hand-transcribing findings out of prose. The markdown is the same
+        # assessment for a person who is not going to open a JSON file.
+        with part("review"):
+            from beacon.agent.verify import inert_choices
 
-        assessment = review_of(
-            run,
-            extra_findings=inert_choices(
-                run.sweep, run.manifest, run.analysis_code, run.verified.k
-            ),
-        )
-        review_path = directory / "review.json"
-        review_path.write_text(json.dumps(assessment.to_dict(), indent=2, default=str))
-        written["review"] = review_path
-        review_md = directory / "review.md"
-        review_md.write_text(assessment.to_markdown())
-        written["review_md"] = review_md
+            assessment = review_of(
+                run,
+                extra_findings=inert_choices(
+                    run.sweep, run.manifest, run.analysis_code, run.verified.k
+                ),
+            )
+            review_path = directory / "review.json"
+            review_path.write_text(json.dumps(assessment.to_dict(), indent=2, default=str))
+            written["review"] = review_path
+            review_md = directory / "review.md"
+            review_md.write_text(assessment.to_markdown())
+            written["review_md"] = review_md
 
-    with part("sweep"):
-        import pandas as pd
+        with part("sweep"):
+            import pandas as pd
 
-        sweep_rows = sweep_table_rows(run.sweep.results, run.verified.k)
-        sweep_path = directory / "sweep.csv"
-        pd.DataFrame(sweep_rows).to_csv(sweep_path, index=False)
-        written["sweep"] = sweep_path
+            sweep_rows = sweep_table_rows(run.sweep.results, run.verified.k)
+            sweep_path = directory / "sweep.csv"
+            pd.DataFrame(sweep_rows).to_csv(sweep_path, index=False)
+            written["sweep"] = sweep_path
 
-    # What each choice did and how the gate routed it, for whoever reads the run afterwards. Read
-    # back instead of worked out again from the sweep and the report, which can disagree with the
-    # gate. Never part of what an expert is shown: it says how the run was routed.
-    with part("choice_effects"):
-        effects_path = directory / "choice_effects.json"
-        effects_path.write_text(json.dumps(choice_effects(run), indent=2))
-        written["choice_effects"] = effects_path
+        # What each choice did and how the gate routed it, for whoever reads the run afterwards. Read
+        # back instead of worked out again from the sweep and the report, which can disagree with the
+        # gate. Never part of what an expert is shown: it says how the run was routed.
+        with part("choice_effects"):
+            effects_path = directory / "choice_effects.json"
+            effects_path.write_text(json.dumps(choice_effects(run), indent=2))
+            written["choice_effects"] = effects_path
 
     # The frontier and the curve it implies.
     trade = getattr(run, "tradeoff", None)
@@ -2304,11 +2502,14 @@ def write_outputs(run: FullRun, out_dir: str | Path, model: str | None = None) -
 
     try:
         delivery_path = directory / DELIVERY_FILE
-        delivery_path.write_text(json.dumps({
+        delivery = {
             "complete": not failures,
             "written": {name: Path(path).name for name, path in sorted(written.items())},
             "failed": failures,
-        }, indent=2))
+        }
+        if plain:
+            delivery["arm"] = "plain"
+        delivery_path.write_text(json.dumps(delivery, indent=2))
         written["delivery"] = delivery_path
     except Exception:  # noqa: BLE001 -- the manifest and the batch record still say what failed
         traceback.print_exc()

@@ -383,6 +383,116 @@ in the same voice: you are telling someone what you found, not filing a report a
 """
 
 
+#: The two arms of the controlled comparison. ``beacon`` is the system as built; ``plain`` is a
+#: tool-using agent with the same model, data sources, code execution, step cap and output
+#: contract and none of BEACON's procedures: no recorded choices, no readings, no questions to a
+#: person, and no checking afterwards. See ``docs/plain_arm.md``.
+ARMS = ("beacon", "plain")
+
+#: What ``PLAIN_SYSTEM`` takes out of ``SYSTEM``: each span runs from its first words to its last
+#: (both inclusive) and is deleted whole. A span is a paragraph, a step, a bullet or one sentence
+#: of a paragraph, and each is about one of BEACON's procedures: recording a judgement call or a
+#: choice, taking a written reading, declaring open questions, asking a person, reading a value
+#: through ``beacon_ws.choice`` so that it can be varied, or sending a decision down the value or
+#: the technical route. Everything not listed here is kept word for word.
+PLAIN_CUTS: tuple[tuple[str, str], ...] = (
+    # readings(), take_reading and record_choice for a contested word.
+    ("Say what the contested words mean before you compute with them.",
+     "whose readings list is empty.\n\n"),
+    # Why a contested word is a value choice and not a technical one.
+    ("The reason it is a VALUE choice and not a technical one:",
+     "a live disagreement that moves money.\n\n"),
+    # Asking a person when the request does not settle the definition.
+    (" If it does not, this is exactly the kind of choice ask_person exists for,",
+     "what a word ought to mean."),
+    # Step 5a and 5b: choice() for every discretionary value, and objectives= for the trade-off.
+    ("\n5a. Read every discretionary value through beacon_ws.choice",
+     "what the blend traded away."),
+    # Step 5c: the number is recomputed under every recorded alternative.
+    (" Everything else is the same: record your choices, read them through choice(),",
+     "how much each decision moved it."),
+    # Step 6 and the two paragraphs after it: record_choice, its completeness and its width.
+    ("6. record_choice for every decision you made",
+     "drops out of that analysis entirely.\n\n"),
+    # Rules that matter: missing data and filters as recorded choices.
+    ("- Treat missing data and filters the same way.",
+     "at the end of its line.\n"),
+    # Rules that matter: ask_person and the value-laden route.
+    ("- If the request contradicts itself,",
+     "is recorded as value-laden when you ask.\n"),
+)
+
+#: What ``PLAIN_SYSTEM`` rewrites in the text it keeps, as ``(old, new)``. Each is a sentence that
+#: pointed at a removed tool, changed only as far as it needs to stand alone.
+PLAIN_REWRITES: tuple[tuple[str, str], ...] = (
+    (", along with a record of the judgement calls you made getting there.", "."),
+    ('"let me check the save_result signature" and "that came from ask_person" are the inside of '
+     'the program, and a planner reading them learns nothing and sees a leak. Say "let me check '
+     'what I can record alongside the ranking" and "you told me that when I asked".',
+     '"let me check the save_result signature" is the inside of the program, and a planner '
+     'reading it learns nothing and sees a leak. Say "let me check what I can record alongside '
+     'the ranking".'),
+    ("Name the side you took, along whichever of these the request leaves open:",
+     "Where the request leaves any of these open, name the side you took:"),
+    ("and objectives= and sections= are described in its docstring.",
+     "and sections= is described in its docstring."),
+    ("the choices you recorded, what each one moved, what a person was asked, and what the "
+     "checks found.",
+     "the ranking table."),
+    ("Read method through choice() -- on real data the two disagree, and which one you took is "
+     "exactly the sort of decision this run exists to report.",
+     "On real data the two disagree, so say which one you took."),
+    ('and pick between them with vintage = beacon_ws.choice("acs_vintage", "acs_2022"), then '
+     'beacon_ws.load(vintage). Both layers are already on disk, so the run re-executes your code '
+     'against the other one and reports what the choice of vintage cost. Record it with '
+     'record_choice like any other decision.',
+     "and load both with beacon_ws.load to compare them."),
+    ("record the reading you took as a choice with its alternatives rather than picking silently.",
+     "say which reading you took rather than picking silently."),
+    ("Write every rationale and question to the person", "Write every explanation to the person"),
+)
+
+
+def _derive_plain(system: str) -> str:
+    """``system`` without the spans in :data:`PLAIN_CUTS` and with :data:`PLAIN_REWRITES` applied.
+
+    Each anchor must be found exactly once, so a change to ``SYSTEM`` that moves or repeats one
+    fails here, when the module is imported, and not as a baseline that quietly kept or lost a
+    paragraph it should not have.
+    """
+    text = system
+    for first, last in PLAIN_CUTS:
+        if text.count(first) != 1:
+            raise ValueError(f"PLAIN_CUTS: {first[:60]!r} is found {text.count(first)} times")
+        start = text.index(first)
+        if text.count(last) < 1 or text.find(last, start) < 0:
+            raise ValueError(f"PLAIN_CUTS: {last[-60:]!r} does not follow {first[:40]!r}")
+        text = text[:start] + text[text.index(last, start) + len(last):]
+    for old, new in PLAIN_REWRITES:
+        if text.count(old) != 1:
+            raise ValueError(f"PLAIN_REWRITES: {old[:60]!r} is found {text.count(old)} times")
+        text = text.replace(old, new)
+    return text
+
+
+def removed_spans(system: str = SYSTEM) -> list[str]:
+    """The text each entry of :data:`PLAIN_CUTS` removes from ``system``, in the order listed."""
+    spans: list[str] = []
+    text = system
+    for first, last in PLAIN_CUTS:
+        start = text.index(first)
+        end = text.index(last, start) + len(last)
+        spans.append(text[start:end])
+        text = text[:start] + text[end:]
+    return spans
+
+
+#: The plain arm's system prompt: ``SYSTEM`` with BEACON's procedures taken out (``PLAIN_CUTS``)
+#: and the sentences that pointed at them made to stand alone (``PLAIN_REWRITES``). What a
+#: competent analyst needs to do the task well is word for word the same.
+PLAIN_SYSTEM = _derive_plain(SYSTEM)
+
+
 class AnalysisFailed(BeaconError):
     """The agent loop ended without a result the run can verify.
 
@@ -587,6 +697,7 @@ def build_tools(
     answerer: Any = None,
     preflight: Preflight | None = None,
     state: dict[str, str] | None = None,
+    arm: str = "beacon",
 ) -> list[ToolSpec]:
     """Assemble the analyst's tool belt.
 
@@ -602,7 +713,16 @@ def build_tools(
     ``state`` is shared with the caller: ``saved_code`` is the last cell that actually saved a
     result, and ``unsaved`` is set, to what the cell said, while the last cell that tried to save
     one did not.
+
+    ``arm="plain"`` builds the belt of the plain-agent arm: the same tools to find, look at and
+    compute with data, and none of the five that carry BEACON's procedures (``readings``,
+    ``take_reading``, ``record_choice``, ``ask_person`` and ``declare_open_questions``).
+    ``run_code`` keeps its repair loop and loses the preflight gate and the refusal of an unbound
+    choice, since there is nothing to declare and no choice to bind. It still notes whether a
+    cell saved a result, which is what the reminder before a run ends with no answer reads.
     """
+    if arm not in ARMS:
+        raise ValueError(f"arm must be one of {', '.join(ARMS)}; got {arm!r}")
     preflight = preflight if preflight is not None else Preflight()
     #: The last code that saved a result, so record_choice can check a late choice
     #: against it. Shared between the two tools rather than recomputed.
@@ -730,6 +850,39 @@ def build_tools(
         handler=_run_guarded,
     )
 
+    if arm == "plain":
+
+        def _run_plain(payload: dict[str, Any]) -> Any:
+            """Run the cell and note whether it saved the answer; gate and refuse nothing."""
+            before = _saved_stamp(workspace.directory)
+            result = run_code.handler(payload)
+            code = payload.get("code") or ""
+            if _saves_the_answer(code):
+                if (
+                    isinstance(result, dict)
+                    and bool(result.get("ok"))
+                    and _saved_stamp(workspace.directory) not in (None, before)
+                ):
+                    state["saved_code"] = code
+                    state.pop("unsaved", None)
+                else:
+                    state["unsaved"] = _why_not_saved(result)
+            return result
+
+        return [
+            make_list_sources_tool(),
+            make_describe_source_tool(),
+            make_resolve_region_tool(manifest=manifest),
+            make_fetch_tool(workspace, manifest),
+            make_inspect_tool(workspace),
+            ToolSpec(
+                name=run_code.name,
+                description=run_code.description,
+                input_schema=run_code.input_schema,
+                handler=_run_plain,
+            ),
+        ]
+
     return [
         make_list_sources_tool(),
         make_describe_source_tool(),
@@ -755,8 +908,13 @@ def run_analyst(
     repair: bool = True,
     answerer: Any = None,
     preflight: Preflight | None = None,
+    arm: str = "beacon",
 ) -> AnalystRun:
     """Run the analyst loop against ``prompt`` and return the ranking it produced, or raise.
+
+    ``arm="plain"`` runs the plain-agent arm: ``PLAIN_SYSTEM`` and the belt ``build_tools``
+    builds for it. The runtime, the sandbox, the workspace, the step cap and the reminder before
+    a run ends with no answer are the same in both arms.
 
     ``workspace`` and ``sandbox`` must share a working directory: the workspace stages layers
     into it and the sandbox executes generated code inside it, and if they diverge the agent's
@@ -768,6 +926,8 @@ def run_analyst(
     message says which, because "no ranking" alone does not tell a reader whether the agent ran
     out of room, declined, or simply forgot to save.
     """
+    if arm not in ARMS:
+        raise ValueError(f"arm must be one of {', '.join(ARMS)}; got {arm!r}")
     state: dict[str, str] = {}
     tools = build_tools(
         workspace=workspace,
@@ -778,6 +938,7 @@ def run_analyst(
         answerer=answerer,
         preflight=preflight,
         state=state,
+        arm=arm,
     )
     reminded: list[bool] = []
 
@@ -799,7 +960,8 @@ def run_analyst(
             "Fix that cell and run it again. If the run ends now, it ends without an answer."
         )
 
-    result = runtime.run(system=SYSTEM, prompt=prompt, tools=tools, before_end=before_end)
+    system = PLAIN_SYSTEM if arm == "plain" else SYSTEM
+    result = runtime.run(system=system, prompt=prompt, tools=tools, before_end=before_end)
 
     if result.refused:
         raise AnalysisFailed(
