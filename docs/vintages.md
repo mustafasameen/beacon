@@ -7,7 +7,7 @@ A request can carry an `as_of` date ([as_of.md](as_of.md)). Storms and fires are
 | Source | Release | Public | Source of the date |
 |---|---|---|---|
 | `fema_nri_tract` | v1.19.0 (March 2023) | 2023-03-23 | FEMA, *National Risk Index Data Version and Update Documentation* (September 2025) |
-| `fema_nri_tract` | v1.20.0 | 2025-06-25 | the same document |
+| `fema_nri_tract` | v1.20.0 | 2025-12-20 | FEMA's National Risk Index page as captured by the Internet Archive: no v1.20 on 2025-11-20; "December 2025 v1.20 National Risk Index Data Now Available" on 2025-12-20 (the version document's "June 25, 2025" is contradicted by this and not used) |
 | `cdc_svi_tract` | SVI 2020 | not held | no lower bound: any date before SVI 2022 is served 2020 |
 | `cdc_svi_tract` | SVI 2022 | "May 2024", no day stated | ATSDR, SVI news page; held as 2024-05-31, the last day of the month, so it is never served early |
 | `census_acs` | 2018-2022 5-year (year 2022) | 2023-12-07 | census.gov, 2022 data release page |
@@ -16,7 +16,7 @@ A request can carry an `as_of` date ([as_of.md](as_of.md)). Storms and fires are
 
 **One convention: a release is served when its public date is strictly before the as-of date**, the same convention as the record filters in `as_of.md` (a release published on the as-of day itself is not something the question could have been answered from). So:
 
-- NRI: `as_of` 2023-03-24 to 2025-06-25 gets v1.19.0 from the archive; 2025-06-26 and later gets the live layer (v1.20.0). `as_of` 2023-03-23 or earlier is refused, since nothing older than v1.19.0 is held and it was not yet public.
+- NRI: `as_of` 2023-03-24 to 2025-12-20 gets v1.19.0 from the archive; 2025-12-21 and later gets the live layer (v1.20.0). `as_of` 2023-03-23 or earlier is refused, since nothing older than v1.19.0 is held and it was not yet public.
 - SVI: before 2024-06-01 gets SVI 2020; 2024-06-01 and later gets SVI 2022 from the live layer as before.
 - ACS: the default `year` is the latest year released strictly before `as_of`: 2022 from 2023-12-08, 2023 from 2024-12-13, 2024 from 2026-01-30. A request for a later year than that raises an error naming the latest allowed year and its release date. `as_of` on or before 2023-12-07 is refused. An earlier year than the default is served (the survey publishes every December, so an earlier year was public before any date held here). Only the 5-year dataset (`acs/acs5` and its `subject` and `profile` tables) is served in as-of mode.
 
@@ -53,7 +53,7 @@ The live service holds only the newest version, so v1.19.0 is read from FEMA's o
 
 **What the manifest records.** One note per run (not per page): the version served and its `NRI_VER`, its public date, the archive's file name, SHA-1 (hex and base32), that the live service was not called, and where the geometry came from (or that none was returned). Each fetch is also a `Fetch` with `attempts: 0` and a `file://` url.
 
-**The live layer is newer than v1.20.0's public date.** The live layer reports `NRI_VER` "December 2025" on every tract and its data were last edited in December 2025 (checked 2026-10-27), but FEMA's version documentation dates v1.20.0 to 2025-06-25. A run dated 2025-06-26 to 2025-12-16 is served the live layer, which is later than its date; the fetch records a note saying so. No earlier copy of v1.20.0 is held. The benchmark's dates are in 2024, so this does not arise there.
+**Why v1.20.0 is dated 2025-12-20.** FEMA's version documentation says v1.20.0 was "publicly released on June 25, 2025", under the heading "Data Version v1.20.0 (December 2025)". FEMA's own National Risk Index page does not bear that out: the Internet Archive's capture of 2025-11-20 announces no v1.20, and the capture of 2025-12-20 reads "December 2025 v1.20 National Risk Index Data Now Available". The live layer reports `NRI_VER` "December 2025" and was last edited 2025-12-16; OpenFEMA's v1.20 tract zip is dated 2025-12-18. The latest of these dates is used, so v1.20.0 is never served to a date before it was verifiably public.
 
 ## SVI 2020, from CDC's consolidated layer
 

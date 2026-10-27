@@ -30,7 +30,7 @@ Each filtered fetch adds a note to the manifest (`<source>: as-of filter applied
 |---|---|
 | `cdc_svi_tract` | Not filtered by record date, but versioned: a run dated before SVI 2022's release (May 2024) is served SVI 2020. See [vintages.md](vintages.md). |
 | `census_acs` | Not filtered by record date, but versioned: the default `year` is the latest 5-year release public before the date, and a later year is refused. See [vintages.md](vintages.md). |
-| `fema_nri_tract` | Holds no record of any one event (modelled annual expected loss; its long-run averages can include earlier events, which this does not model). Versioned: a run dated before v1.20.0's public date (2025-06-25) is served v1.19.0 (March 2023) from a local archive. See [vintages.md](vintages.md). |
+| `fema_nri_tract` | Holds no record of any one event (modelled annual expected loss; its long-run averages can include earlier events, which this does not model). Versioned: a run dated before v1.20.0's public date (2025-12-20) is served v1.19.0 (March 2023) from a local archive. See [vintages.md](vintages.md). |
 | `fema_nfhl_flood_zones` | Effective regulatory flood zones, not the extent of a flood. |
 | `fema_critical_facilities` | A snapshot of facility points. |
 | `cms_hospitals` | The current provider list. It has no event records, but a facility the event closed would be missing from a later list. |

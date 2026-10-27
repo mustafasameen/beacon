@@ -114,9 +114,10 @@ def _day(text: str) -> date:
 
 @pytest.mark.parametrize(("as_of", "release", "archive"), [
     ("2023-03-24", "v1.19.0", True),     # the day after v1.19.0 was public: the oldest served
-    ("2025-06-24", "v1.19.0", True),     # the day before v1.20.0
-    ("2025-06-25", "v1.19.0", True),     # the day of: published that day, not before it
-    ("2025-06-26", "v1.20.0", False),    # the day after
+    ("2025-06-26", "v1.19.0", True),     # after the date the version document gives (not used)
+    ("2025-12-19", "v1.19.0", True),     # the day before v1.20.0 was verifiably public
+    ("2025-12-20", "v1.19.0", True),     # the day of: published that day, not before it
+    ("2025-12-21", "v1.20.0", False),    # the day after
 ])
 def test_nri_picks_the_version_public_before_the_date(as_of, release, archive):
     chosen = vintages.release_for(NRI, _day(as_of))
@@ -717,15 +718,17 @@ def test_the_default_requests_of_all_three_sources_are_exactly_what_they_were():
                       "in": "state:15+county:003", "key": "test-key"}
 
 
-def test_a_run_dated_after_v1_20_0_is_served_the_live_layer_and_told_it_is_newer(monkeypatch):
+def test_a_run_dated_after_v1_20_0_is_served_the_live_layer_with_no_caveat(monkeypatch):
+    # v1.20.0 is dated 2025-12-20, after the live layer's last edit (2025-12-16), so a run served
+    # the live layer is never given data newer than its date and no caveat is written.
     live = _install(monkeypatch, lambda url, params: {"type": "FeatureCollection", "features": []})
-    manifest = _manifest("2025-07-01")
+    manifest = _manifest("2025-12-21")
 
     get(NRI)().fetch(manifest, where="STCOFIPS='48201'")
 
     assert live.urls == [LIVE_NRI]
-    (note,) = manifest.notes
-    assert "December 2025" in note and "later than the as-of date" in note
+    assert manifest.notes == []
+    assert vintages.describe_nri_live_caveat(_day("2025-12-21")) is None
     quiet = _manifest("2026-03-01")
     get(NRI)().fetch(quiet, where="STCOFIPS='48201'")
     assert quiet.notes == []
@@ -1046,7 +1049,8 @@ def test_the_nri_field_documentation_covers_every_documented_column_once():
 
 
 def test_the_text_for_the_live_release_is_the_class_text_unchanged():
-    assert vintages.describe_for(NRI, _day("2025-07-01")) is None
+    assert vintages.describe_for(NRI, _day("2025-12-21")) is None
+    assert vintages.describe_for(NRI, _day("2025-07-01")) is not None   # v1.19.0 until 2025-12-20
     assert vintages.describe_for(SVI, _day("2024-06-01")) is None
     assert vintages.describe_for(NRI, None) is None
     assert "December 2025" in get(NRI).__doc__ and "IFLD" in get(NRI).__doc__
@@ -1077,7 +1081,7 @@ def test_the_acs_text_in_as_of_mode_moves_the_year_default():
 def test_the_docs_hold_the_table_with_its_dates_and_citations():
     text = (Path(__file__).resolve().parents[1] / "docs" / "vintages.md").read_text()
 
-    for fact in ("2023-03-23", "2025-06-25", "2023-12-07", "2024-12-12", "2026-01-29",
+    for fact in ("2023-03-23", "2025-12-20", "2023-12-07", "2024-12-12", "2026-01-29",
                  "May 2024", ENV, "NFHL", "strictly before"):
         assert fact in text, fact
 

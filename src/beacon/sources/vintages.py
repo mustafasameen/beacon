@@ -77,18 +77,30 @@ NRI_V1_19 = Release(
         "served_from": "archive",
     },
 )
+#: v1.20.0's public date is taken from FEMA's own announcement, not from the version document. The
+#: version document says v1.20.0 was "publicly released on June 25, 2025", but FEMA's National Risk
+#: Index page as captured by the Internet Archive on 2025-11-20 does not mention v1.20, and on
+#: 2025-12-20 it reads "December 2025 v1.20 National Risk Index Data Now Available"; the live layer's
+#: data were last edited 2025-12-16 and OpenFEMA's v1.20 tract zip is dated 2025-12-18. The latest of
+#: these, 2025-12-20, is used, so the release is never served before it was verifiably public.
+_NRI_V1_20_CITATION = (
+    "FEMA, National Risk Index web page (www.fema.gov/flood-maps/products-tools/national-risk-index) "
+    "as captured by the Internet Archive: no v1.20 on 2025-11-20; 'December 2025 v1.20 National Risk "
+    "Index Data Now Available' on 2025-12-20"
+)
+
 NRI_V1_20 = Release(
     source=NRI,
     label="v1.20.0",
-    public=date(2025, 6, 25),
+    public=date(2025, 12, 20),
     day_known=True,
-    citation=_NRI_CITATION,
+    citation=_NRI_V1_20_CITATION,
     detail={"version": "1.20.0", "served_from": "live"},
 )
 #: What the live layer itself reported when this was written (2026-10-27): ``NRI_VER`` is
-#: "December 2025" for every tract, and the layer was last edited in December 2025, later than the
-#: 2025-06-25 public date above. The live layer is therefore a December 2025 revision of v1.20.0,
-#: not the copy that was public on 2025-06-25; no earlier copy is held. See ``docs/vintages.md``.
+#: "December 2025" for every tract, and the layer was last edited on 2025-12-16, before the
+#: 2025-12-20 public date above, so the live layer is the release as it was published. See
+#: ``docs/vintages.md``.
 NRI_LIVE_NRI_VER = "December 2025"
 NRI_LIVE_REVISED = date(2025, 12, 16)
 
