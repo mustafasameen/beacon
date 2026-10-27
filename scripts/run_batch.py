@@ -4,7 +4,11 @@
         --models anthropic:claude-opus-5 gateway:claude-4.5-sonnet \\
         --replicates 3 --out ../runs/batch --prices prices.json --max-usd 40 --timeout 3600
 
-``requests.json`` is a list of ``{"id", "prompt", "domain"}``. Each (request, model, replicate)
+``requests.json`` is a list of ``{"id", "prompt", "domain"}``, each optionally with an ``"as_of"``
+ISO date (``"2024-09-20"``): the run then answers as of that date, and the storm and fire sources
+return only records dated strictly before it (``docs/as_of.md``). The prompt is not changed. The
+date is in ``batch_spec.json``, ``batch_run.json``, the manifest and the transcript's run event.
+Each (request, model, replicate)
 runs into ``<out>/<request id>/<model>/rep<n>/`` and writes the same outputs ``beacon run``
 writes. One line per attempt goes to ``<out>/batch_log.jsonl``: the ids, the model, the attempt,
 the status, the seconds, the tokens, the priced cost, the cache hits and the questions asked.
@@ -198,7 +202,8 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
     remaining = spec.get("remaining_usd")
     parent = spec.get("parent_pid")
     answerer = BatchAnswerer()
-    manifest = Manifest(prompt=request["prompt"])
+    as_of = spec.get("as_of") or request.get("as_of") or None
+    manifest = Manifest(prompt=request["prompt"], as_of=as_of)
     started = time.monotonic()
     runtime: Any = None
     stopped_because: list[str] = []
@@ -309,6 +314,8 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
         "questions": answerer.questions + post_run,
         "fetches": len(manifest.fetches),
         "cache_hits": sum(1 for f in manifest.fetches if f.from_cache),
+        # Only for a run that answered as of a date; without one the file is as it was.
+        **({"as_of": as_of, "as_of_filters": manifest.as_of_filters} if as_of else {}),
     }
     if trace:
         result["traceback"] = trace
@@ -525,6 +532,8 @@ def safe_name(name: str) -> str:
 
 
 def load_requests(path: Path) -> list[dict[str, str]]:
+    from beacon.sources.as_of import parse_as_of
+
     requests = json.loads(path.read_text())
     if not isinstance(requests, list) or not requests:
         raise ValueError(f"{path}: expected a non-empty list of requests")
@@ -535,6 +544,16 @@ def load_requests(path: Path) -> list[dict[str, str]]:
         for key in ("id", "prompt", "domain"):
             if not isinstance(request.get(key), str) or not request[key].strip():
                 raise ValueError(f"{path}: request {index} needs a non-empty {key!r}")
+        if request.get("as_of") is not None:
+            try:
+                if not isinstance(request["as_of"], str):
+                    raise ValueError(f"not text: {request['as_of']!r}")
+                parse_as_of(request["as_of"])
+            except ValueError as exc:
+                raise ValueError(
+                    f"{path}: request {index} has an 'as_of' that is not an ISO date "
+                    f"such as 2024-09-20 ({exc})"
+                ) from exc
         name = safe_name(request["id"])
         if name in seen:
             raise ValueError(f"{path}: two requests share the directory name {name!r}")
@@ -629,6 +648,7 @@ def run_batch(
                     "measure_noise_floor": measure_noise_floor,
                     "price": price,
                     "remaining_usd": None if max_usd is None else max_usd - spent,
+                    **({"as_of": request["as_of"]} if request.get("as_of") else {}),
                 }
                 say(f"run {relative} (attempt {before + 1})")
                 started = time.monotonic()
@@ -652,6 +672,7 @@ def run_batch(
                     "model": model,
                     "replicate": replicate,
                     "arm": arm,
+                    **({"as_of": request["as_of"]} if request.get("as_of") else {}),
                     "attempt": before + 1,
                     "run_dir": str(relative),
                     "status": status,

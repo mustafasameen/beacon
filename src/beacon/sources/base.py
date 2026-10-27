@@ -25,6 +25,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -33,6 +34,7 @@ from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_expo
 
 from beacon.errors import AcquisitionError
 from beacon.manifest import Fetch, Manifest
+from beacon.sources import as_of as as_of_filter
 
 def _describe_age(seconds: float | None) -> str:
     """How old a cached payload is, in the largest unit that still reads exactly."""
@@ -92,6 +94,10 @@ class Payload:
     #: True when the service says more records match than it returned. Only meaningful on a
     #: deliberately paged request; an unpaged request that overflows raises instead.
     has_more: bool = False
+    #: What the as-of filter did to this payload (see :mod:`beacon.sources.as_of`): the date,
+    #: the date fields read, and how many records were seen, kept and removed. ``None`` when no
+    #: filter ran, which is every payload of a run without an as-of date.
+    as_of: dict[str, Any] | None = None
 
 
 class Source(ABC):
@@ -136,6 +142,13 @@ class Source(ABC):
     #: returns geometry. A source whose probe would be expensive should still set something
     #: small rather than nothing, since an unprobed source is indistinguishable from a dead one.
     probe_params: ClassVar[dict[str, Any]] = {}
+    #: True for a source that drops, when its run has an as-of date, the records dated on or after
+    #: it (see :mod:`beacon.sources.as_of`). A source that leaves this False is unchanged by the
+    #: date: it serves a fixed release, or answers for a time window the request names itself.
+    as_of_filtered: ClassVar[bool] = False
+    #: The as-of date of the fetch in progress, read from the manifest at the start of
+    #: :meth:`fetch`. ``None`` outside a fetch and for a run without one.
+    as_of: date | None = None
 
     def __init__(
         self, cache_dir: str | Path | None = None, *, cache_max_age: float = 0.0
@@ -164,6 +177,7 @@ class Source(ABC):
         Returns ``None`` when acquisition failed. Callers must check; the manifest will
         also refuse to be marked complete.
         """
+        self._bind_as_of(manifest)
         url, query = self.build_request(**params)
         expected = self.expected_body_type(**params)
         started = time.monotonic()
@@ -249,6 +263,7 @@ class Source(ABC):
                     optional=self.optional,
                 )
             )
+            self._record_as_of(manifest, payload)
             return payload
 
         cached = self._read_cache(url, query)
@@ -290,6 +305,22 @@ class Source(ABC):
             )
         )
         return None
+
+    def _bind_as_of(self, manifest: Manifest) -> None:
+        """Take the run's as-of date from its manifest, so ``build_request`` and ``parse`` see it.
+
+        Read on every fetch rather than at construction, so a source built once and used by two
+        runs with different dates cannot carry one run's cutoff into the other. A date that does
+        not parse raises, which fails the fetch: a filter that cannot be applied is not skipped.
+        """
+        self.as_of = as_of_filter.parse_as_of(getattr(manifest, "as_of", None))
+
+    def _record_as_of(self, manifest: Manifest, payload: Payload) -> None:
+        """Say on the manifest that the as-of filter ran, and what it removed."""
+        if payload.as_of is None:
+            return
+        manifest.as_of_filters.append({"source": self.name, **payload.as_of})
+        manifest.note(as_of_filter.describe(self.name, payload.as_of))
 
     def _worth_retrying(self, exc: BaseException) -> bool:
         """Whether asking again with the same request could succeed after this failure.
@@ -363,6 +394,10 @@ class Source(ABC):
 
     def _cache_path(self, url: str, query: dict[str, Any]) -> Path | None:
         if self.cache_dir is None or not self.cacheable:
+            return None
+        # A payload filtered to a date is not the payload for the request alone, and the cache
+        # key is the request: it would be served to a run with no date, or with another.
+        if self.as_of is not None and self.as_of_filtered:
             return None
         import hashlib
 
@@ -505,6 +540,15 @@ class ArcGISFeatureSource(Source):
     #: fields carry no county identifier at all, for a source that must be scoped with
     #: ``bbox`` instead; the concrete subclass says which case applies and why.
     COUNTY_FILTER_EXAMPLE: str | None = None
+    #: The layer's date fields for the as-of filter, in order of preference: the first one a
+    #: record has a readable value for is the record's date. A layer that sets these (and
+    #: :attr:`as_of_filtered`) drops, in a run with an as-of date, every feature dated on or
+    #: after it, and every feature with none of them readable. Empty for a layer with no date.
+    AS_OF_FIELDS: ClassVar[tuple[str, ...]] = ()
+
+    def _filters_by_date(self) -> bool:
+        """Whether this fetch drops features by date: an as-of date, and a layer that has dates."""
+        return self.as_of is not None and self.as_of_filtered and bool(self.AS_OF_FIELDS)
 
     def expected_body_type(self, **params: Any) -> BodyType:
         """A count-only query is answered with ``{"count": n}``, which is plain JSON.
@@ -518,9 +562,15 @@ class ArcGISFeatureSource(Source):
         return "json" if params.get("count_only") else self.expects
 
     def build_request(self, **params: Any) -> tuple[str, dict[str, Any]]:
+        out_fields = params.get("out_fields", "*")
+        if self._filters_by_date() and str(out_fields).strip() != "*":
+            # The filter reads the date fields, so a request that names its columns still gets
+            # them; without them every feature would count as undated and be removed.
+            named = [name.strip() for name in str(out_fields).split(",") if name.strip()]
+            out_fields = ",".join(named + [f for f in self.AS_OF_FIELDS if f not in named])
         query: dict[str, Any] = {
             "f": "geojson",
-            "outFields": params.get("out_fields", "*"),
+            "outFields": out_fields,
             "outSR": self.out_epsg,
             "where": params.get("where", "1=1"),
             "returnGeometry": params.get("return_geometry", True),
@@ -563,7 +613,34 @@ class ArcGISFeatureSource(Source):
         cheap request the service answers in a second or two even where a bulk geometry
         request fails, and it is recorded on the manifest like any other fetch. A caller that
         already pages, or asked only for a count, gets the plain behaviour.
+
+        With an as-of date, a count is taken over the records that survive the filter: the
+        service's own count includes the features dated after the date, so it would tell the
+        run how many there are. It is answered from the features themselves, their dates and
+        no geometry, and the pages are recorded on the manifest like any other fetch.
         """
+        self._bind_as_of(manifest)
+        if self._filters_by_date() and params.get("count_only"):
+            rest = {
+                key: value
+                for key, value in params.items()
+                if key
+                not in ("count_only", "out_fields", "return_geometry", "offset", "page_size")
+            }
+            listed = self.fetch_all(
+                manifest, out_fields=",".join(self.AS_OF_FIELDS), return_geometry=False, **rest
+            )
+            if listed is None:
+                return None
+            kept = len(listed.data.get("features", []))
+            return Payload(
+                data={"count": kept},
+                source=self.name,
+                url=self.service_url,
+                body_type="json",
+                n_records=kept,
+                as_of=listed.as_of,
+            )
         paging_already = params.get("page_size") is not None or params.get("offset") is not None
         if self.auto_page and not paging_already and not params.get("count_only"):
             sized = super().fetch(manifest, **{**params, "count_only": True})
@@ -607,6 +684,7 @@ class ArcGISFeatureSource(Source):
         start = int(params.pop("offset", 0) or 0)
         collected: list[Any] = []
         merged: dict[str, Any] | None = None
+        removed_by_date: dict[str, Any] | None = None
         for page in range(max_pages):
             payload = self.fetch(
                 manifest, offset=start + page * page_size, page_size=page_size, **params
@@ -617,6 +695,7 @@ class ArcGISFeatureSource(Source):
             if merged is None:
                 merged = dict(body)
             collected.extend(body.get("features", []))
+            removed_by_date = as_of_filter.combine(removed_by_date, payload.as_of)
             if not payload.has_more:
                 break
         else:
@@ -633,6 +712,7 @@ class ArcGISFeatureSource(Source):
             body_type="geojson",
             epsg=self.out_epsg,
             n_records=len(collected),
+            as_of=removed_by_date,
         )
 
     def parse(self, body: Any, **params: Any) -> Payload:
@@ -657,9 +737,22 @@ class ArcGISFeatureSource(Source):
                 "or pass page_size and offset and iterate. Accepting this response would treat "
                 "a partial layer as a complete one."
             )
+        removed_by_date = None
+        if self._filters_by_date():
+            # After the overflow check above, which has to see what the service returned.
+            features, removed_by_date = as_of_filter.filter_records(
+                features,
+                lambda feature: [
+                    (feature.get("properties") or {}).get(name) for name in self.AS_OF_FIELDS
+                ],
+                self.as_of,
+                fields=self.AS_OF_FIELDS,
+            )
+            body = {**body, "features": features}
         return Payload(
             data=body,
             has_more=overflowed,
+            as_of=removed_by_date,
             source=self.name,
             url=self.service_url,
             body_type="geojson",

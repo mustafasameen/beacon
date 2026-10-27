@@ -12,10 +12,24 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 from beacon.errors import AcquisitionError
+from beacon.sources.as_of import filter_records
 from beacon.sources.base import Payload, Source
 from beacon.sources.registry import register
 
 _STORMS_URL = "https://www.nhc.noaa.gov/CurrentStorms.json"
+
+#: The date fields the as-of filter reads, in order of preference. ``lastUpdate`` is when the
+#: storm's latest advisory package was issued; ``publicAdvisory.issuance`` is the same instant on
+#: the public advisory, read when ``lastUpdate`` is absent.
+_ISSUED_FIELDS = ("lastUpdate", "publicAdvisory.issuance")
+
+
+def _issued(storm: Any) -> list[Any]:
+    """The candidate issuance dates of one storm record, in order of preference."""
+    if not isinstance(storm, dict):
+        return []
+    advisory = storm.get("publicAdvisory")
+    return [storm.get("lastUpdate"), advisory.get("issuance") if isinstance(advisory, dict) else None]
 
 
 @register
@@ -36,11 +50,19 @@ class ActiveStorms(Source):
     An empty ``activeStorms`` list is a normal, common response: most of the year, and even
     during part of the Atlantic hurricane season, no system is active. It is not a failure and
     this class does not treat it as one.
+
+    **As-of mode.** In a run with an as-of date (see :mod:`beacon.sources.as_of`) only the
+    storms whose latest advisory was issued strictly before that date are returned, by
+    ``lastUpdate`` and then ``publicAdvisory.issuance``. A storm's record is its latest
+    advisory, so a storm still active after the date is removed whole, however early it formed;
+    a storm record with neither date is removed too. The counts are on the payload and the
+    manifest.
     """
 
     name = "nhc_active_storms"
     description = "Currently active tropical cyclones tracked by NOAA's National Hurricane Center."
     expects = "json"
+    as_of_filtered = True
     #: Active storms. Yesterday's copy of "what is happening now" is not a cheaper answer.
     cacheable: bool = False
     #: build_request takes no parameters -- CurrentStorms.json is always the whole, and
@@ -83,6 +105,12 @@ class ActiveStorms(Source):
             raise AcquisitionError(
                 f"{self.name} 'activeStorms' member is a {type(storms).__name__}, not a list"
             )
+        removed_by_date = None
+        if self.as_of is not None:
+            storms, removed_by_date = filter_records(
+                storms, _issued, self.as_of, fields=_ISSUED_FIELDS
+            )
+            body = {**body, "activeStorms": storms}
         return Payload(
             data=body,
             source=self.name,
@@ -90,4 +118,5 @@ class ActiveStorms(Source):
             body_type="json",
             epsg=4326,
             n_records=len(storms),
+            as_of=removed_by_date,
         )

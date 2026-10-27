@@ -101,6 +101,15 @@ def events_for(run: Any, model: str | None = None) -> list[dict[str, Any]]:
             # to group by: which tools fail, and how often, is the harness question.
             "failed_tools": sorted({str(getattr(c, "name", "?")) for c in failures}),
             "result_meta": _clip(dict(getattr(analyst, "result_meta", {}) or {})),
+            # Only for a run that answered as of a date; without one the event is as it was.
+            **(
+                {
+                    "as_of": manifest.as_of,
+                    "as_of_filters": _clip(list(getattr(manifest, "as_of_filters", []) or [])),
+                }
+                if getattr(manifest, "as_of", None)
+                else {}
+            ),
         }
     )
 

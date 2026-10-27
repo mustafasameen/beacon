@@ -170,6 +170,12 @@ class Manifest:
             "platform": platform.platform(),
         }
     )
+    #: The date (ISO) the run answers as of, when its request set one. A source that filters by
+    #: date reads it from here (see :mod:`beacon.sources.as_of`). ``None`` is the ordinary case.
+    as_of: str | None = None
+    #: What each as-of filter removed, one entry per page fetched: the source, the date fields
+    #: read, and the records seen, kept and removed. Empty without an as-of date.
+    as_of_filters: list[dict[str, Any]] = field(default_factory=list)
 
     # -- recording ---------------------------------------------------------------
 
@@ -350,6 +356,11 @@ class Manifest:
                 for c in self.choices
             ],
             "notes": self.notes,
+            **(
+                {"as_of": self.as_of, "as_of_filters": self.as_of_filters}
+                if self.as_of
+                else {}
+            ),
         }
 
     def write(self, path: str | Path) -> Path:
