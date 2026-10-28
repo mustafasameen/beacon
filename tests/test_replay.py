@@ -514,3 +514,36 @@ def test_narrowing_cuts_untagged_choices_before_tagged_ones(tmp_path, monkeypatc
     position = result.factor_names.index("c0")
     assert len({tuple(row)[position] for row in result.design}) == 4  # all four levels of c0 kept
     assert len(result.design) <= 30
+
+
+def test_tagged_choices_alone_over_the_cap_are_narrowed_and_the_drops_recorded(tmp_path):
+    """With only tagged choices left above the cap, a tagged alternative is dropped; the drop is
+    recorded, so a reader of the sweep (the E8 scorer flags a not-beaten value with no
+    configuration) can tell the consensus was over part of what the evidence keeps."""
+    workspace = Workspace(tmp_path)
+    workspace.stage("units", _units())
+    code = "\n".join(
+        ["import beacon_ws", "units = beacon_ws.load('units')", "units['score'] = 0.0"]
+        + [
+            f"units['score'] = units['score'] + beacon_ws.choice('c{i}', 0) * units['loss'] "
+            f"* {i + 1}"
+            for i in range(3)
+        ]
+        + ["beacon_ws.save_result(units, 'GEOID', 'score', 'a test score', 'units', geometry_from=None, headline='top units cluster in the highest-loss tracts')"]
+    )
+    choices = [_choice(f"c{i}", 0, list(range(1, 4))) for i in range(3)]
+    for c in choices:
+        c.evidence_family = "need_blend"
+        c.library_alternatives = {"0": "a", "1": "b", "2": "c", "3": "d"}
+
+    with ExecutionSandbox(timeout=10, workdir=tmp_path) as sandbox:
+        result = sweep(
+            sandbox=sandbox, workspace=workspace, code=code, choices=choices, max_configurations=30
+        )
+
+    assert result.screened_out == []  # tagged choices are never screened out
+    assert len(result.design) <= 30
+    assert result.narrowed and all(n.split(" ")[0] in {"c0", "c1", "c2"} for n in result.narrowed)
+    for name in ("c0", "c1", "c2"):
+        position = result.factor_names.index(name)
+        assert 0 in {tuple(row)[position] for row in result.design}  # the value the analysis took is never dropped

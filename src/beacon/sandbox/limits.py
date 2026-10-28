@@ -70,7 +70,12 @@ child read the file in 0.3 s, and raising only this limit fixed the loaded case;
 2 GB was not involved. The count rises whenever the same user runs another job on the node or
 the sweep runs several workers, so the failure depended on where a job landed. On Linux the
 limit is therefore the user's current task count plus ``NPROC_HEADROOM``, which still bounds a
-runaway ``fork`` loop without depending on what else the user is running.
+runaway ``fork`` loop without depending on what else the user is running. When ``/proc`` cannot
+be read the count is unknown, and the limit is the current hard limit (else the fixed number):
+the system's own bound, not a guess that could starve the child again. The count is taken in
+the parent, so it races other jobs of the same user starting or ending threads; the headroom is
+what absorbs that. Because this limit is what stops a fork loop on Linux, a child that cannot
+be given it does not start (see ``_require_nproc``); elsewhere a refused limit is skipped.
 """
 
 from __future__ import annotations
@@ -120,10 +125,13 @@ def build_preexec_fn(*, timeout: float, max_memory_mb: int) -> Callable[[], None
         "RLIMIT_FSIZE": memory_bytes,
         "RLIMIT_NPROC": _nproc_limit(),
     }
+    linux = sys.platform.startswith("linux")
 
     def _preexec() -> None:
         for name in _LIMIT_NAMES:
             _try_setrlimit(name, limit_values[name])
+        if linux:
+            _require_nproc(limit_values["RLIMIT_NPROC"])
 
     return _preexec
 
@@ -134,7 +142,11 @@ def _user_task_count() -> int | None:
     if not proc.is_dir():
         return None
     uid, count = os.getuid(), 0
-    for entry in proc.iterdir():
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return None  # /proc exists but cannot be listed: the count is unknown, not zero
+    for entry in entries:
         if not entry.name.isdigit():
             continue
         try:
@@ -154,16 +166,30 @@ def _nproc_limit() -> int:
     """
     if not sys.platform.startswith("linux"):
         return NPROC_LIMIT
+    which = getattr(resource, "RLIMIT_NPROC", None)
+    hard = resource.getrlimit(which)[1] if which is not None else resource.RLIM_INFINITY
     tasks = _user_task_count()
     if tasks is None:
-        return NPROC_LIMIT
+        return NPROC_LIMIT if hard == resource.RLIM_INFINITY else hard
     value = tasks + NPROC_HEADROOM
-    which = getattr(resource, "RLIMIT_NPROC", None)
-    if which is not None:
-        hard = resource.getrlimit(which)[1]
-        if hard != resource.RLIM_INFINITY:
-            value = min(value, hard)
+    if hard != resource.RLIM_INFINITY:
+        value = min(value, hard)
     return value
+
+
+def _require_nproc(value: int) -> None:
+    """Stop the child if, after the limits were applied, its process limit is not in place.
+
+    ``_try_setrlimit`` swallows a refusal so that a limit macOS rejects never stops the child.
+    On Linux this limit is what bounds a fork loop, and lowering it is always permitted, so a
+    limit that is still unlimited (or above ``value``) means the bound is missing: raising here
+    makes ``subprocess.Popen`` fail ("Exception occurred in preexec_fn") instead of starting a
+    child without it.
+    """
+    which = getattr(resource, "RLIMIT_NPROC", None)
+    soft = resource.getrlimit(which)[0] if which is not None else resource.RLIM_INFINITY
+    if soft == resource.RLIM_INFINITY or soft > value:
+        raise OSError(f"RLIMIT_NPROC is {soft}, not at most the {value} the sandbox sets")
 
 
 def _try_setrlimit(name: str, value: int) -> None:

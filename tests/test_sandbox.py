@@ -329,14 +329,19 @@ def test_the_process_limit_on_linux_is_the_users_tasks_plus_headroom(monkeypatch
     monkeypatch.setattr(limits.sys, "platform", "linux")
     monkeypatch.setattr(limits, "_user_task_count", lambda: 102)
     assert limits._nproc_limit() == 102 + limits.NPROC_HEADROOM
-    assert limits._nproc_limit() > 102  # the child can always start threads of its own
+    assert limits._nproc_limit() > 102  # headroom above the user's current tasks, absent a lower hard limit
 
 
-def test_the_process_limit_falls_back_to_the_fixed_value_without_proc(monkeypatch):
+def test_the_process_limit_falls_back_to_the_hard_limit_without_proc(monkeypatch):
+    import resource
+
     from beacon.sandbox import limits
 
     monkeypatch.setattr(limits.sys, "platform", "linux")
     monkeypatch.setattr(limits, "_user_task_count", lambda: None)
+    monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (4096, 8192))
+    assert limits._nproc_limit() == 8192  # the system's own bound, not a fixed 64 that starves a busy node
+    monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (4096, resource.RLIM_INFINITY))
     assert limits._nproc_limit() == limits.NPROC_LIMIT
     monkeypatch.setattr(limits.sys, "platform", "darwin")
     monkeypatch.setattr(limits, "_user_task_count", lambda: 102)
@@ -354,6 +359,69 @@ def test_the_process_limit_never_exceeds_the_hard_limit(monkeypatch):
     assert limits._nproc_limit() == 4096
     monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (4096, resource.RLIM_INFINITY))
     assert limits._nproc_limit() == 10_000 + limits.NPROC_HEADROOM
+
+
+def test_an_unlistable_proc_gives_no_count(monkeypatch):
+    from beacon.sandbox import limits
+
+    class _Proc:
+        def __init__(self, *_):
+            pass
+
+        def is_dir(self):
+            return True
+
+        def iterdir(self):
+            raise PermissionError("/proc")
+
+    monkeypatch.setattr(limits, "Path", _Proc)
+    assert limits._user_task_count() is None
+
+
+def test_a_child_without_its_process_limit_does_not_start_on_linux(monkeypatch):
+    """A refused RLIMIT_NPROC is skipped elsewhere, but on Linux it is the fork-loop bound."""
+    import resource
+
+    from beacon.sandbox import limits
+
+    def _refuse(which, value):
+        raise OSError("refused")
+
+    monkeypatch.setattr(limits.sys, "platform", "linux")
+    monkeypatch.setattr(limits, "_user_task_count", lambda: 100)
+    monkeypatch.setattr(limits.resource, "setrlimit", _refuse)  # nothing is applied to this process
+    monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (resource.RLIM_INFINITY,) * 2)
+    preexec = limits.build_preexec_fn(timeout=5, max_memory_mb=512)
+    with pytest.raises(OSError, match="RLIMIT_NPROC"):
+        preexec()
+    monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (100 + limits.NPROC_HEADROOM, resource.RLIM_INFINITY))
+    preexec()  # in place (here inherited): the child starts
+    monkeypatch.setattr(limits.sys, "platform", "darwin")
+    monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (resource.RLIM_INFINITY,) * 2)
+    limits.build_preexec_fn(timeout=5, max_memory_mb=512)()  # elsewhere a refused limit is skipped
+
+
+@pytest.mark.skipif(not __import__("sys").platform.startswith("linux"), reason="Linux counts threads")
+def test_the_old_fixed_limit_starves_a_parquet_read_while_the_user_holds_many_threads(tmp_path, monkeypatch):
+    """Negative control for the test below: under the old fixed 64 the same read does not finish."""
+    import threading
+
+    import pandas as pd
+
+    from beacon.sandbox import limits
+
+    monkeypatch.setattr(limits, "_nproc_limit", lambda: limits.NPROC_LIMIT)
+    pd.DataFrame({"a": range(50)}).to_parquet(tmp_path / "t.parquet")
+    stop = threading.Event()
+    held = [threading.Thread(target=stop.wait, daemon=True) for _ in range(100)]
+    for thread in held:
+        thread.start()
+    try:
+        with ExecutionSandbox(timeout=10, workdir=tmp_path) as sandbox:
+            result = sandbox.run("import pandas as pd\nprint(len(pd.read_parquet('t.parquet')))\n")
+    finally:
+        stop.set()
+    assert not result.ok
 
 
 @pytest.mark.skipif(not __import__("sys").platform.startswith("linux"), reason="Linux counts threads")
