@@ -316,3 +316,63 @@ def test_what_the_policy_holds_back_is_still_held_back(tmp_path):
         unlisted = sandbox.run("import pykrige\n")
     assert not unlisted.ok
     assert "allowlist" in unlisted.stderr
+
+
+# -- process limit on Linux -----------------------------------------------------------
+
+
+def test_the_process_limit_on_linux_is_the_users_tasks_plus_headroom(monkeypatch):
+    """Linux counts every thread the user holds on the machine against RLIMIT_NPROC, so a fixed
+    64 left a child on a busy node unable to start the threads a parquet read needs."""
+    from beacon.sandbox import limits
+
+    monkeypatch.setattr(limits.sys, "platform", "linux")
+    monkeypatch.setattr(limits, "_user_task_count", lambda: 102)
+    assert limits._nproc_limit() == 102 + limits.NPROC_HEADROOM
+    assert limits._nproc_limit() > 102  # the child can always start threads of its own
+
+
+def test_the_process_limit_falls_back_to_the_fixed_value_without_proc(monkeypatch):
+    from beacon.sandbox import limits
+
+    monkeypatch.setattr(limits.sys, "platform", "linux")
+    monkeypatch.setattr(limits, "_user_task_count", lambda: None)
+    assert limits._nproc_limit() == limits.NPROC_LIMIT
+    monkeypatch.setattr(limits.sys, "platform", "darwin")
+    monkeypatch.setattr(limits, "_user_task_count", lambda: 102)
+    assert limits._nproc_limit() == limits.NPROC_LIMIT
+
+
+def test_the_process_limit_never_exceeds_the_hard_limit(monkeypatch):
+    import resource
+
+    from beacon.sandbox import limits
+
+    monkeypatch.setattr(limits.sys, "platform", "linux")
+    monkeypatch.setattr(limits, "_user_task_count", lambda: 10_000)
+    monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (4096, 4096))
+    assert limits._nproc_limit() == 4096
+    monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (4096, resource.RLIM_INFINITY))
+    assert limits._nproc_limit() == 10_000 + limits.NPROC_HEADROOM
+
+
+@pytest.mark.skipif(not __import__("sys").platform.startswith("linux"), reason="Linux counts threads")
+def test_a_parquet_read_runs_while_the_user_holds_many_threads(tmp_path):
+    """The defect itself: with more of the user's tasks on the machine than the old fixed limit,
+    the child waited in the read until the timeout instead of reading the file."""
+    import threading
+
+    import pandas as pd
+
+    pd.DataFrame({"a": range(50)}).to_parquet(tmp_path / "t.parquet")
+    stop = threading.Event()
+    held = [threading.Thread(target=stop.wait, daemon=True) for _ in range(100)]
+    for thread in held:
+        thread.start()
+    try:
+        with ExecutionSandbox(timeout=30, workdir=tmp_path) as sandbox:
+            result = sandbox.run("import pandas as pd\nprint(len(pd.read_parquet('t.parquet')))\n")
+    finally:
+        stop.set()
+    assert result.ok, result.stderr
+    assert "50" in result.stdout

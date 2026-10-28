@@ -59,13 +59,28 @@ both because it is free to try and because it may do real work on a Linux review
 machine, where the same resource number is not aliased this way; macOS is where this
 package was built and tested, and this docstring makes no claim about platforms it was
 not run on.
+
+**RLIMIT_NPROC on Linux: counts threads, so a fixed number starves the child.** Linux checks
+the limit against every task (process or thread) the real user holds on the machine, at each
+``clone``, threads included. Observed on a HiPerGator compute node (Linux, Python 3.12.15,
+pyarrow 26): with the user's task count at 102, a child under a fixed limit of 64 could not
+start any thread, and ``pandas.read_parquet`` did not fail but waited until the timeout
+(``<jemalloc>: arena 0 background thread creation failed (11)``). With the count at 2 the same
+child read the file in 0.3 s, and raising only this limit fixed the loaded case; RLIMIT_AS at
+2 GB was not involved. The count rises whenever the same user runs another job on the node or
+the sweep runs several workers, so the failure depended on where a job landed. On Linux the
+limit is therefore the user's current task count plus ``NPROC_HEADROOM``, which still bounds a
+runaway ``fork`` loop without depending on what else the user is running.
 """
 
 from __future__ import annotations
 
 import math
+import os
 import resource
+import sys
 from collections.abc import Callable
+from pathlib import Path
 
 #: Soft cap on additional processes the child's real user may hold, applied through
 #: RLIMIT_NPROC when the platform defines it. Deliberately modest rather than tuned to a
@@ -73,6 +88,11 @@ from collections.abc import Callable
 #: count on macOS rather than a count scoped to the child, which makes the exact number
 #: mostly moot in practice.
 NPROC_LIMIT = 64
+
+#: On Linux, tasks the child may add above what the user already holds on the machine (see the
+#: module docstring). Large enough for the threads pyarrow, jemalloc and the sweep's other
+#: workers start at the same time; small enough to stop a fork loop well before the node does.
+NPROC_HEADROOM = 1024
 
 #: Names checked with getattr rather than imported directly, because RLIMIT_NPROC is not
 #: guaranteed to exist on every POSIX platform this module might someday run on, and a
@@ -98,7 +118,7 @@ def build_preexec_fn(*, timeout: float, max_memory_mb: int) -> Callable[[], None
         "RLIMIT_CPU": cpu_seconds,
         "RLIMIT_AS": memory_bytes,
         "RLIMIT_FSIZE": memory_bytes,
-        "RLIMIT_NPROC": NPROC_LIMIT,
+        "RLIMIT_NPROC": _nproc_limit(),
     }
 
     def _preexec() -> None:
@@ -106,6 +126,44 @@ def build_preexec_fn(*, timeout: float, max_memory_mb: int) -> Callable[[], None
             _try_setrlimit(name, limit_values[name])
 
     return _preexec
+
+
+def _user_task_count() -> int | None:
+    """Tasks (processes and their threads) the current user holds, from ``/proc``; None without it."""
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return None
+    uid, count = os.getuid(), 0
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid == uid:
+                count += len(os.listdir(entry / "task"))
+        except OSError:
+            continue  # the process ended while it was being counted
+    return count
+
+
+def _nproc_limit() -> int:
+    """RLIMIT_NPROC for the child: fixed on macOS, relative to the user's tasks on Linux.
+
+    Computed in the parent, when the preexec function is built, because counting reads
+    ``/proc`` and the forked child should do as little as possible before it execs. Never above
+    the current hard limit, which the child could not be given anyway.
+    """
+    if not sys.platform.startswith("linux"):
+        return NPROC_LIMIT
+    tasks = _user_task_count()
+    if tasks is None:
+        return NPROC_LIMIT
+    value = tasks + NPROC_HEADROOM
+    which = getattr(resource, "RLIMIT_NPROC", None)
+    if which is not None:
+        hard = resource.getrlimit(which)[1]
+        if hard != resource.RLIM_INFINITY:
+            value = min(value, hard)
+    return value
 
 
 def _try_setrlimit(name: str, value: int) -> None:
