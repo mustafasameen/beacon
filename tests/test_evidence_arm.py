@@ -100,13 +100,16 @@ How should measures be put on a common scale?
 - Z-score: 0.50 [0.00, 0.58]"""
 
 CHECKLIST = (
-    "Before you write the analysis code, record each of these decisions with record_choice, with "
-    "its alternatives, wherever your analysis makes it: which exposure measure; which flood "
-    "components (riverine or inland, coastal, or both); how measures are put on a common scale before they "
-    "are combined (percentile rank, min-max, z-score, log then min-max); the weights of any "
-    "combination; how missing values are handled; which tracts are excluded. When a decision "
-    "belongs to a family in the evidence above, set evidence_family and map every value you list "
-    "to the library's name for it in library_alternatives."
+    "Before you write the analysis code, record each of these decisions with record_choice, "
+    "with its alternatives, wherever your analysis makes it: which exposure measure; which "
+    "flood components (riverine or inland, coastal, or both); how measures are put on a "
+    "common scale before they are combined (percentile rank, min-max, z-score, log then "
+    "min-max); the weights of any combination; how missing values are handled; which tracts "
+    "are excluded; and, when the request asks about people, which vulnerability or capacity "
+    "measure. The request fixes what is to be predicted, so a choice among measures of it is "
+    "technical, not a value choice. When a decision belongs to a family in the evidence "
+    "above, set evidence_family and map every value you list to the library's name for it in "
+    "library_alternatives."
 )
 
 #: What the prompts, the belts and the choice tool were at 1162738, as hashes computed there.
