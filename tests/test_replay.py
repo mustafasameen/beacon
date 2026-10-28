@@ -461,3 +461,56 @@ def test_a_worker_can_run_analysis_that_opens_a_staged_file_by_name(tmp_path, mo
 
     assert swept.workers_used == 3
     assert [r.ok for r in swept.results] == [True, True, True]
+
+
+def test_an_evidence_tagged_choice_is_never_screened_out(tmp_path):
+    """A tagged choice survives the screen even when, alone, it moves nothing.
+
+    Evidence-guided resolution sets the tagged choices together (an exposure weight and the
+    vulnerability measure it multiplies). At the agent's own values the measure can be inert, so
+    a one-at-a-time screen would pin it and the resolved combination would have no replayed
+    configuration. WEIGHTED does not read c0..c4, so all five are inert here.
+    """
+    workspace = Workspace(tmp_path)
+    workspace.stage("units", _units())
+    choices = [_choice(f"c{i}", 0, list(range(4))) for i in range(5)]
+    choices[2].evidence_family = "need_vulnerability"
+    choices[2].library_alternatives = {"0": "a", "1": "b", "2": "c", "3": "d"}
+
+    with ExecutionSandbox(timeout=10, workdir=tmp_path) as sandbox:
+        result = sweep(sandbox=sandbox, workspace=workspace, code=WEIGHTED, choices=choices)
+
+    assert "c2" not in result.screened_out
+    assert sorted(result.screened_out) == ["c0", "c1", "c3", "c4"]
+    assert len(result.design) == 4  # the tagged choice's four levels, everything else pinned
+
+
+def test_narrowing_cuts_untagged_choices_before_tagged_ones(tmp_path, monkeypatch):
+    """When the survivors still exceed the cap, untagged alternatives are dropped first."""
+    import beacon.agent.replay as replay_module
+
+    workspace = Workspace(tmp_path)
+    workspace.stage("units", _units())
+    code = "\n".join(
+        ["import beacon_ws", "units = beacon_ws.load('units')", "units['score'] = 0.0"]
+        + [
+            f"units['score'] = units['score'] + beacon_ws.choice('c{i}', 0) * units['loss'] "
+            f"* {i + 1}"
+            for i in range(3)
+        ]
+        + ["beacon_ws.save_result(units, 'GEOID', 'score', 'a test score', 'units', geometry_from=None, headline='top units cluster in the highest-loss tracts')"]
+    )
+    choices = [_choice(f"c{i}", 0, list(range(1, 4))) for i in range(3)]
+    choices[0].evidence_family = "need_blend"
+    choices[0].library_alternatives = {"0": "a", "1": "b", "2": "c", "3": "d"}
+
+    with ExecutionSandbox(timeout=10, workdir=tmp_path) as sandbox:
+        result = sweep(
+            sandbox=sandbox, workspace=workspace, code=code, choices=choices, max_configurations=30
+        )
+
+    narrowed_names = [n.split(" ")[0] for n in result.narrowed]
+    assert narrowed_names and "c0" not in narrowed_names
+    position = result.factor_names.index("c0")
+    assert len({tuple(row)[position] for row in result.design}) == 4  # all four levels of c0 kept
+    assert len(result.design) <= 30

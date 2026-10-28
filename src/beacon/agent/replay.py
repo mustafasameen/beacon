@@ -252,6 +252,7 @@ def _screen(
     factor_names: Sequence[str],
     level_sets: Sequence[Sequence[Any]],
     run: Any,
+    always_keep: frozenset[str] = frozenset(),
 ) -> tuple[list[list[Any]], list[str]]:
     """Find which choices move the ranking, one at a time, before the full product is built.
 
@@ -279,6 +280,13 @@ def _screen(
     that screened is a run whose interaction structure was not examined. ``Sweep.screened_out``
     records which choices were pinned so a report can say so rather than implying the product
     was complete.
+
+    Choices named in ``always_keep`` are never screened out. A choice tagged with a family of the
+    run's evidence is one that evidence-guided resolution must be able to set, together with the
+    other tagged choices; an exposure weight and the vulnerability measure it multiplies are the
+    common case, where the measure moves nothing at the agent's weight of 1.0 and everything at
+    0.7. A one-at-a-time screen would pin the measure, and the resolved combination would then
+    have no replayed configuration.
     """
     baseline = [levels[0] for levels in level_sets]
     baseline_result = run(baseline)
@@ -296,6 +304,9 @@ def _screen(
     kept: list[list[Any]] = []
     screened_out: list[str] = []
     for position, levels in enumerate(level_sets):
+        if factor_names[position] in always_keep:
+            kept.append(list(levels))
+            continue
         moved = False
         for level in levels[1:]:
             probe = list(baseline)
@@ -566,9 +577,12 @@ def sweep(
 
         screened_out: list[str] = []
         narrowed: list[str] = []
+        # Choices tagged with an evidence family are kept through the screen and narrowed last, so
+        # the combination evidence-guided resolution selects has a replayed configuration.
+        tagged = frozenset(c.name for c in varying if getattr(c, "evidence_family", None))
         if total > max_configurations:
             level_sets, screened_out = _screen(
-                factor_names=factor_names, level_sets=level_sets, run=_run
+                factor_names=factor_names, level_sets=level_sets, run=_run, always_keep=tagged
             )
             total = 1
             for levels in level_sets:
@@ -580,9 +594,14 @@ def sweep(
             # are dropped from the end, never the value the analysis actually took, and every drop
             # is recorded so the report can say the multiverse was narrowed and by how much.
             while total > max_configurations:
-                widest = max(range(len(level_sets)), key=lambda i: len(level_sets[i]))
-                if len(level_sets[widest]) <= 2:
+                # Untagged choices are narrowed first; a tagged one only when no untagged choice
+                # has more than two levels left.
+                narrowable = [i for i in range(len(level_sets)) if len(level_sets[i]) > 2]
+                untagged = [i for i in narrowable if factor_names[i] not in tagged]
+                pool = untagged or narrowable
+                if not pool:
                     break
+                widest = max(pool, key=lambda i: len(level_sets[i]))
                 dropped = level_sets[widest][-1]
                 level_sets[widest] = level_sets[widest][:-1]
                 narrowed.append(f"{factor_names[widest]} (dropped {dropped!r})")
