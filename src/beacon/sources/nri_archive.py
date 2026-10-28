@@ -757,7 +757,8 @@ def serve(source: Any, manifest: Manifest, as_of: date, **params: Any) -> Payloa
                 f"{release['release']} ({release['version_date']}), which only a local archive "
                 f"holds, and {where_it_was}. Set {ENV_VAR} to the path of FEMA's "
                 "NRI_Table_CensusTracts.zip for version 1.19.0. The live service holds a "
-                f"newer version (v1.20.0, public {vintages.NRI_V1_20.public.isoformat()}) and "
+                f"newer version (v1.20.0, verified available by "
+                f"{vintages.NRI_V1_20.verified_available_by.isoformat()}) and "
                 "is deliberately not used instead."
             )
         archive = load(configured)

@@ -1,10 +1,13 @@
 """The as-of date: a run that answers about a past date must not see the event that followed.
 
 The benchmark poses past county events as requests answerable from data published before the
-event. Two sources would hand the agent the event itself, a hurricane's advisories and a fire's
-perimeter, so a request can carry an ``as_of`` date and those two sources drop every record that
-began or was issued on or after it. This module is the part they share: reading the date, reading
-a record's own date whatever form the service wrote it in, and counting what was removed.
+event. One source would hand the agent the event itself, a hurricane's advisories, so a request
+can carry an ``as_of`` date and that source drops every record that was issued on or after it.
+(The fire-perimeter source cannot be made safe by a date filter, since it holds only each fire's
+current perimeter, and is refused in as-of mode; the data releases of three other sources are
+chosen by the date in ``beacon.sources.vintages``.) This module is the part the filter shares:
+reading the date, reading a record's own date whatever form the service wrote it in, and counting
+what was removed.
 
 **Strictly before.** A record is kept when its instant is earlier than 00:00 UTC on the as-of
 day. Everything dated on the as-of day itself, at any hour, is removed. A date with no time is

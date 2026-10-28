@@ -46,6 +46,7 @@ SVI_CONSOLIDATED = svi_vintage.CONSOLIDATED_URL + "/query"
 RUN_NETWORK_TESTS = os.environ.get("BEACON_RUN_NETWORK_TESTS") == "1"
 #: Read before the autouse fixture clears the variable for every test.
 REAL_ARCHIVE = os.environ.get(ENV, "")
+REAL_CENSUS_KEY = os.environ.get("CENSUS_API_KEY", "")
 
 
 def _manifest(as_of: str | None = None) -> Manifest:
@@ -145,17 +146,10 @@ def test_acs_picks_the_latest_year_released_strictly_before_the_date(as_of, year
     assert vintages.acs_latest_year(_day(as_of)).detail["year"] == year
 
 
-@pytest.mark.parametrize("as_of", ["2023-12-06", "2023-12-07", "2019-01-01"])
-def test_acs_refuses_a_date_before_the_earliest_release_it_holds(as_of):
-    with pytest.raises(vintages.VintageError, match="not supported"):
-        vintages.release_for(ACS, _day(as_of))
-
-
 @pytest.mark.parametrize(("as_of", "release_year"), [
     ("2024-05-31", 2020),    # the last day of the month SVI 2022 came out: not yet counted
     ("2024-06-01", 2022),    # the first day after it
     ("2024-05-15", 2020),
-    ("2021-01-01", 2020),    # SVI 2020's own date is not held, so no lower bound
 ])
 def test_svi_picks_2020_until_the_month_2022_was_released(as_of, release_year):
     assert vintages.release_for(SVI, _day(as_of))["release_year"] == release_year
@@ -170,7 +164,7 @@ def test_release_for_names_the_citation_and_the_date():
     assert (acs["year"], acs["public"]) == (2022, "2023-12-07")
     assert "release pages" in acs["citation"]
     svi = vintages.release_for(SVI, _day("2024-05-15"))
-    assert svi["served_from"] == "consolidated" and svi["public"] is None
+    assert svi["served_from"] == "consolidated" and svi["public"] == "2022-12-22"
 
 
 def test_without_a_date_each_versioned_source_reports_its_newest_release():
@@ -1001,7 +995,7 @@ def test_without_a_date_any_year_is_requested_as_before(monkeypatch):
     assert fake.urls == ["https://api.census.gov/data/2030/acs/acs5"]
 
 
-@pytest.mark.parametrize("as_of", ["2023-12-06", "2023-12-07"])
+@pytest.mark.parametrize("as_of", ["2022-12-01", "2022-12-08"])
 def test_a_date_before_the_earliest_release_is_unsupported(monkeypatch, as_of):
     fake = _acs(monkeypatch)
     manifest = _manifest(as_of)
@@ -1015,7 +1009,7 @@ def test_a_date_before_the_earliest_release_is_unsupported(monkeypatch, as_of):
 def test_only_the_5_year_dataset_is_served_in_as_of_mode(monkeypatch):
     _acs(monkeypatch)
 
-    with pytest.raises(vintages.VintageError, match="only supported for the 5-year dataset"):
+    with pytest.raises(AcquisitionError, match="must be exactly one of"):
         get(ACS)().fetch(_manifest("2024-05-15"), state="15", dataset="acs/acs1")
     get(ACS)().fetch(_manifest("2024-05-15"), state="15", dataset="acs/acs5/subject")
 
@@ -1075,6 +1069,383 @@ def test_the_acs_text_in_as_of_mode_moves_the_year_default():
     assert "Defaults to DEFAULT_YEAR (2022)" in get(ACS).PARAMETERS["year"], "class unchanged"
 
 
+# -- review follow-up: the ACS dataset path ----------------------------------------------------
+
+ACS_ALLOWED_DATASETS = ("acs/acs5", "acs/acs5/subject", "acs/acs5/profile", "acs/acs5/cprofile")
+
+
+def test_the_reviewers_dataset_bypass_cannot_reach_a_release_after_the_date(monkeypatch):
+    """``startswith("acs/acs5")`` let a path climb out of the dataset into another year."""
+    fake = _acs(monkeypatch)
+    manifest = _manifest("2024-09-01")
+
+    with pytest.raises(AcquisitionError):
+        get(ACS)().fetch(manifest, state="15", county="003", year=2022,
+                         dataset="acs/acs5/../../../2024/acs/acs5")
+
+    assert fake.calls == [], "nothing was asked of the Census Bureau"
+    assert manifest.fetches[0].ok is False
+
+
+@pytest.mark.parametrize("dataset", [
+    "acs/acs5/../../../2024/acs/acs5", "acs/acs5/subject/../../../../2024/acs/acs5",
+    "/acs/acs5", "acs//acs5", "acs/acs5/", "acs/acs5//", "2024/acs/acs5", "acs/acs5/2024",
+    "acs/acs5/..", "acs/acs5/%2e%2e/%2e%2e/2024/acs/acs5", "acs/acs5?x=1", "acs/acs5#frag",
+    "acs/acs5 ", " acs/acs5", "ACS/ACS5", "acs/acs1", "acs/acs3", "acs/acs5/subjects",
+    "acs/acs5/cprofile/x", "", None, 5,
+])
+@pytest.mark.parametrize("as_of", ["2024-09-01", None])
+def test_only_the_exact_dataset_paths_are_requested(monkeypatch, dataset, as_of):
+    fake = _acs(monkeypatch)
+
+    with pytest.raises(AcquisitionError):
+        get(ACS)().fetch(_manifest(as_of), state="15", county="003", year=2022, dataset=dataset)
+    with pytest.raises(AcquisitionError):
+        get(ACS)().build_request(state="15", year=2022, dataset=dataset)
+
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("dataset", ACS_ALLOWED_DATASETS)
+@pytest.mark.parametrize("as_of", ["2024-09-01", None])
+def test_each_allowed_dataset_is_requested_at_exactly_its_own_url(monkeypatch, dataset, as_of):
+    fake = _acs(monkeypatch)
+
+    payload = get(ACS)().fetch(_manifest(as_of), state="15", county="003", year=2022,
+                               dataset=dataset)
+
+    assert fake.urls == [f"https://api.census.gov/data/2022/{dataset}"]
+    assert payload.url == f"https://api.census.gov/data/2022/{dataset}"
+
+
+@pytest.mark.parametrize("year", ["2022/../2024", "20220", "22", " 2022", "2022 ", "2022x",
+                                  "../2024", "", 2022.5, -2022, True, "2022?x=1"])
+@pytest.mark.parametrize("as_of", ["2024-09-01", None])
+def test_only_a_four_digit_year_is_requested(monkeypatch, year, as_of):
+    fake = _acs(monkeypatch)
+
+    with pytest.raises(AcquisitionError):
+        get(ACS)().fetch(_manifest(as_of), state="15", county="003", year=year)
+    with pytest.raises(AcquisitionError):
+        get(ACS)().build_request(state="15", year=year)
+
+    assert fake.calls == []
+
+
+def test_the_url_that_is_sent_is_the_allowed_year_and_dataset_and_nothing_else(monkeypatch):
+    fake = _acs(monkeypatch)
+
+    get(ACS)().fetch(_manifest("2025-03-01"), state="15", county="003")
+    get(ACS)().fetch(_manifest("2025-03-01"), state="15", county="003", year="2021",
+                     dataset="acs/acs5/profile")
+
+    assert fake.urls == ["https://api.census.gov/data/2023/acs/acs5",
+                         "https://api.census.gov/data/2021/acs/acs5/profile"]
+    for _url, query in fake.calls:
+        assert set(query) == {"get", "for", "in", "key"}
+
+
+# -- review follow-up: the table reaches back to the benchmark's earliest date ----------------
+
+BENCHMARK_FLOOR = "2023-03-24"
+
+
+@pytest.mark.parametrize("name", [NRI, SVI, ACS])
+def test_every_versioned_source_can_serve_the_benchmarks_earliest_date(name):
+    assert vintages.release_for(name, _day(BENCHMARK_FLOOR))["versioned"] is True
+
+
+@pytest.mark.parametrize(("as_of", "year"), [
+    ("2022-12-09", 2021),    # the day after 2017-2021 was released (2022-12-08)
+    (BENCHMARK_FLOOR, 2021),
+    ("2023-12-07", 2021),    # 2018-2022 is released on this day: not before it
+    ("2023-12-08", 2022),
+])
+def test_acs_2021_is_served_from_the_day_after_its_release(as_of, year):
+    assert vintages.release_for(ACS, _day(as_of))["year"] == year
+
+
+@pytest.mark.parametrize("as_of", ["2022-12-08", "2022-12-01", "2019-01-01"])
+def test_acs_refuses_a_date_on_or_before_the_2021_release(as_of):
+    with pytest.raises(vintages.VintageError, match="not supported"):
+        vintages.release_for(ACS, _day(as_of))
+
+
+def test_at_the_benchmark_floor_acs_serves_2021_and_refuses_2022(monkeypatch):
+    fake = _acs(monkeypatch)
+
+    get(ACS)().fetch(_manifest(BENCHMARK_FLOOR), state="15", county="003")
+    with pytest.raises(vintages.VintageError, match="year 2022 was not public"):
+        get(ACS)().fetch(_manifest(BENCHMARK_FLOOR), state="15", county="003", year=2022)
+
+    assert fake.urls == ["https://api.census.gov/data/2021/acs/acs5"]
+
+
+@pytest.mark.parametrize(("as_of", "served"), [
+    ("2022-12-23", True),    # the day after SVI 2020 was verified available (2022-12-22)
+    (BENCHMARK_FLOOR, True),
+    ("2022-12-22", False),
+    ("2022-12-01", False),
+    ("2021-01-01", False),
+])
+def test_svi_2020_is_served_only_after_it_was_verifiably_available(as_of, served):
+    if served:
+        assert vintages.release_for(SVI, _day(as_of))["release_year"] == 2020
+    else:
+        with pytest.raises(vintages.VintageError, match="not supported"):
+            vintages.release_for(SVI, _day(as_of))
+
+
+def test_an_svi_fetch_before_2020_was_available_is_refused_and_recorded(monkeypatch):
+    fake = _install(monkeypatch, _svi_service([]))
+    manifest = _manifest("2022-12-22")
+
+    with pytest.raises(vintages.VintageError, match="SVI 2020"):
+        get(SVI)().fetch(manifest, where="STCNTY='12057'")
+
+    assert fake.calls == [] and manifest.fetches[0].ok is False
+
+
+def test_nri_keeps_its_lower_bound():
+    with pytest.raises(vintages.VintageError):
+        vintages.release_for(NRI, _day("2023-03-23"))
+    assert vintages.release_for(NRI, _day("2023-03-24"))["release"] == "v1.19.0"
+
+
+# -- review follow-up: what each release records about its date -------------------------------
+
+
+def test_every_release_records_when_it_was_verified_available_and_when_known_published():
+    for releases in vintages.VERSIONED.values():
+        for release in releases:
+            assert isinstance(release.verified_available_by, date), release.label
+            assert release.published is None or isinstance(release.published, date)
+            known = [d for d in (release.verified_available_by, release.published) if d]
+            assert release.public == max(known), "the rule uses the stricter (later) date"
+
+
+def test_the_rule_date_is_the_later_of_the_two_dates_a_release_carries():
+    both = vintages.Release(source="x", label="a", verified_available_by=date(2024, 1, 1),
+                            published=date(2024, 6, 1), day_known=True, citation="c")
+    only = vintages.Release(source="x", label="b", verified_available_by=date(2024, 1, 1),
+                            published=None, day_known=True, citation="c")
+    earlier = vintages.Release(source="x", label="c", verified_available_by=date(2024, 6, 1),
+                               published=date(2024, 1, 1), day_known=True, citation="c")
+
+    assert both.public == date(2024, 6, 1)
+    assert only.public == date(2024, 1, 1)
+    assert earlier.public == date(2024, 6, 1)
+
+
+def test_nri_v1_20_0_is_verified_available_by_2025_12_20_and_its_first_publication_is_unknown():
+    release = vintages.NRI_V1_20
+
+    assert release.verified_available_by == date(2025, 12, 20) and release.published is None
+    assert "absent 2025-11-20" in release.citation and "2025-12-20" in release.citation
+    reported = vintages.release_for(NRI, _day("2026-03-01"))
+    assert reported["verified_available_by"] == "2025-12-20" and reported["published"] is None
+    assert reported["public"] == "2025-12-20"
+    assert "first publication date not established" in reported["date_note"]
+
+
+def test_release_for_reports_both_dates_for_a_release_with_a_known_publication_date():
+    acs = vintages.release_for(ACS, _day("2024-05-15"))
+
+    assert acs["published"] == "2023-12-07" and acs["verified_available_by"] == "2023-12-07"
+    svi = vintages.release_for(SVI, _day("2024-05-15"))
+    assert svi["verified_available_by"] == "2022-12-22" and svi["published"] is None
+    assert "2022-08-05" in svi["citation"] and "2022-12-22" in svi["citation"]
+    svi_2022 = vintages.release_for(SVI, _day("2024-06-01"))
+    assert svi_2022["verified_available_by"] == "2024-05-31" and svi_2022["published"] is None
+
+
+# -- review follow-up: fire perimeters are refused in as-of mode -------------------------------
+
+NIFC = "nifc_wfigs_fire_perimeters"
+FIRE_URL = ("https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/"
+            "WFIGS_Interagency_Perimeters_Current/FeatureServer/0/query")
+
+
+def _fires(url, params):
+    assert url == FIRE_URL
+    if params.get("returnCountOnly") == "true":
+        return {"count": 1}
+    return {"type": "FeatureCollection", "features": [
+        {"type": "Feature", "geometry": None, "properties": {"attr_IncidentName": "Early"}}]}
+
+
+@pytest.mark.parametrize("params", [
+    {}, {"where": "attr_POOFips='12001'"}, {"count_only": True},
+    {"out_fields": "attr_IncidentName"},
+])
+def test_the_fire_source_refuses_a_run_with_an_as_of_date_and_asks_nothing(monkeypatch, params):
+    fake = _install(monkeypatch, _fires)
+    manifest = _manifest("2024-09-20")
+
+    with pytest.raises(AcquisitionError) as raised:
+        get(NIFC)().fetch(manifest, **params)
+
+    message = str(raised.value)
+    assert "current perimeter" in message and "2024-09-20" in message
+    assert "after" in message and "as-of" in message
+    assert fake.calls == []
+    (failed,) = manifest.fetches
+    assert failed.source == NIFC and failed.ok is False
+
+
+def test_the_fire_source_refuses_paged_fetches_and_the_fetch_tool_too(monkeypatch, tmp_path):
+    fake = _install(monkeypatch, _fires)
+
+    with pytest.raises(AcquisitionError, match="current perimeter"):
+        get(NIFC)().fetch_all(_manifest("2024-09-20"), where="1=1", page_size=2)
+    tool = make_fetch_tool(Workspace(tmp_path), _manifest("2024-09-20"))
+    from beacon.agent.tools import ToolError
+
+    with pytest.raises(ToolError, match="current perimeter"):
+        tool.handler({"source": NIFC, "params": {"where": "attr_POOFips='12001'"}})
+    assert fake.calls == []
+
+
+def test_the_fire_source_is_unchanged_without_an_as_of_date(monkeypatch):
+    fake = _install(monkeypatch, _fires)
+    manifest = _manifest()
+
+    payload = get(NIFC)().fetch(manifest, where="attr_POOFips='12001'")
+
+    assert payload.n_records == 1 and payload.as_of is None
+    assert fake.urls == [FIRE_URL] and manifest.notes == [] and manifest.as_of_filters == []
+
+
+def test_no_source_filters_fire_records_by_date_any_more():
+    from beacon.sources.registry import registered
+
+    assert registered()[NIFC].as_of_filtered is False
+    assert {n for n, c in registered().items() if c.as_of_filtered} == {"nhc_active_storms"}
+
+
+# -- review follow-up: the NFHL effective-date diagnostic --------------------------------------
+
+NFHL = "fema_nfhl_flood_zones"
+NFHL_ZONES = "https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer/28/query"
+NFHL_PANELS = "https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer/3/query"
+BBOX = (-95.97, 29.50, -94.91, 30.17)
+
+
+def _epoch_ms(text: str) -> int:
+    from datetime import datetime, timezone
+
+    return int(datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+#: Four panels in the request's box: two effective on or after 2024-09-20, one before, one undated.
+PANELS = [("48201C0100L", "2024-09-20"), ("48201C0200L", "2025-02-14"),
+          ("48201C0300K", "2019-06-18"), ("48201C0400K", None)]
+ZONES = [{"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [
+              [[-95.5, 29.8], [-95.4, 29.8], [-95.4, 29.9], [-95.5, 29.8]]]},
+          "properties": {"FLD_ZONE": zone, "DFIRM_ID": "48201C"}} for zone in ("AE", "X", "VE")]
+
+
+def _nfhl(panels=PANELS, zones=ZONES, panel_error: Exception | None = None):
+    def answer(url, params):
+        if url == NFHL_ZONES:
+            if params.get("returnCountOnly") == "true":
+                return {"count": len(zones)}
+            return {"type": "FeatureCollection", "features": zones}
+        assert url == NFHL_PANELS, url
+        if panel_error is not None:
+            raise panel_error
+        features = [{"type": "Feature", "geometry": None, "properties": {
+            "FIRM_PAN": number, "EFF_DATE": None if day is None else _epoch_ms(day)}}
+            for number, day in panels]
+        return {"type": "FeatureCollection", "features": features}
+    return answer
+
+
+def test_in_as_of_mode_the_nfhl_fetch_counts_the_panels_effective_on_or_after_the_date(
+    monkeypatch,
+):
+    fake = _install(monkeypatch, _nfhl())
+    manifest = _manifest("2024-09-20")
+
+    payload = get(NFHL)().fetch(manifest, bbox=BBOX)
+
+    (note,) = [n for n in manifest.notes if "as-of diagnostic" in n]
+    assert "2 of 4 FIRM panels" in note and "on or after 2024-09-20" in note
+    assert "1 with no effective date" in note and "3 zone polygons" in note
+    assert "EFF_DATE" in note and "layer 3" in note and "no effective date" in note
+    panel_calls = [(u, q) for u, q in fake.calls if u == NFHL_PANELS]
+    assert panel_calls, "the FIRM panel layer was asked"
+    query = panel_calls[0][1]
+    assert query["returnGeometry"] is False or query["returnGeometry"] == "false"
+    assert "EFF_DATE" in query["outFields"]
+    assert query["geometry"] == ",".join(str(v) for v in BBOX)
+    assert query["spatialRel"] == "esriSpatialRelIntersects"
+    assert [f["properties"]["FLD_ZONE"] for f in payload.data["features"]] == ["AE", "X", "VE"]
+
+
+def test_the_diagnostic_is_on_the_manifest_only_and_the_payload_is_what_the_service_sent(
+    monkeypatch,
+):
+    _install(monkeypatch, _nfhl())
+    with_date = get(NFHL)().fetch(_manifest("2024-09-20"), bbox=BBOX)
+    without = get(NFHL)().fetch(_manifest(), bbox=BBOX)
+
+    assert with_date.data == without.data and with_date.n_records == without.n_records == 3
+    assert with_date.as_of is None and with_date.has_more is without.has_more
+    assert "diagnostic" not in json.dumps(with_date.data)
+
+
+def test_without_an_as_of_date_the_nfhl_fetch_asks_nothing_more(monkeypatch):
+    fake = _install(monkeypatch, _nfhl())
+    manifest = _manifest()
+
+    get(NFHL)().fetch(manifest, bbox=BBOX)
+
+    assert NFHL_PANELS not in fake.urls and manifest.notes == []
+
+
+def test_the_diagnostic_is_taken_once_for_a_request_however_many_pages_it_needs(monkeypatch):
+    fake = _install(monkeypatch, _nfhl())
+    manifest = _manifest("2024-09-20")
+    source = get(NFHL)()
+
+    source.fetch(manifest, bbox=BBOX, count_only=True)
+    source.fetch_all(manifest, bbox=BBOX, page_size=2)
+
+    assert len([n for n in manifest.notes if "as-of diagnostic" in n]) == 1
+    assert fake.urls.count(NFHL_PANELS) == 1
+
+
+def test_a_request_with_no_box_is_scoped_by_the_geometry_it_returned(monkeypatch):
+    fake = _install(monkeypatch, _nfhl())
+    manifest = _manifest("2024-09-20")
+
+    get(NFHL)().fetch(manifest, where="FLD_ZONE='AE'")
+
+    panel_query = next(q for u, q in fake.calls if u == NFHL_PANELS)
+    assert panel_query["geometry"] == "-95.5,29.8,-95.4,29.9"
+    assert any("2 of 4 FIRM panels" in n for n in manifest.notes)
+
+
+def test_a_failed_diagnostic_never_fails_the_fetch_and_says_so(monkeypatch):
+    _install(monkeypatch, _nfhl(panel_error=ConnectionError("down")))
+    monkeypatch.setattr(base.Source, "max_attempts", 1)
+    manifest = _manifest("2024-09-20")
+
+    payload = get(NFHL)().fetch(manifest, bbox=BBOX)
+
+    assert payload.n_records == 3
+    (note,) = [n for n in manifest.notes if "as-of diagnostic" in n]
+    assert "could not be taken" in note
+    assert manifest.failures == [], "the diagnostic is not a required source"
+
+
+def test_the_diagnostic_helper_is_not_a_registered_source():
+    from beacon.sources.registry import registered
+
+    assert "fema_nfhl_firm_panels" not in registered()
+
+
 # -- the files and docs -----------------------------------------------------------------------
 
 
@@ -1082,7 +1453,9 @@ def test_the_docs_hold_the_table_with_its_dates_and_citations():
     text = (Path(__file__).resolve().parents[1] / "docs" / "vintages.md").read_text()
 
     for fact in ("2023-03-23", "2025-12-20", "2023-12-07", "2024-12-12", "2026-01-29",
-                 "May 2024", ENV, "NFHL", "strictly before"):
+                 "May 2024", ENV, "NFHL", "strictly before", "2022-12-08", "2022-12-22",
+                 "verified available by 2025-12-20", "first publication date not established",
+                 "absent 2025-11-20", "acs/acs5/cprofile", "EFF_DATE", "current perimeter"):
         assert fact in text, fact
 
 
@@ -1213,3 +1586,64 @@ def test_live_the_svi_name_mapping_reproduces_the_standard_2022_layer():
     assert len(mapped) == len(standard["features"]) == 333
     assert columns_that_differ == {"MP_CROWD"}
     assert compared - different >= 49_000
+
+
+@pytest.mark.network
+def test_live_nfhl_effective_date_diagnostic_for_a_harris_county_box():
+    """The FIRM panel layer's EFF_DATE is read and compared with the date, on the manifest only."""
+    _skip_unless_network_enabled()
+    box = (-95.97, 29.50, -94.91, 30.17)
+    counts = {}
+    for as_of in ("2016-01-01", "2024-09-26"):
+        manifest = _manifest(as_of)
+        payload = get(NFHL)().fetch(manifest, bbox=box, count_only=True)
+        (note,) = [n for n in manifest.notes if "as-of diagnostic" in n]
+        found = re.search(r"(\d+) of (\d+) FIRM panels", note)
+        assert found, note
+        counts[as_of] = (int(found[1]), int(found[2]))
+        assert payload.n_records and payload.n_records > 1000
+        assert "agent was not told" in note and "EFF_DATE" in note
+    (later_2016, panels), (later_2024, same_panels) = counts["2016-01-01"], counts["2024-09-26"]
+    assert panels == same_panels > 100, "the same panels intersect the same box"
+    assert 0 < later_2016 < panels, "some Harris County panels are effective after 2016-01-01"
+    assert later_2024 <= later_2016
+
+
+@pytest.mark.network
+def test_live_the_fire_service_is_refused_with_a_date_and_unchanged_without_one():
+    _skip_unless_network_enabled()
+    manifest = _manifest("2024-09-20")
+    with pytest.raises(AcquisitionError, match="current perimeter"):
+        get(NIFC)().fetch(manifest, **get(NIFC).probe_params)
+    assert [f.ok for f in manifest.fetches] == [False]
+
+    payload = get(NIFC)().fetch(_manifest(), **get(NIFC).probe_params)
+
+    assert isinstance(payload.data["count"], int) and payload.as_of is None
+
+
+@pytest.mark.network
+def test_live_svi_2020_is_served_at_the_benchmarks_earliest_date():
+    _skip_unless_network_enabled()
+
+    payload = get(SVI)().fetch(_manifest(BENCHMARK_FLOOR), where="STCNTY='12057'",
+                               count_only=True)
+
+    assert payload.data == {"count": 333}
+
+
+@pytest.mark.network
+def test_live_acs_serves_the_year_the_date_allows_and_refuses_the_bypass(monkeypatch):
+    _skip_unless_network_enabled()
+    if not REAL_CENSUS_KEY:
+        pytest.skip("set CENSUS_API_KEY to run the live ACS check")
+    monkeypatch.setenv("CENSUS_API_KEY", REAL_CENSUS_KEY)
+    manifest = _manifest("2024-09-01")
+
+    payload = get(ACS)().fetch(manifest, state="15", county="003")
+
+    assert payload.url == "https://api.census.gov/data/2022/acs/acs5"
+    assert payload.n_records and payload.n_records > 100
+    with pytest.raises(AcquisitionError):
+        get(ACS)().fetch(_manifest("2024-09-01"), state="15", county="003", year=2022,
+                         dataset="acs/acs5/../../../2024/acs/acs5")

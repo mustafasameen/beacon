@@ -1,11 +1,11 @@
 """The as-of date: a run answering about a past date must not see the event that followed.
 
-A request can carry an ``as_of`` date. In that run the two sources that reveal events directly,
-NHC's storms and NIFC's fire perimeters, keep only records dated strictly before it, and say on
-the run's record that they did and how many they removed. Everything here is offline: the two
-services are replaced by a fake that serves planted records (a storm and a fire dated after the
-cutoff, others before it, and some with no date), the model is a scripted fake, and every storm,
-fire, date and request is invented.
+A request can carry an ``as_of`` date. In that run NHC's storms keep only records dated strictly
+before it, and say on the run's record that they did and how many they removed. NIFC's fire
+perimeters are refused in as-of mode (``tests/test_vintages.py``); here the fire service is only
+asked in runs with no date. Everything here is offline: the two services are replaced by a fake
+that serves planted records (a storm dated after the cutoff, others before it, and some with no
+date), the model is a scripted fake, and every storm, fire, date and request is invented.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-import geopandas as gpd
 import pandas as pd
 import pytest
 
@@ -32,7 +31,7 @@ AS_OF = "2024-09-20"
 NHC = "nhc_active_storms"
 NIFC = "nifc_wfigs_fire_perimeters"
 #: The only two sources that change with an as-of date.
-FILTERED = {NHC, NIFC}
+FILTERED = {NHC}
 
 
 def ms(text: str) -> int:
@@ -272,37 +271,10 @@ def test_a_cutoff_before_every_storm_returns_the_empty_list_the_service_returns_
 # -- fires -----------------------------------------------------------------------------------
 
 
-def test_a_fire_discovered_after_the_cutoff_is_invisible_and_counted(services):
-    manifest = _manifest(AS_OF)
-
-    payload = get(NIFC)().fetch(manifest, where="attr_POOFips='12001'")
-
-    names = _names(payload, "features", "attr_IncidentName")
-    assert "After" not in names and "On-The-Day" not in names
-    assert names == FIRES_KEPT
-    assert payload.n_records == 3
-    assert payload.as_of == {
-        "as_of": AS_OF, "fields": ["attr_FireDiscoveryDateTime", "poly_CreateDate"], "seen": 7,
-        "kept": 3, "removed": 4, "removed_after": 3, "removed_undated": 1,
-    }
 
 
-def test_a_fire_with_no_discovery_date_is_dated_by_its_perimeters_creation(services):
-    names = _names(get(NIFC)().fetch(_manifest(AS_OF)), "features", "attr_IncidentName")
-
-    assert "Created-Only" in names, "created before the cutoff, so the fire existed before it"
-    assert "Created-Late" not in names, "created after it, so nothing shows it began earlier"
 
 
-def test_the_fire_filter_says_so_on_the_manifest(services):
-    manifest = _manifest(AS_OF)
-
-    get(NIFC)().fetch(manifest)
-
-    (note,) = [n for n in manifest.notes if "as-of filter applied" in n]
-    assert NIFC in note and "kept 3 of 7" in note and "removed 4" in note
-    assert "3 dated on or after" in note and "1 with no usable date" in note
-    assert manifest.as_of_filters[0]["source"] == NIFC
 
 
 def test_without_an_as_of_date_every_fire_is_returned_and_the_request_is_as_it_was(services):
@@ -316,45 +288,12 @@ def test_without_an_as_of_date_every_fire_is_returned_and_the_request_is_as_it_w
     assert manifest.as_of_filters == []
 
 
-def test_a_fire_with_no_date_is_dropped_only_in_as_of_mode(services):
-    assert "Undated" in _names(get(NIFC)().fetch(_manifest()), "features", "attr_IncidentName")
-    names = _names(get(NIFC)().fetch(_manifest(AS_OF)), "features", "attr_IncidentName")
-    assert "Undated" not in names
 
 
-def test_a_request_that_names_its_columns_still_gets_the_date_fields(services):
-    payload = get(NIFC)().fetch(_manifest(AS_OF), out_fields="attr_IncidentName")
-
-    assert [f["properties"]["attr_IncidentName"] for f in payload.data["features"]] == FIRES_KEPT
-    (_, query) = services.calls[0]
-    assert query["outFields"] == (
-        "attr_IncidentName,attr_FireDiscoveryDateTime,poly_CreateDate"
-    )
 
 
-def test_paging_filters_every_page_and_adds_up_what_it_removed(services):
-    manifest = _manifest(AS_OF)
-
-    payload = get(NIFC)().fetch_all(manifest, page_size=2)
-
-    assert _names(payload, "features", "attr_IncidentName") == FIRES_KEPT
-    assert payload.as_of["seen"] == 7 and payload.as_of["kept"] == 3
-    assert payload.as_of["removed"] == 4
-    assert len(manifest.as_of_filters) == 4, "one entry for each of the four pages"
-    assert sum(e["removed"] for e in manifest.as_of_filters) == 4
 
 
-def test_a_count_only_query_counts_the_fires_that_remain_and_not_the_ones_after(services):
-    manifest = _manifest(AS_OF)
-
-    payload = get(NIFC)().fetch(manifest, count_only=True)
-
-    assert payload.data == {"count": 3} and payload.n_records == 3
-    assert payload.as_of["removed"] == 4
-    assert not any(q.get("returnCountOnly") for _, q in services.calls), (
-        "the service's own count includes the fires dated after the cutoff, so it is not asked"
-    )
-    assert not any(q.get("returnGeometry") == "true" for _, q in services.calls)
 
 
 def test_a_count_only_query_is_the_services_own_count_when_there_is_no_as_of_date(services):
@@ -367,7 +306,7 @@ def test_a_count_only_query_is_the_services_own_count_when_there_is_no_as_of_dat
 # -- the sources that do not change ----------------------------------------------------------
 
 
-def test_only_the_storm_and_fire_sources_filter_by_date():
+def test_only_the_storm_source_filters_by_date():
     assert {n for n, cls in registered().items() if cls.as_of_filtered} == FILTERED
 
 
@@ -419,15 +358,11 @@ def test_the_fetch_tool_stages_only_the_records_before_the_date(tmp_path, servic
     tool = make_fetch_tool(workspace, _manifest(AS_OF))
 
     storms = tool.handler({"source": NHC})
-    fires = tool.handler({"source": NIFC, "params": {"where": "attr_POOFips='12001'"}})
 
-    assert storms["rows"] == 3 and fires["rows"] == 3
+    assert storms["rows"] == 3
     staged = pd.read_parquet(workspace.layers[NHC].path)
     assert list(staged["name"]) == STORMS_KEPT
-    layer = gpd.read_parquet(workspace.layers[NIFC].path)
-    assert list(layer["attr_IncidentName"]) == FIRES_KEPT
-    for result in (storms, fires):
-        assert "removed" not in json.dumps(result), "the agent is not told what was held back"
+    assert "removed" not in json.dumps(storms), "the agent is not told what was held back"
 
 
 def test_the_fetch_tool_with_no_date_stages_everything(tmp_path, services):
@@ -440,13 +375,6 @@ def test_the_fetch_tool_with_no_date_stages_everything(tmp_path, services):
     assert storms["rows"] == 6 and fires["rows"] == 7
 
 
-def test_the_fetch_tools_own_size_probe_never_asks_the_service_for_its_count(tmp_path, services):
-    tool = make_fetch_tool(Workspace(tmp_path), _manifest(AS_OF))
-
-    tool.handler({"source": NIFC, "params": {"where": "attr_POOFips='12001'"}})
-
-    assert services.calls, "the service was reached"
-    assert not any(q.get("returnCountOnly") for _, q in services.calls)
 
 
 # -- the batch -------------------------------------------------------------------------------
@@ -476,12 +404,10 @@ def test_a_request_may_carry_an_as_of_date_and_a_bad_one_is_refused_before_anyth
 
 
 def _agent() -> FakeClient:
-    """An agent that fetches the storms and the fires, then runs one cell and stops."""
+    """An agent that fetches the storms, then runs one cell and stops."""
     return FakeClient([
         _used(message(stop_reason="tool_use", content=[
             tool_use_block("f1", "fetch", {"source": NHC}),
-            tool_use_block("f2", "fetch", {"source": NIFC,
-                                           "params": {"where": "attr_POOFips='12001'"}}),
         ]), 1000, 100),
         _used(message(stop_reason="tool_use", content=[
             tool_use_block("r1", "run_code", {"code": CODE})]), 1500, 300),
@@ -524,22 +450,19 @@ def test_the_date_flows_from_the_requests_file_through_the_spec_into_every_recor
     assert done["status"] == "ok" and done["as_of"] == AS_OF
     sources = {e["source"]: e for e in done["as_of_filters"]}
     assert sources[NHC]["removed"] == 3 and sources[NHC]["kept"] == 3
-    assert sources[NIFC]["removed"] == 4 and sources[NIFC]["kept"] == 3
     (line,) = [json.loads(x) for x in (run_dir.parents[2] / batch.LOG_NAME).read_text().splitlines()]
     assert line["as_of"] == AS_OF
 
     (manifest_path,) = run_dir.glob("manifest-*.json")
     recorded = json.loads(manifest_path.read_text())
     assert recorded["as_of"] == AS_OF
-    # One entry for the storms and two for the fires: the fetch tool sizes a fire query before it
-    # downloads it, and under a date that size is taken over the same filtered records.
-    assert [e["source"] for e in recorded["as_of_filters"]] == [NHC, NIFC, NIFC]
-    assert sum("as-of filter applied" in n for n in recorded["notes"]) == 3
+    assert [e["source"] for e in recorded["as_of_filters"]] == [NHC]
+    assert sum("as-of filter applied" in n for n in recorded["notes"]) == 1
 
     events = [json.loads(x) for x in (run_dir / "transcript.jsonl").read_text().splitlines()]
     (run_event,) = [e for e in events if e["event"] == "run"]
     assert run_event["as_of"] == AS_OF
-    assert {e["source"] for e in run_event["as_of_filters"]} == {NHC, NIFC}
+    assert {e["source"] for e in run_event["as_of_filters"]} == {NHC}
 
     staged = pd.read_parquet(run_dir / "workspace" / f"{NHC}.parquet")
     assert list(staged["name"]) == STORMS_KEPT, "the agent was handed no storm after the date"

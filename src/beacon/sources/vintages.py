@@ -8,14 +8,19 @@ run asked about September 2024 must be given the release a person could have ope
 2024, not the one published a year later. This module holds the table of releases and the rule
 that picks one; ``fema_nri.py``, ``cdc_svi.py`` and ``census_acs.py`` act on it.
 
-**One convention.** A release is available to a run when its public date is strictly before the
-as-of date, the same convention as the record filters (``docs/as_of.md``): a release published
-on the as-of day itself is not yet something the question could have been answered from. Without
-an as-of date nothing here runs and every source serves its newest release, as it always did.
+**One convention.** A release is available to a run when its rule date is strictly before the
+as-of date, the same convention as the record filters (``docs/as_of.md``): a release made
+available on the as-of day itself is not yet something the question could have been answered
+from. Without an as-of date nothing here runs and every source serves its newest release, as it
+always did.
 
-**Dates are the agencies' own** (``docs/vintages.md`` has the table with its citations). Where an
-agency gave a month and no day (the SVI 2022 release), the date held is the last day of that
-month, so the release is never served early.
+**Two dates per release.** ``verified_available_by`` is the earliest date by which the release
+was shown to be available (an archived agency page, a dated download), which is always known.
+``published`` is the agency's own publication date, recorded where it is known and credible. The
+rule uses the later of the two, so a release is never served to a date before it was verifiably
+available, and never before its stated publication date either. Where an agency gave only a
+month (the SVI 2022 release), the date held is the last day of that month. ``docs/vintages.md``
+has the table with its citations.
 """
 
 from __future__ import annotations
@@ -43,13 +48,20 @@ class Release:
     source: str
     #: The release's name in the form the source's own metadata uses.
     label: str
-    #: The day it became public, or the last possible day when the agency gave only a month.
-    public: date
-    #: False when the agency stated no day, so ``public`` is the end of the stated month.
+    #: The earliest date by which the release was shown to be available. Always known.
+    verified_available_by: date
+    #: The agency's own publication date, where it is known; ``None`` where it is not established.
+    published: date | None
+    #: False when an agency stated no day, so the dates held are the end of the stated month.
     day_known: bool
     citation: str
     #: Source-specific facts (a data version, a survey year, where it is served from).
     detail: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def public(self) -> date:
+        """The date the rule uses: the later of the dates the release carries."""
+        return max(d for d in (self.verified_available_by, self.published) if d is not None)
 
 
 # -- FEMA National Risk Index -----------------------------------------------------------------
@@ -67,7 +79,8 @@ _NRI_CITATION = (
 NRI_V1_19 = Release(
     source=NRI,
     label="v1.19.0",
-    public=date(2023, 3, 23),
+    verified_available_by=date(2023, 3, 23),
+    published=date(2023, 3, 23),
     day_known=True,
     citation=_NRI_CITATION,
     detail={
@@ -77,25 +90,36 @@ NRI_V1_19 = Release(
         "served_from": "archive",
     },
 )
-#: v1.20.0's public date is taken from FEMA's own announcement, not from the version document. The
-#: version document says v1.20.0 was "publicly released on June 25, 2025", but FEMA's National Risk
-#: Index page as captured by the Internet Archive on 2025-11-20 does not mention v1.20, and on
-#: 2025-12-20 it reads "December 2025 v1.20 National Risk Index Data Now Available"; the live layer's
-#: data were last edited 2025-12-16 and OpenFEMA's v1.20 tract zip is dated 2025-12-18. The latest of
-#: these, 2025-12-20, is used, so the release is never served before it was verifiably public.
+#: v1.20.0 is held as verified available by 2025-12-20, FEMA's own announcement, and its first
+#: publication date is not established. The version document says v1.20.0 was "publicly released
+#: on June 25, 2025", but FEMA's National Risk Index page as captured by the Internet Archive on
+#: 2025-11-20 does not mention v1.20, and on 2025-12-20 it reads "December 2025 v1.20 National Risk
+#: Index Data Now Available"; the live layer's data were last edited 2025-12-16 and OpenFEMA's v1.20
+#: tract zip is dated 2025-12-18. The document's date is contradicted, so it is not recorded as the
+#: publication date, and the later announcement date is the one the rule uses.
 _NRI_V1_20_CITATION = (
-    "FEMA, National Risk Index web page (www.fema.gov/flood-maps/products-tools/national-risk-index) "
-    "as captured by the Internet Archive: no v1.20 on 2025-11-20; 'December 2025 v1.20 National Risk "
-    "Index Data Now Available' on 2025-12-20"
+    "FEMA, National Risk Index web page "
+    "(www.fema.gov/flood-maps/products-tools/national-risk-index) as captured by the Internet "
+    "Archive: absent 2025-11-20, announced 2025-12-20 ('December 2025 "
+    "v1.20 National Risk Index Data Now Available'); the version document's 'June 25, 2025' is "
+    "contradicted by this and not used"
 )
 
 NRI_V1_20 = Release(
     source=NRI,
     label="v1.20.0",
-    public=date(2025, 12, 20),
+    verified_available_by=date(2025, 12, 20),
+    published=None,
     day_known=True,
     citation=_NRI_V1_20_CITATION,
-    detail={"version": "1.20.0", "served_from": "live"},
+    detail={
+        "version": "1.20.0",
+        "served_from": "live",
+        "date_note": (
+            "verified available by 2025-12-20 (FEMA's NRI page as archived: absent 2025-11-20, "
+            "announced 2025-12-20); first publication date not established"
+        ),
+    },
 )
 #: What the live layer itself reported when this was written (2026-10-27): ``NRI_VER`` is
 #: "December 2025" for every tract, and the layer was last edited on 2025-12-16, before the
@@ -113,38 +137,58 @@ _SVI_CITATION = "ATSDR, Social Vulnerability Index news page (SVI 2022 released 
 SVI_2020 = Release(
     source=SVI,
     label="SVI 2020",
-    # The release date of SVI 2020 itself was not supplied, so the earliest as-of date is not
-    # bounded below; see ``release_for``.
-    public=date.min,
-    day_known=False,
-    citation="CDC/ATSDR SVI 2020, from CDC's consolidated SVI layer (ReleaseYear 2020)",
-    detail={"release_year": 2020, "served_from": "consolidated"},
+    verified_available_by=date(2022, 12, 22),
+    published=None,
+    day_known=True,
+    citation=(
+        "CDC/ATSDR SVI 2020 documentation dated 2022-08-05 (the documentation's date, not the "
+        "data's release) and a state-hosted copy of the SVI 2020 data published 2022-12-22; "
+        "served from CDC's consolidated SVI layer (ReleaseYear 2020)"
+    ),
+    detail={
+        "release_year": 2020,
+        "served_from": "consolidated",
+        "date_note": (
+            "verified available by 2022-12-22 (a state-hosted copy published that day); "
+            "first publication date not established"
+        ),
+    },
 )
 SVI_2022 = Release(
     source=SVI,
     label="SVI 2022",
-    public=date(2024, 5, 31),
+    verified_available_by=date(2024, 5, 31),
+    published=None,
     day_known=False,
     citation=_SVI_CITATION,
-    detail={"release_year": 2022, "served_from": "live"},
+    detail={
+        "release_year": 2022,
+        "served_from": "live",
+        "date_note": "released in May 2024, no day stated; held as the last day of the month",
+    },
 )
 
 # -- Census Bureau ACS 5-year -----------------------------------------------------------------
 
 ACS = "census_acs"
 
-ACS_CITATION = "Census Bureau, ACS 5-year data release pages for the 2022, 2023 and 2024 data"
+ACS_CITATION = (
+    "Census Bureau, ACS 5-year data release pages for the 2021, 2022, 2023 and 2024 data "
+    "(2017-2021 'Released December 8' 2022)"
+)
 
 ACS_RELEASES: tuple[Release, ...] = tuple(
     Release(
         source=ACS,
         label=f"ACS {year - 4}-{year} 5-year",
-        public=public,
+        verified_available_by=public,
+        published=public,
         day_known=True,
         citation=ACS_CITATION,
         detail={"year": year, "first_year": year - 4},
     )
     for year, public in (
+        (2021, date(2022, 12, 8)),
         (2022, date(2023, 12, 7)),
         (2023, date(2024, 12, 12)),
         (2024, date(2026, 1, 29)),
@@ -167,7 +211,7 @@ def _released_before(release: Release, as_of: date) -> bool:
 def acs_latest_year(as_of: date) -> Release:
     """The newest ACS 5-year release public strictly before ``as_of``.
 
-    Raises :class:`VintageError` when there is none: before 2023-12-07 this package holds no
+    Raises :class:`VintageError` when there is none: on or before 2022-12-08 this package holds no
     release date to serve from, and guessing one would risk serving a release the question
     could not have used.
     """
@@ -241,14 +285,23 @@ def release_for(source_name: str, as_of: date | None) -> dict[str, Any]:
                 "nothing is served for an as-of date on or before it."
             )
         chosen = NRI_V1_20 if _released_before(NRI_V1_20, as_of) else NRI_V1_19
-    else:  # SVI: 2022 once its month is over, 2020 before. SVI 2020's own date is not held.
+    else:  # SVI: 2022 once its month is over, 2020 from the day after it was verified available.
+        if not _released_before(SVI_2020, as_of):
+            raise VintageError(
+                f"{SVI}: as_of {as_of.isoformat()} is not supported. The oldest release this "
+                f"package can serve is {SVI_2020.label}, verified available by "
+                f"{SVI_2020.verified_available_by.isoformat()}; nothing is served for an as-of "
+                "date on or before it."
+            )
         chosen = SVI_2022 if _released_before(SVI_2022, as_of) else SVI_2020
 
     out = {
         **base,
         "versioned": True,
         "release": chosen.label,
-        "public": None if chosen.public == date.min else chosen.public.isoformat(),
+        "public": chosen.public.isoformat(),
+        "verified_available_by": chosen.verified_available_by.isoformat(),
+        "published": None if chosen.published is None else chosen.published.isoformat(),
         "public_day_known": chosen.day_known,
         "citation": chosen.citation,
         "served_from": chosen.detail.get("served_from", "live"),
@@ -271,6 +324,35 @@ def uses_archive(source_name: str, as_of: date | None) -> bool:
     return not _released_before(NRI_V1_20, as_of)
 
 
+def svi_uses_2020(as_of: date | None) -> bool:
+    """Whether a run with this as-of date is served SVI 2020 rather than SVI 2022.
+
+    Decided by the date alone and never raises; a date too early for SVI 2020 is refused by
+    :func:`release_for`, which the source calls inside its fetch so the refusal is recorded.
+    """
+    return as_of is not None and not _released_before(SVI_2022, as_of)
+
+
+def record_failure(
+    manifest: Any, source: str, url: str, exc: Exception, *, optional: bool = False
+) -> None:
+    """Put a refusal on the manifest as a failed fetch, so the record shows the source did not
+    arrive. The caller re-raises."""
+    from beacon.manifest import Fetch
+
+    manifest.record_fetch(
+        Fetch(
+            source=source,
+            url=url,
+            ok=False,
+            seconds=0.0,
+            attempts=0,
+            error=f"{type(exc).__name__}: {exc}",
+            optional=optional,
+        )
+    )
+
+
 def note_once(manifest: Any, message: str) -> None:
     """Add ``message`` to the manifest's notes unless this run already says exactly that.
 
@@ -282,16 +364,18 @@ def note_once(manifest: Any, message: str) -> None:
 
 
 def describe_nri_live_caveat(as_of: date) -> str | None:
-    """A sentence for a run whose as-of date is later than the live NRI layer's revision.
+    """A sentence for a run whose as-of date is not later than the live NRI layer's last edit.
 
-    The live layer is the December 2025 revision of v1.20.0. A run dated on or after v1.20.0's
-    public date but before that revision is given a layer that is newer than its date; this says
-    so rather than staying silent. ``None`` when the live layer is not newer than the date.
+    A run is served the live layer from the day after v1.20.0 was verified available
+    (2025-12-20), which is after the layer's last edit (2025-12-16), so this returns ``None`` for
+    every date the live layer is served. It stays as a guard: if the verified date were ever moved
+    earlier than the layer's last edit, a run dated between them would be given a layer newer than
+    its date, and this says so rather than staying silent.
     """
     if as_of > NRI_LIVE_REVISED:
         return None
     return (
-        f"{NRI}: as_of {as_of.isoformat()} is on or after the public date of v1.20.0 "
+        f"{NRI}: as_of {as_of.isoformat()} is on or after v1.20.0's verified-available date "
         f"({NRI_V1_20.public.isoformat()}), so the live layer is served, but that layer reports "
         f"NRI_VER {NRI_LIVE_NRI_VER!r} (revised {NRI_LIVE_REVISED.isoformat()}), which is later "
         "than the as-of date. No earlier copy of v1.20.0 is held."
@@ -316,7 +400,10 @@ def describe_for(source_name: str, as_of: date | None) -> dict[str, Any] | None:
     """
     if as_of is None or source_name not in VERSIONED:
         return None
-    release = release_for(source_name, as_of)
+    try:
+        release = release_for(source_name, as_of)
+    except VintageError:
+        return None  # the fetch will refuse this date; there is no release to describe
     if source_name == NRI:
         if release["served_from"] != "archive":
             return None
@@ -338,6 +425,7 @@ def describe_for(source_name: str, as_of: date | None) -> dict[str, Any] | None:
             "release": release,
         }
     # ACS: the same source with its year default and ceiling moved by the date.
+    from beacon.sources.census_acs import ALLOWED_DATASETS
     from beacon.sources.census_acs import AmericanCommunitySurvey as acs
 
     year = release["year"]
@@ -348,8 +436,9 @@ def describe_for(source_name: str, as_of: date | None) -> dict[str, Any] | None:
         f"As-of mode (as_of {as_of.isoformat()}): only releases public before that date are "
         f"served. The latest is {release['release']} (year {year}), released {release['public']}"
         f" ({release['citation']}). `year` defaults to {year}; a later year is refused with an "
-        "error naming this one. Only the 5-year dataset (acs/acs5 and its subject and profile "
-        "tables) is available."
+        "error naming this one. Only these dataset paths are accepted, exactly: "
+        + ", ".join(ALLOWED_DATASETS)
+        + "."
     )
     parameters = dict(acs.PARAMETERS)
     parameters["year"] = (
