@@ -14,17 +14,72 @@ import os
 import re
 from pathlib import Path
 from typing import Any, ClassVar, Sequence
+from urllib.parse import urlsplit
 
 import requests
 
 from beacon.errors import AcquisitionError
-from beacon.manifest import Fetch, Manifest
+from beacon.manifest import Manifest
 from beacon.sources import vintages
 from beacon.sources.base import Payload, Source
 from beacon.sources.registry import register
 
 DEFAULT_YEAR = 2022
 DEFAULT_DATASET = "acs/acs5"
+#: The only dataset paths this source will request, compared exactly. All four are the 5-year
+#: survey, the one that publishes tracts. A path is never built from anything else: a prefix test
+#: let ``acs/acs5/../../../2024/acs/acs5`` climb out of the dataset into another year's release.
+ALLOWED_DATASETS = ("acs/acs5", "acs/acs5/subject", "acs/acs5/profile", "acs/acs5/cprofile")
+_YEAR = re.compile(r"[0-9]{4}")
+_API = "https://api.census.gov/data"
+
+
+def check_year(year: Any) -> str:
+    """``year`` as four ASCII digits, or an :class:`AcquisitionError`.
+
+    An integer or a string of exactly four digits; nothing else (no sign, space, path or query).
+    """
+    if isinstance(year, bool) or not isinstance(year, (int, str)):
+        raise AcquisitionError(f"census_acs: year {year!r} is not a four-digit ACS release year")
+    text = str(year)
+    if not _YEAR.fullmatch(text):
+        raise AcquisitionError(f"census_acs: year {year!r} is not a four-digit ACS release year")
+    return text
+
+
+def check_dataset(dataset: Any) -> str:
+    """``dataset`` if it is exactly one of :data:`ALLOWED_DATASETS`, else an error naming them."""
+    if not isinstance(dataset, str) or dataset not in ALLOWED_DATASETS:
+        raise AcquisitionError(
+            f"census_acs: dataset {dataset!r} is not accepted. The dataset must be exactly one of "
+            f"{', '.join(ALLOWED_DATASETS)}; no other path is requested."
+        )
+    return dataset
+
+
+def acs_url(year: Any, dataset: Any) -> str:
+    """``https://api.census.gov/data/<year>/<dataset>`` for an allowed year and dataset only.
+
+    The URL is built from the two checked values and then parsed back: it must be the Census
+    API's host, with exactly the path ``/data/<year>/<dataset>``, no dot segment, empty segment,
+    query or fragment. Anything else raises, whatever the inputs were.
+    """
+    text, path = check_year(year), check_dataset(dataset)
+    url = f"{_API}/{text}/{path}"
+    parts = urlsplit(url)
+    segments = parts.path.split("/")
+    sound = (
+        parts.scheme == "https"
+        and parts.netloc == "api.census.gov"
+        and parts.path == f"/data/{text}/{path}"
+        and not parts.query
+        and not parts.fragment
+        and all(segments[1:])
+        and not {".", ".."} & set(segments)
+    )
+    if not sound:
+        raise AcquisitionError(f"census_acs: refusing to request {url!r}")
+    return url
 #: NAME is the human-readable geography label the API always accepts; B01003_001E is total
 #: population, present in every ACS release, which makes it a safe default when a caller has not
 #: said which variables they actually want.
@@ -101,10 +156,11 @@ class AmericanCommunitySurvey(Source):
     **As-of mode.** The 5-year survey is republished every December or so, and the API serves
     every year. In a run with an as-of date (see :mod:`beacon.sources.vintages`) ``year`` defaults
     to the latest 5-year release public strictly before that date, and a later year is refused
-    with an error naming the latest allowed year and its release date. An as-of date before the
-    earliest release held (2023-12-07) is refused, and so is a dataset other than ``acs/acs5``
-    (its 1-year releases have other dates). Without an as-of date ``year`` defaults to 2022 as
-    always.
+    with an error naming the latest allowed year and its release date. An as-of date on or
+    before the earliest release held (2022-12-08, the 2017-2021 release) is refused. Always, with
+    or without a date, ``dataset`` must be exactly one of :data:`ALLOWED_DATASETS` and ``year``
+    four digits, and the URL requested is ``https://api.census.gov/data/<year>/<dataset>`` and
+    nothing else. Without an as-of date ``year`` defaults to 2022 as always.
 
     The response body is the ACS API's usual array-of-arrays: a header row of variable and
     geography codes followed by one row per tract with no field names attached. ``parse`` zips
@@ -150,11 +206,10 @@ class AmericanCommunitySurvey(Source):
             "omitted."
         ),
         "dataset": (
-            "ACS API dataset path segment, e.g. 'acs/acs5'. Defaults to 'acs/acs5' (5-year "
-            "estimates), the only vintage this class has been exercised against; every "
-            "query here is tract-level (for=tract:*) regardless of this value, so a "
-            "substitute dataset should be checked against the Census API's own "
-            "documentation for tract-level availability before relying on it."
+            "ACS API dataset path, exactly one of: acs/acs5 (the default, 5-year estimates), "
+            "acs/acs5/subject, acs/acs5/profile, acs/acs5/cprofile. Any other value is refused. "
+            "Every query here is tract-level (for=tract:*), which only the 5-year survey "
+            "publishes."
         ),
         "variables": (
             "Sequence of ACS variable codes to request, e.g. ('NAME', 'B01003_001E'). "
@@ -196,25 +251,17 @@ class AmericanCommunitySurvey(Source):
         """The ``year`` this call asks for: the default, or the date's ceiling, or a refusal.
 
         ``year`` is what the call passed, or the module default when it passed none; ``given``
-        says whether it passed one. Without an as-of date this returns ``year`` as it always was.
-        With one, the default is the latest 5-year release public before it and a later year
+        says whether it passed one. Without an as-of date this returns ``year`` as it always was
+        (:func:`acs_url` still refuses a malformed one). With one, the dataset must be an allowed
+        path, the default is the latest 5-year release public before the date, and a later year
         raises :class:`~beacon.sources.vintages.VintageError`.
         """
         if self.as_of is None:
             return year
-        if not str(dataset).startswith("acs/acs5"):
-            raise vintages.VintageError(
-                f"{self.name}: as_of {self.as_of.isoformat()} is only supported for the 5-year "
-                f"dataset (acs/acs5); {dataset!r} has release dates this package does not hold."
-            )
+        check_dataset(dataset)
         if not given or year is None:
             return vintages.acs_latest_year(self.as_of).detail["year"]
-        try:
-            number = int(year)
-        except (TypeError, ValueError):
-            raise vintages.VintageError(
-                f"{self.name}: year {year!r} is not a four-digit ACS release year"
-            ) from None
+        number = int(check_year(year))
         vintages.acs_year_allowed(number, self.as_of)
         return year
 
@@ -232,7 +279,7 @@ class AmericanCommunitySurvey(Source):
         if params.get("margins", True):
             variables = with_margins(variables)
 
-        url = f"https://api.census.gov/data/{year}/{dataset}"
+        url = acs_url(year, dataset)
         geo_filter = f"state:{state}+county:{county}" if county else f"state:{state}"
         query = {
             "get": ",".join(variables),
@@ -304,17 +351,9 @@ class AmericanCommunitySurvey(Source):
         try:
             year = self._release_year(params.get("year", DEFAULT_YEAR), dataset, "year" in params)
             release = vintages.release_for(self.name, self.as_of)
-        except vintages.VintageError as exc:
-            manifest.record_fetch(
-                Fetch(
-                    source=self.name,
-                    url=f"https://api.census.gov/data/{params.get('year') or 'default'}/{dataset}",
-                    ok=False,
-                    seconds=0.0,
-                    attempts=0,
-                    error=f"{type(exc).__name__}: {exc}",
-                    optional=self.optional,
-                )
+        except AcquisitionError as exc:
+            vintages.record_failure(
+                manifest, self.name, f"{_API}/refused", exc, optional=self.optional
             )
             raise
         asked = (
@@ -350,7 +389,7 @@ class AmericanCommunitySurvey(Source):
         return Payload(
             data=records,
             source=self.name,
-            url=f"https://api.census.gov/data/{year}/{dataset}",
+            url=acs_url(year, dataset),
             body_type="json",
             n_records=len(records),
         )

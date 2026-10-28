@@ -107,7 +107,8 @@ class ExpectedAnnualLoss(ArcGISFeatureSource):
     exposure. FEMA also asks that any use cite the dataset name, version and access date.
 
     **As-of mode.** The live service holds only the newest version. In a run with an as-of date
-    (see :mod:`beacon.sources.vintages`) earlier than v1.20.0's public date (2025-12-20) this
+    (see :mod:`beacon.sources.vintages`) dated on or before 2025-12-20, the date v1.20.0 was
+    verified available by (its first publication date is not established), this
     source serves v1.19.0 (March 2023) from a local copy of FEMA's own download, named by the
     ``BEACON_NRI_ARCHIVE_V119`` environment variable, and never calls the live service; with no
     file it fails with an error instead of serving a newer version. See

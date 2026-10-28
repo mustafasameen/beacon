@@ -8,7 +8,11 @@ predicted spread model or a point marking an incident's origin.
 
 from __future__ import annotations
 
-from beacon.sources.base import ArcGISFeatureSource
+from typing import Any
+
+from beacon.manifest import Manifest
+from beacon.sources import vintages
+from beacon.sources.base import ArcGISFeatureSource, Payload
 from beacon.sources.registry import register
 
 
@@ -30,19 +34,15 @@ class FirePerimeters(ArcGISFeatureSource):
     Count-only queries work; see
     :meth:`~beacon.sources.base.ArcGISFeatureSource.expected_body_type` for how.
 
-    **As-of mode.** In a run with an as-of date (see :mod:`beacon.sources.as_of`) only the
-    perimeters of fires discovered strictly before that date are returned, by
-    ``attr_FireDiscoveryDateTime`` and, where a perimeter has none, ``poly_CreateDate`` (a
-    perimeter cannot be drawn before its fire exists, so a creation date before the cutoff puts
-    the fire before it too). A perimeter with neither is removed. A count-only query is answered
-    over the perimeters that remain. What the filter does not touch is the perimeter's own
-    content: a fire that began before the date is returned with its current acreage and shape,
-    which describe it at the service's last update. See ``docs/as_of.md``.
+    **As-of mode: refused.** In a run with an as-of date (see :mod:`beacon.sources.as_of`) this
+    source raises instead of answering. The service holds only the current perimeter of each fire,
+    so a fire discovered before the date comes back with the perimeter, acreage and containment it
+    has now, which can describe the fire after the date; filtering fires by their discovery date
+    does not make a perimeter one that existed before it. The earlier filter by discovery date was
+    removed for that reason. A run with no as-of date is unchanged. See ``docs/as_of.md``.
     """
 
     name = "nifc_wfigs_fire_perimeters"
-    as_of_filtered = True
-    AS_OF_FIELDS = ("attr_FireDiscoveryDateTime", "poly_CreateDate")
     #: Current fire perimeters, which the source agencies update as incidents progress
     #: and drop as incidents close. A perimeter reused from yesterday can describe a fire
     #: that is already out, which is a wrong answer rather than a cheap one.
@@ -62,3 +62,24 @@ class FirePerimeters(ArcGISFeatureSource):
     #: (possibly much larger) current perimeter now overlaps; a fire that ignited elsewhere and
     #: burned into the county of interest will not match.
     COUNTY_FILTER_EXAMPLE = "attr_POOFips='48201'"
+
+    def fetch(self, manifest: Manifest, **params: Any) -> Payload | None:
+        """Fetch the current perimeters, or refuse when the run has an as-of date.
+
+        The refusal is recorded on the manifest as a failed fetch of this source and raised as a
+        :class:`~beacon.sources.vintages.VintageError`; nothing is asked of the service.
+        """
+        self._bind_as_of(manifest)
+        if self.as_of is not None:
+            refusal = vintages.VintageError(
+                f"{self.name}: refused for a run with as_of {self.as_of.isoformat()}. This "
+                "service holds only the current perimeter of each fire, so a fire discovered "
+                "before the date comes back with the perimeter, acreage and containment it has "
+                "now, which can describe the fire after the date. There is no earlier state to "
+                "serve and a filter on the discovery date cannot make one; this source is not "
+                "available in as-of mode."
+            )
+            vintages.record_failure(manifest, self.name, self.service_url, refusal,
+                                    optional=self.optional)
+            raise refusal
+        return super().fetch(manifest, **params)

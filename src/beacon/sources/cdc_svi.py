@@ -46,7 +46,8 @@ class SocialVulnerabilityIndex(ArcGISFeatureSource):
     Count-only queries work; see
     :meth:`~beacon.sources.base.ArcGISFeatureSource.expected_body_type` for how.
 
-    **As-of mode.** SVI 2022 was released in May 2024. In a run whose as-of date is earlier (see
+    **As-of mode.** SVI 2022 was released in May 2024. In a run whose as-of date is earlier, and
+    after SVI 2020 was verified available (2022-12-22; an earlier date is refused) (see
     :mod:`beacon.sources.vintages`) this source serves SVI 2020 instead, from the CDC's
     consolidated SVI layer on the same server, with its field names mapped to the standard ones
     above so that ``STCNTY='15003'`` and the ``EPL_``/``RPL_`` fields work unchanged. See
@@ -85,10 +86,8 @@ class SocialVulnerabilityIndex(ArcGISFeatureSource):
             self.__dict__.pop("service_url", None)
 
     def _serves_2020(self) -> bool:
-        return (
-            self.as_of is not None
-            and vintages.release_for(self.name, self.as_of)["release_year"] == 2020
-        )
+        """Whether this run's date puts it before SVI 2022 (decided by the date alone)."""
+        return vintages.svi_uses_2020(self.as_of)
 
     def build_request(self, **params: Any) -> tuple[str, dict[str, Any]]:
         if self._serves_2020():
@@ -104,6 +103,13 @@ class SocialVulnerabilityIndex(ArcGISFeatureSource):
     def fetch(self, manifest: Manifest, **params: Any) -> Payload | None:
         self._bind_as_of(manifest)
         if self._serves_2020():
+            try:
+                vintages.release_for(self.name, self.as_of)
+            except vintages.VintageError as exc:  # a date before SVI 2020 was available
+                vintages.record_failure(
+                    manifest, self.name, svi_vintage.CONSOLIDATED_URL, exc, optional=self.optional
+                )
+                raise
             vintages.note_once(manifest, svi_vintage.note(self.as_of.isoformat()))
             dropped = svi_vintage.dropped_fields(params.get("out_fields"))
             if dropped:
