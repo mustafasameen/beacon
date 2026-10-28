@@ -182,14 +182,16 @@ def _require_nproc(value: int) -> None:
 
     ``_try_setrlimit`` swallows a refusal so that a limit macOS rejects never stops the child.
     On Linux this limit is what bounds a fork loop, and lowering it is always permitted, so a
-    limit that is still unlimited (or above ``value``) means the bound is missing: raising here
-    makes ``subprocess.Popen`` fail ("Exception occurred in preexec_fn") instead of starting a
-    child without it.
+    soft or hard limit that is still unlimited (or above ``value``) means the bound is missing;
+    the hard limit counts too, because a child may raise its own soft limit up to it. Raising
+    here makes ``subprocess.Popen`` fail ("Exception occurred in preexec_fn") instead of
+    starting a child without it.
     """
     which = getattr(resource, "RLIMIT_NPROC", None)
-    soft = resource.getrlimit(which)[0] if which is not None else resource.RLIM_INFINITY
-    if soft == resource.RLIM_INFINITY or soft > value:
-        raise OSError(f"RLIMIT_NPROC is {soft}, not at most the {value} the sandbox sets")
+    soft, hard = resource.getrlimit(which) if which is not None else (resource.RLIM_INFINITY,) * 2
+    for limit in (soft, hard):
+        if limit == resource.RLIM_INFINITY or limit > value:
+            raise OSError(f"RLIMIT_NPROC is {soft} (hard {hard}), not at most the {value} the sandbox sets")
 
 
 def _try_setrlimit(name: str, value: int) -> None:

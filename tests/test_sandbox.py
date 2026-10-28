@@ -394,7 +394,11 @@ def test_a_child_without_its_process_limit_does_not_start_on_linux(monkeypatch):
     preexec = limits.build_preexec_fn(timeout=5, max_memory_mb=512)
     with pytest.raises(OSError, match="RLIMIT_NPROC"):
         preexec()
-    monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (100 + limits.NPROC_HEADROOM, resource.RLIM_INFINITY))
+    # a finite soft limit over an unlimited hard one is not the bound: the child could raise its soft limit again
+    monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (512, resource.RLIM_INFINITY))
+    with pytest.raises(OSError, match="RLIMIT_NPROC"):
+        preexec()
+    monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (100 + limits.NPROC_HEADROOM,) * 2)
     preexec()  # in place (here inherited): the child starts
     monkeypatch.setattr(limits.sys, "platform", "darwin")
     monkeypatch.setattr(limits.resource, "getrlimit", lambda which: (resource.RLIM_INFINITY,) * 2)
