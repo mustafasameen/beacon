@@ -121,6 +121,22 @@ class ReplayResult:
         column = "unit" if "unit" in self.ranking.columns else self.ranking.columns[0]
         return [str(g) for g in self.ranking[column].head(k)]
 
+    def ranked_scores(self) -> list[str]:
+        """The score each unit of :meth:`ranked_units` got, as text, in the same order.
+
+        Empty for a failed replay and for a result that has no ``score`` column. A number is
+        written as Python writes it (``0.5``, ``3.0``, ``nan``), so equal scores read as equal.
+        """
+        if self.ranking is None or self.ranking.empty or "score" not in self.ranking.columns:
+            return []
+        out = []
+        for value in self.ranking["score"]:
+            try:
+                out.append(repr(float(value)))
+            except (TypeError, ValueError):
+                out.append(str(value))
+        return out
+
     def ranked_units(self) -> list[str]:
         """Every unit of the ranking in rank order, or an empty list for a failed replay.
 
@@ -387,6 +403,15 @@ def _worker_slots(workspace: Workspace, sandbox: ExecutionSandbox, workers: int)
                 max_output_bytes=sandbox.max_output_bytes,
                 allow_network=sandbox.allow_network,
                 workdir=directory,
+                # A worker is confined when the sandbox it stands in for is. It reads the staged
+                # layers through links into the run's own workspace, so that directory (and
+                # wherever a layer is staged) is readable to it and writable to nobody.
+                confine_files=sandbox.confine_files,
+                extra_read_roots=[
+                    *sandbox.extra_read_roots,
+                    str(workspace.directory.resolve()),
+                    *sorted({str(Path(entry["path"]).resolve().parent) for entry in absolute.values()}),
+                ],
             ))
             slots.append((Workspace(directory), worker_sandbox))
         try:

@@ -154,18 +154,27 @@ def validate_evidence(ev: Any, *, source: str = "evidence") -> dict[str, Any]:
     return ev
 
 
-def load_evidence(path: str | Path) -> dict[str, Any]:
-    """Read and check the evidence file at ``path``; raise :class:`EvidenceError` if it misfits."""
+def read_evidence(path: str | Path) -> tuple[dict[str, Any], str]:
+    """Read the evidence file at ``path`` once; return it checked, with the MD5 of the bytes read.
+
+    The checked content and the hash come from the same read, so the hash names exactly what was
+    parsed. Raises :class:`EvidenceError` if the file cannot be read or does not fit the schema.
+    """
     path = Path(path)
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except OSError as exc:
         raise EvidenceError(f"{path}: cannot be read ({exc})") from exc
     try:
-        ev = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        ev = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise EvidenceError(f"{path}: not valid JSON ({exc})") from exc
-    return validate_evidence(ev, source=str(path))
+    return validate_evidence(ev, source=str(path)), hashlib.md5(raw).hexdigest()  # noqa: S324
+
+
+def load_evidence(path: str | Path) -> dict[str, Any]:
+    """Read and check the evidence file at ``path``; raise :class:`EvidenceError` if it misfits."""
+    return read_evidence(path)[0]
 
 
 def evidence_md5(path: str | Path) -> str:
@@ -232,7 +241,9 @@ def family_keys(ev: dict[str, Any]) -> list[str]:
 
 
 def alternative_keys(ev: dict[str, Any], family: str) -> list[str]:
-    return list(ev["families"][family]["alternatives"])
+    """A family's alternative keys, sorted. Sorted, not in the file's order or by mean: what the
+    agent is told of the keys carries no ordering beyond what the shared block shows."""
+    return sorted(ev["families"][family]["alternatives"])
 
 
 def spell(value: Any) -> str:
@@ -286,15 +297,37 @@ def check_tags(
             f"{family!r}: {', '.join(valid)}."
         )
 
+    # One entry per recorded value. Distinct values are told apart by how they are written; two
+    # that are written alike (1 and "1", or "None" and null) cannot be mapped by separate
+    # entries, and two entries that name one value are refused whatever their targets, so that the
+    # order of the keys never decides which target a value gets.
+    distinct: dict[str, Any] = {}
+    for value in values:
+        distinct.setdefault(spell(value), value)
+    written = {name: _spellings(value) for name, value in distinct.items()}
+    names = list(written)
+    for index, first in enumerate(names):
+        for second in names[index + 1:]:
+            if written[first] & written[second]:
+                raise EvidenceError(
+                    f"the values {first!r} and {second!r} are written the same way as keys of "
+                    "library_alternatives, so no two entries can tell them apart. Record them "
+                    "as values that differ in their text."
+                )
+
     mapping: dict[str, str | None] = {}
     missing: list[str] = []
-    for value in values:
-        spellings = _spellings(value)
-        found = [k for k in library_alternatives if k in spellings]
+    for name in names:
+        found = sorted(k for k in library_alternatives if k in written[name])
+        if len(found) > 1:
+            raise EvidenceError(
+                f"library_alternatives has {', '.join(repr(k) for k in found)}, which are all "
+                f"the one recorded value {name!r}. Give each recorded value exactly one entry."
+            )
         if not found:
-            missing.append(spell(value))
+            missing.append(name)
             continue
-        mapping[spell(value)] = library_alternatives[found[0]]
+        mapping[name] = library_alternatives[found[0]]
     if missing:
         raise EvidenceError(
             f"library_alternatives is missing {', '.join(repr(m) for m in missing)}: every value "
@@ -303,7 +336,7 @@ def check_tags(
             f"{', '.join(spell(v) for v in values)}. Valid names for {family!r}: "
             f"{', '.join(valid)}."
         )
-    accepted = set().union(*(_spellings(v) for v in values)) if values else set()
+    accepted = set().union(*written.values()) if written else set()
     stray = [k for k in library_alternatives if k not in accepted]
     if stray:
         raise EvidenceError(
@@ -349,9 +382,14 @@ def tag_schema(ev: dict[str, Any]) -> dict[str, dict[str, Any]]:
     by_family = "; ".join(
         f"{key} ({ev['families'][key]['question']})" for key in families
     )
+    # Alternatives by key, so the schema says nothing about their order or their scores; the
+    # block they were given is the only place that does.
     names = "; ".join(
         f"{key}: "
-        + ", ".join(f"{alt} ({a['label']})" for alt, a in ev["families"][key]["alternatives"].items())
+        + ", ".join(
+            f"{alt} ({ev['families'][key]['alternatives'][alt]['label']})"
+            for alt in alternative_keys(ev, key)
+        )
         for key in families
     )
     return {

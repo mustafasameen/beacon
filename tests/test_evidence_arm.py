@@ -18,6 +18,7 @@ import importlib.util
 import inspect
 import json
 import shutil
+import socket
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,12 +37,13 @@ from beacon.agent.analyst import (
 )
 from beacon.agent.orchestrate import sweep_full_rows, write_sweep_full
 from beacon.agent.preflight import Preflight
-from beacon.agent.replay import ReplayResult
+from beacon.agent.replay import ReplayResult, _worker_slots
 from beacon.agent.runtime import AgentRuntime
 from beacon.agent.tools import ToolError, make_record_choice_tool
 from beacon.agent.workspace import Workspace
 from beacon.manifest import Manifest
 from beacon.sandbox import ExecutionSandbox
+from beacon.sandbox.network import file_isolation_available
 from beacon.verify.run_copy import report_for_reading
 from tests.test_agent import FakeClient, message, text_block, tool_use_block
 from tests.test_run_batch import CODE, REQUEST, _scripted_client, _used, batch
@@ -429,18 +431,18 @@ def test_a_choice_with_no_tags_is_written_without_the_fields():
          ["'nope'", "exposure_measure, common_scale"]),
         ({"evidence_family": "exposure_measure",
           "library_alternatives": {"depth": "depth", "area": "areas", "eal": None}},
-         ["'areas'", "area, eal, depth"]),
+         ["'areas'", "area, depth, eal"]),
         ({"evidence_family": "exposure_measure",
           "library_alternatives": {"depth": "depth", "area": "area"}},
-         ["missing 'eal'", "area, eal, depth"]),
+         ["missing 'eal'", "area, depth, eal"]),
         ({"evidence_family": "exposure_measure",
           "library_alternatives": {"depth": "depth", "area": "area", "eal": None, "flood": None}},
          ["'flood'", "did not record"]),
-        ({"evidence_family": "exposure_measure"}, ["needs library_alternatives", "area, eal, depth"]),
+        ({"evidence_family": "exposure_measure"}, ["needs library_alternatives", "area, depth, eal"]),
         ({"library_alternatives": {"depth": None, "area": None, "eal": None}},
          ["needs evidence_family", "exposure_measure, common_scale"]),
         ({"evidence_family": "exposure_measure", "library_alternatives": ["depth"]},
-         ["must be an object", "area, eal, depth"]),
+         ["must be an object", "area, depth, eal"]),
     ],
 )
 def test_a_tag_that_does_not_fit_is_refused_and_the_error_lists_the_valid_keys(tags, fragments):
@@ -581,8 +583,10 @@ def test_the_default_path_and_the_plain_arms_are_never_reminded(tmp_path):
 
 
 def _requests(tmp_path, evidence_ref, **extra) -> Path:
+    """A requests file whose one request is for the fixture's county and date."""
     path = tmp_path / "requests.json"
-    path.write_text(json.dumps([{**REQUEST, "evidence": evidence_ref, **extra}]))
+    path.write_text(json.dumps([{
+        **REQUEST, "county": "12057", "as_of": "2024-09-20", "evidence": evidence_ref, **extra}]))
     return path
 
 
@@ -606,10 +610,71 @@ def test_a_request_with_a_bad_evidence_file_stops_the_batch_before_it_starts(tmp
         batch.load_requests(_requests(tmp_path, 7))
 
 
-def test_evidence_dated_after_the_request_is_refused(tmp_path, evidence_file):
-    with pytest.raises(ValueError, match="later"):
-        batch.load_requests(_requests(tmp_path, str(evidence_file), as_of="2024-09-19"))
-    batch.load_requests(_requests(tmp_path, str(evidence_file), as_of="2024-09-20"))
+def test_evidence_is_bound_to_the_requests_county_and_date(tmp_path, evidence_file):
+    ok = batch.load_requests(_requests(tmp_path, str(evidence_file)))
+    assert ok[0]["evidence_md5"] == hashlib.md5(evidence_file.read_bytes()).hexdigest()
+
+    for as_of in ("2024-09-19", "2024-09-21"):
+        with pytest.raises(ValueError, match="they must be the same date"):
+            batch.load_requests(_requests(tmp_path, str(evidence_file), as_of=as_of))
+    with pytest.raises(ValueError, match="is for county 12099 but its evidence file is for county 12057"):
+        batch.load_requests(_requests(tmp_path, str(evidence_file), county="12099"))
+    with pytest.raises(ValueError, match="5-digit FIPS"):
+        batch.load_requests(_requests(tmp_path, str(evidence_file), county="1205"))
+
+
+def test_a_request_with_evidence_needs_a_county_and_a_date_to_check_it_against(
+    tmp_path, evidence_file
+):
+    for missing in ("county", "as_of"):
+        path = tmp_path / f"no-{missing}.json"
+        request = {**REQUEST, "county": "12057", "as_of": "2024-09-20",
+                   "evidence": str(evidence_file)}
+        del request[missing]
+        path.write_text(json.dumps([request]))
+        with pytest.raises(ValueError, match=f"has evidence and needs an? '{missing}'"):
+            batch.load_requests(path)
+    path = tmp_path / "none.json"
+    path.write_text(json.dumps([{**REQUEST, "county": "12057"}]))
+    assert batch.load_requests(path)[0]["county"] == "12057", "without evidence a county is only kept"
+
+
+def _spec_for(tmp_path, evidence_file, **extra):
+    request = batch.load_requests(_requests(tmp_path, str(evidence_file)))[0]
+    return {
+        "request": request, "model": "anthropic:claude-test", "replicate": 1,
+        "run_dir": str(tmp_path / "run"), "top_k": 2, "max_steps": 8,
+        "measure_noise_floor": False, "arm": "plain_evidence",
+        "evidence": request["evidence"], "evidence_md5": request["evidence_md5"], **extra}
+
+
+def test_a_run_refuses_to_start_when_the_evidence_file_changed_after_the_requests_loaded(
+    tmp_path, evidence_file
+):
+    spec = _spec_for(tmp_path, evidence_file)
+    changed = _ev()
+    changed["n_events"] = 13
+    evidence_file.write_text(json.dumps(changed))
+
+    client = FakeClient([])
+    result = batch.run_one(spec, client_factory=lambda _route: client)
+
+    assert result["status"] == "failed"
+    assert "has changed since the requests were loaded" in result["error"]
+    assert client.messages.calls == [], "no model call was made"
+    assert not (tmp_path / "run" / "evidence_block.txt").exists()
+    assert "evidence_path" not in result
+
+
+def test_a_run_whose_evidence_file_is_as_it_was_starts(tmp_path, evidence_file):
+    spec = _spec_for(tmp_path, evidence_file)
+    client = _plain_client()
+
+    result = batch.run_one(spec, client_factory=lambda _route: client)
+
+    assert result["status"] == "ok"
+    assert result["evidence_md5"] == spec["evidence_md5"]
+    assert len(client.messages.calls) == 2
 
 
 def test_the_plain_evidence_arm_refuses_a_request_with_no_evidence_at_load_time(tmp_path, evidence_file):
@@ -682,7 +747,7 @@ def evidence_runs(tmp_path_factory):
     root = tmp_path_factory.mktemp("evidence-runs")
     path = root / "harris.json"
     path.write_text(json.dumps(EVIDENCE))
-    request = {**REQUEST, "evidence": str(path)}
+    request = {**REQUEST, "county": "12057", "as_of": "2024-09-20", "evidence": str(path)}
     runs = {}
     for arm, make_client in (("beacon", _beacon_client), ("plain_evidence", _plain_client),
                              ("plain", _plain_client)):
@@ -773,7 +838,8 @@ def test_the_sweep_writes_every_unit_of_every_ranking_row_for_row_with_sweep_csv
     sweep = _table(run_dir / "sweep.csv")
     full = _table(run_dir / "sweep_full.csv.gz")
 
-    assert list(full.columns) == [c for c in sweep.columns if c != "top_k"] + ["ranking"]
+    assert list(full.columns) == [c for c in sweep.columns if c != "top_k"] + [
+        "ranking", "scores"]
     assert len(full) == len(sweep) >= 2
     for column in ("weighting", "ok"):
         assert list(full[column]) == list(sweep[column])
@@ -792,13 +858,13 @@ def test_a_failed_replay_has_an_empty_ranking_and_the_file_has_no_timestamp(tmp_
     bad = ReplayResult(assignment={"w": 0.2}, ok=False, ranking=None)
     rows = sweep_full_rows([good, bad], 2)
 
-    assert rows == [{"w": 0.5, "ok": True, "ranking": "b|a|c"},
-                    {"w": 0.2, "ok": False, "ranking": ""}]
+    assert rows == [{"w": 0.5, "ok": True, "ranking": "b|a|c", "scores": "3.0|2.0|1.0"},
+                    {"w": 0.2, "ok": False, "ranking": "", "scores": ""}]
     write_sweep_full(tmp_path / "a.csv.gz", rows)
     write_sweep_full(tmp_path / "b.csv.gz", rows)
     assert (tmp_path / "a.csv.gz").read_bytes() == (tmp_path / "b.csv.gz").read_bytes()
     assert gzip.open(tmp_path / "a.csv.gz", "rt").read().splitlines() == [
-        "w,ok,ranking", "0.5,True,b|a|c", "0.2,False,"]
+        "w,ok,ranking,scores", "0.5,True,b|a|c,3.0|2.0|1.0", "0.2,False,,"]
 
 
 def test_the_plain_arms_write_no_sweep_full(evidence_runs):
@@ -839,6 +905,7 @@ def test_the_replay_script_reproduces_the_sweep_and_leaves_the_run_untouched(
     replayed = _table(out / "sweep_full.csv.gz")
     original = _table(run_dir / "sweep_full.csv.gz")
     assert list(replayed["ranking"]) == list(original["ranking"])
+    assert list(replayed["scores"]) == list(original["scores"])
     assert list(replayed["weighting"]) == list(original["weighting"])
 
 
@@ -879,12 +946,340 @@ def test_the_replay_script_reports_a_mismatch_and_a_missing_row_and_exits_nonzer
     assert checksums(tampered) == before
 
 
-def test_the_replay_runs_offline_from_the_files_in_the_run_directory():
+def _planted_run(tmp_path, evidence_runs, probe: str, name="planted") -> Path:
+    """A copy of the BEACON run whose answer cell starts with ``probe`` (and then does what it did)."""
+    planted = tmp_path / name
+    shutil.copytree(evidence_runs.runs["beacon"][2], planted)
+    lines = []
+    for line in (planted / "transcript.jsonl").read_text().splitlines():
+        event = json.loads(line)
+        if event.get("event") == "tool_call" and event.get("name") == "run_code":
+            event["input"]["code"] = probe + event["input"]["code"]
+            if isinstance(event.get("output"), dict) and "source" in event["output"]:
+                event["output"]["source"] = probe + event["output"]["source"]
+        lines.append(json.dumps(event))
+    (planted / "transcript.jsonl").write_text("\n".join(lines))
+    return planted
+
+
+def _probe(outside_write: Path, outside_read: Path, port: int) -> str:
+    return (
+        "status = []\n"
+        "try:\n"
+        f"    open({str(outside_write)!r}, 'w').write('x')\n"
+        "    status.append('wrote')\n"
+        "except BaseException:\n"
+        "    status.append('write refused')\n"
+        "try:\n"
+        f"    open({str(outside_read)!r}).read()\n"
+        "    status.append('read')\n"
+        "except BaseException:\n"
+        "    status.append('read refused')\n"
+        "try:\n"
+        "    import socket\n"
+        f"    connection = socket.create_connection(('127.0.0.1', {port}), timeout=1)\n"
+        "    connection.sendall(b'GET / HTTP/1.0\\r\\n\\r\\n')\n"
+        "    connection.close()\n"
+        "    status.append('reached')\n"
+        "except BaseException:\n"
+        "    status.append('net refused')\n"
+        "open('probe.txt', 'w').write(';'.join(status))\n"
+    )
+
+
+@pytest.fixture
+def listener():
+    """A local listening socket. A connection to it completes in the kernel whether or not anyone
+    accepts, so a refused attempt leaves nothing to accept and a made one leaves exactly one."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(5)
+    yield server
+    server.close()
+
+
+def connections_waiting(server: socket.socket) -> int:
+    count = 0
+    server.settimeout(0.3)
+    while True:
+        try:
+            connection, _ = server.accept()
+        except TimeoutError:
+            return count
+        connection.close()
+        count += 1
+
+
+def test_the_replay_is_confined_to_its_copy_offline_and_cannot_write_elsewhere(
+    evidence_runs, tmp_path, listener, capsys, monkeypatch
+):
+    """Code in the replayed cell tries to write outside the copy, read a file outside it and
+    connect to a local listener. All three are refused; the same attempts succeed without the
+    guard, so the test can tell."""
+    monkeypatch.setenv("BEACON_SWEEP_WORKERS", "1")
+    port = listener.getsockname()[1]
+    outside_write, outside_read = tmp_path / "written-by-replay.txt", tmp_path / "private.txt"
+    outside_read.write_text("not for the replay")
+    probe = _probe(outside_write, outside_read, port)
+    planted = _planted_run(tmp_path, evidence_runs, probe)
+    out = tmp_path / "replayed"
+
+    code = _replay().main([str(planted), str(out)])
+
+    shown = capsys.readouterr().out
+    assert code == 0, shown
+    assert (out / "workspace" / "probe.txt").read_text() == (
+        "write refused;read refused;net refused")
+    assert not outside_write.exists()
+    assert connections_waiting(listener) == 0, "the replayed code reached the listener"
+
+    # The control: the same replay without the confinement and with the network on does all three.
     from beacon.agent import reverify
 
-    assert inspect.signature(ExecutionSandbox).parameters["allow_network"].default is False
-    assert "allow_network" not in inspect.getsource(reverify)
-    assert "allow_network" not in REPLAY_SCRIPT.read_text().split('"""', 2)[2]
+    control = tmp_path / "control"
+    shutil.copytree(planted, control)
+    with ExecutionSandbox(timeout=30, allow_network=True, workdir=control / "workspace") as sandbox:
+        sandbox.run(probe)
+    assert (control / "workspace" / "probe.txt").read_text() == "wrote;read;reached"
+    assert connections_waiting(listener) == 1
+    outside_write.unlink()
+    reverify.replay(reverify.rebuild(control), timeout=60)
+    assert outside_write.exists(), "an unconfined replay writes where it likes"
+
+
+def test_a_replay_directory_inside_the_run_or_around_it_is_refused(evidence_runs, tmp_path, capsys):
+    run_dir = tmp_path / "run-copy"
+    shutil.copytree(evidence_runs.runs["beacon"][2], run_dir)
+    before = checksums(run_dir)
+
+    assert _replay().main([str(run_dir), str(run_dir / "again")]) == 2
+
+    assert "inside the other" in capsys.readouterr().err
+    assert checksums(run_dir) == before and not (run_dir / "again").exists()
+    assert _replay().main([str(run_dir), str(tmp_path)]) == 2, "an OUT_DIR around the run"
+    assert "already exists" in capsys.readouterr().err
+
+
+def test_the_run_directory_is_checked_even_when_the_replay_raises(
+    evidence_runs, tmp_path, capsys, monkeypatch
+):
+    from beacon.agent import reverify
+
+    run_dir = tmp_path / "run-copy"
+    shutil.copytree(evidence_runs.runs["beacon"][2], run_dir)
+
+    def explode(*_a, **_k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(reverify, "replay", explode)
+    assert _replay().main([str(run_dir), str(tmp_path / "one")]) == 2
+    assert "run dir    unchanged" in capsys.readouterr().out
+
+    monkeypatch.setattr(reverify, "rebuild", lambda *_a, **_k: {}["nothing"])
+    with pytest.raises(KeyError):
+        _replay().main([str(run_dir), str(tmp_path / "two")])
+    assert "run dir    unchanged" in capsys.readouterr().out
+
+    def touch_then_explode(*_a, **_k):
+        (run_dir / "stray.txt").write_text("a write into the run")
+        raise RuntimeError("boom")
+
+    monkeypatch.undo()
+    monkeypatch.setattr(reverify, "replay", touch_then_explode)
+    assert _replay().main([str(run_dir), str(tmp_path / "three")]) == 3
+    assert "run dir    CHANGED" in capsys.readouterr().out
+
+
+def test_a_replay_with_configurations_the_run_did_not_have_fails_unless_allowed(
+    evidence_runs, tmp_path, capsys
+):
+    fewer = tmp_path / "fewer"
+    shutil.copytree(evidence_runs.runs["beacon"][2], fewer)
+    table = _table(fewer / "sweep.csv")
+    table.iloc[:1].to_csv(fewer / "sweep.csv", index=False)
+
+    code = _replay().main([str(fewer), str(tmp_path / "strict")])
+    strict = capsys.readouterr().out
+    allowed = _replay().main([str(fewer), str(tmp_path / "lenient"), "--allow-extra"])
+    lenient = capsys.readouterr().out
+
+    assert code == 1 and "extra      1 replayed configuration(s)" in strict
+    assert "matched    1" in strict and "mismatched 0" in strict and "missing    0" in strict
+    assert allowed == 0 and "(allowed)" in lenient
+
+
+def test_the_replay_refuses_a_layer_staged_outside_the_run(evidence_runs, tmp_path, capsys):
+    run_dir = tmp_path / "run-copy"
+    shutil.copytree(evidence_runs.runs["beacon"][2], run_dir)
+    elsewhere = tmp_path / "elsewhere.parquet"
+    pd.DataFrame({"GEOID": ["a"], "svi": [0.5]}).to_parquet(elsewhere)
+    (run_dir / "workspace" / "layers.json").write_text(json.dumps({"tracts": {
+        "path": str(elsewhere), "format": "parquet", "rows": 1, "fields": ["GEOID", "svi"]}}))
+
+    assert _replay().main([str(run_dir), str(tmp_path / "out")]) == 2
+
+    assert "layers tracts are staged outside" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+# -- file confinement in batch runs ----------------------------------------------------------
+
+
+def _read_probe_code(outside: Path) -> str:
+    return (
+        "import beacon_ws\n"
+        "import pandas as pd\n"
+        "try:\n"
+        f"    open({str(outside)!r}).read()\n"
+        "    outcome = 'read'\n"
+        "except PermissionError:\n"
+        "    outcome = 'refused'\n"
+        "t = pd.DataFrame({'GEOID': ['a', 'b', 'c'], 'svi': [0.9, 0.2, 0.5]})\n"
+        "beacon_ws.save_result(t, 'GEOID', 'svi', 'a score', 'units', geometry_from=None,\n"
+        "    headline='outside file: ' + outcome)\n"
+    )
+
+
+def _one_cell_client(code: str) -> FakeClient:
+    return FakeClient([
+        _used(message(stop_reason="tool_use", content=[
+            tool_use_block("r1", "run_code", {"code": code})]), 1500, 300),
+        _used(message(stop_reason="end_turn", content=[text_block("done")]), 1600, 40),
+    ])
+
+
+def test_a_batch_run_cannot_read_a_file_outside_its_workspace(tmp_path):
+    secret = tmp_path / "another-runs-answer.txt"
+    secret.write_text("not for this run")
+    spec = {"request": REQUEST, "model": "anthropic:claude-test", "replicate": 1,
+            "run_dir": str(tmp_path / "run"), "top_k": 2, "max_steps": 8,
+            "measure_noise_floor": False, "arm": "plain"}
+
+    result = batch.run_one(
+        spec, client_factory=lambda _route: _one_cell_client(_read_probe_code(secret)))
+
+    assert result["status"] == "ok", result
+    answer = json.loads((tmp_path / "run" / "answer.json").read_text())
+    assert answer["headline"] == "outside file: refused"
+
+
+@pytest.mark.skipif(not file_isolation_available(), reason="only the operating system stops a native read")
+def test_a_batch_run_cannot_read_an_outside_file_through_a_native_library_either(tmp_path):
+    outside = tmp_path / "outside.parquet"
+    pd.DataFrame({"x": [1, 2, 3]}).to_parquet(outside)
+    code = _read_probe_code(tmp_path / "unused").replace(
+        f"open({str(tmp_path / 'unused')!r}).read()", f"pd.read_parquet({str(outside)!r})")
+    spec = {"request": REQUEST, "model": "anthropic:claude-test", "replicate": 1,
+            "run_dir": str(tmp_path / "run"), "top_k": 2, "max_steps": 8,
+            "measure_noise_floor": False, "arm": "plain"}
+    code = code.replace("except PermissionError:", "except BaseException:")
+
+    result = batch.run_one(spec, client_factory=lambda _route: _one_cell_client(code))
+
+    assert result["status"] == "ok", result
+    assert json.loads((tmp_path / "run" / "answer.json").read_text())["headline"] == (
+        "outside file: refused")
+
+
+LAYER_CODE = (
+    "import beacon_ws\n"
+    "t = beacon_ws.load('tracts')\n"
+    "w = beacon_ws.choice('weighting', 0.5)\n"
+    "t['score'] = t['svi'] * w + t['eal'] * (1 - w)\n"
+    "beacon_ws.save_result(t, 'GEOID', 'score', 'a blend', 'tracts', geometry_from=None,\n"
+    "    headline='read the staged layer')\n"
+)
+
+
+def test_a_confined_batch_run_still_reads_its_staged_layers_in_the_sweeps_workers(
+    tmp_path, monkeypatch
+):
+    """The sweep's workers read the layers through links into the run's workspace; confined, they
+    must still be able to. Two workers, so the parallel path is the one taken."""
+    monkeypatch.setenv("BEACON_SWEEP_WORKERS", "2")
+    run_dir = tmp_path / "run"
+    Workspace(run_dir / "workspace").stage(
+        "tracts", pd.DataFrame({"GEOID": ["a", "b", "c"], "svi": [0.9, 0.2, 0.5],
+                                "eal": [0.1, 0.8, 0.4]}), role="boundary", source="made up")
+
+    def client():
+        c = _scripted_client()
+        c.messages._responses[2] = _used(message(stop_reason="tool_use", content=[
+            tool_use_block("r1", "run_code", {"code": LAYER_CODE})]), 1500, 300)
+        return c
+
+    spec = {"request": REQUEST, "model": "anthropic:claude-test", "replicate": 1,
+            "run_dir": str(run_dir), "top_k": 2, "max_steps": 12,
+            "measure_noise_floor": False, "arm": "beacon"}
+    result = batch.run_one(spec, client_factory=lambda _route: client())
+
+    assert result["status"] == "ok", result
+    sweep = _table(run_dir / "sweep.csv")
+    assert list(sweep["ok"]) == ["True", "True"], "both configurations ran"
+    manifest = json.loads(next(run_dir.glob("manifest-*.json")).read_text())
+    assert any("executed 2 at a time" in n for n in manifest["notes"]), "in parallel workers"
+
+
+def test_the_sweeps_workers_are_confined_like_the_sandbox_they_stand_in_for(tmp_path):
+    outside = tmp_path / "private.txt"
+    outside.write_text("not for a worker")
+    workspace = Workspace(tmp_path / "ws")
+    workspace.stage("tracts", pd.DataFrame({"GEOID": ["a"], "svi": [0.5]}), role="boundary",
+                    source="made up")
+    code = (
+        "import beacon_ws\n"
+        "print(len(beacon_ws.load('tracts')))\n"
+        "try:\n"
+        f"    open({str(outside)!r}).read()\n"
+        "    print('read')\n"
+        "except PermissionError:\n"
+        "    print('refused')\n"
+    )
+    with ExecutionSandbox(timeout=60, workdir=workspace.directory, confine_files=True) as parent:
+        with _worker_slots(workspace, parent, 2) as slots:
+            assert all(sandbox.confine_files for _w, sandbox in slots)
+            results = [sandbox.run(code) for _w, sandbox in slots]
+
+    for result in results:
+        assert result.ok, result.stderr
+        assert result.stdout.split() == ["1", "refused"]
+
+
+def test_an_unconfined_sandbox_has_workers_that_are_not_confined(tmp_path):
+    workspace = Workspace(tmp_path / "ws")
+    workspace.stage("tracts", pd.DataFrame({"GEOID": ["a"], "svi": [0.5]}), role="boundary",
+                    source="made up")
+    with ExecutionSandbox(timeout=60, workdir=workspace.directory) as parent:
+        with _worker_slots(workspace, parent, 1) as slots:
+            assert not slots[0][1].confine_files
+
+
+# -- the scores of every ranking -------------------------------------------------------------
+
+
+def test_scores_come_with_the_ranking_so_that_ties_can_be_told(tmp_path):
+    tied = ReplayResult(assignment={"w": 0.5}, ok=True, ranking=pd.DataFrame(
+        {"unit": ["b", "a", "c"], "score": [3.0, 3.0, 1.5]}))
+    no_scores = ReplayResult(assignment={"w": 0.2}, ok=True,
+                             ranking=pd.DataFrame({"unit": ["x", "y"]}))
+    failed = ReplayResult(assignment={"w": 0.8}, ok=False, ranking=None)
+
+    rows = sweep_full_rows([tied, no_scores, failed], 2)
+
+    assert [r["ranking"] for r in rows] == ["b|a|c", "x|y", ""]
+    assert [r["scores"] for r in rows] == ["3.0|3.0|1.5", "", ""]
+    write_sweep_full(tmp_path / "f.csv.gz", rows)
+    frame = pd.read_csv(tmp_path / "f.csv.gz", dtype=str, keep_default_na=False)
+    assert list(frame.columns) == ["w", "ok", "ranking", "scores"]
+
+
+def test_a_real_sweeps_scores_line_up_with_its_ranking(evidence_runs):
+    full = _table(evidence_runs.runs["beacon"][2] / "sweep_full.csv.gz")
+
+    for ranking, scores in zip(full["ranking"], full["scores"]):
+        assert len(scores.split("|")) == len(ranking.split("|")) == 3
+        values = [float(v) for v in scores.split("|")]
+        assert values == sorted(values, reverse=True), "in rank order"
 
 
 # -- the plain arm's report and the document -------------------------------------------------
@@ -907,3 +1302,61 @@ def test_the_document_names_the_arms_the_fields_and_the_files():
                    "sweep_full.csv.gz", "replay_full_rankings.py", "evidence_md5", "not beaten"):
         assert needle in text, needle
     assert " ".join(CHECKLIST.split()[:15]) in " ".join(text.split())
+
+
+# -- two keys for one value, and the order the schema shows --------------------------------
+
+
+@pytest.mark.parametrize("order", [("true", "True"), ("True", "true")])
+@pytest.mark.parametrize("targets", [("pct", "pct"), ("pct", "z"), ("pct", None)])
+def test_two_keys_for_one_recorded_value_are_refused_whatever_their_order_or_targets(
+    order, targets
+):
+    tool, manifest = _tool(_ev())
+    mapping = {order[0]: targets[0], order[1]: targets[1], "0.5": "minmax"}
+
+    with pytest.raises(ToolError) as raised:
+        tool.handler({"name": "flag", "taken": True, "alternatives": [0.5], "kind": "technical",
+                      "rationale": "made up", "evidence_family": "common_scale",
+                      "library_alternatives": mapping})
+
+    assert "'True', 'true'" in str(raised.value) and "one recorded value 'true'" in str(raised.value)
+    assert manifest.choices == []
+
+
+@pytest.mark.parametrize("key", ["true", "True"])
+def test_one_key_for_a_value_is_accepted_in_either_spelling(key):
+    tool, manifest = _tool(_ev())
+
+    tool.handler({"name": "flag", "taken": True, "alternatives": [0.5], "kind": "technical",
+                  "rationale": "made up", "evidence_family": "common_scale",
+                  "library_alternatives": {key: "pct", "0.5": None}})
+
+    assert manifest.choices[0].library_alternatives == {"true": "pct", "0.5": None}
+
+
+def test_two_recorded_values_that_are_written_alike_are_refused():
+    tool, manifest = _tool(_ev())
+
+    with pytest.raises(ToolError, match="written the same way"):
+        tool.handler({"name": "flag", "taken": "None", "alternatives": [None], "kind": "technical",
+                      "rationale": "made up", "evidence_family": "common_scale",
+                      "library_alternatives": {"None": "pct", "null": "z"}})
+    assert manifest.choices == []
+
+
+def test_the_schema_lists_alternatives_by_key_whatever_the_file_order():
+    forward, backward = _ev(), _ev()
+    for family in backward["families"].values():
+        family["alternatives"] = dict(reversed(list(family["alternatives"].items())))
+    for family in forward["families"].values():
+        family["alternatives"] = dict(sorted(family["alternatives"].items()))
+
+    a, b = ev_mod.tag_schema(forward), ev_mod.tag_schema(backward)
+
+    assert a == b
+    names = a["library_alternatives"]["description"]
+    assert ("exposure_measure: area (Share of the tract in the flood zone), "
+            "depth (Modelled flood depth), eal (Expected annual loss)") in names
+    assert "minmax (Min-max), pct (Percentile rank), z (Z-score)" in names
+    assert ev_mod.alternative_keys(backward, "exposure_measure") == ["area", "depth", "eal"]

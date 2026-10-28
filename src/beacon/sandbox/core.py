@@ -37,7 +37,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import IO
 
@@ -102,6 +102,7 @@ class ExecutionSandbox:
         allow_network: bool = False,
         workdir: str | Path | None = None,
         confine_files: bool = False,
+        extra_read_roots: Sequence[str | Path] = (),
     ) -> None:
         """Configure a sandbox. Nothing here creates a process or a directory yet.
 
@@ -110,6 +111,10 @@ class ExecutionSandbox:
         operating system enforces this; elsewhere a Python-level guard refuses ``open`` calls
         outside those places, which native libraries reading files on their own do not pass
         through (see :func:`beacon.sandbox.network.file_isolation_available`).
+
+        ``extra_read_roots`` are further directories a confined run may read (never write): the
+        sweep's workers read staged layers through links into the run's own workspace, and the
+        links lead outside the worker's directory.
 
         ``workdir``, when given, names a directory the caller wants to keep using (and is
         responsible for cleaning up); the sandbox creates it if missing but does not
@@ -128,6 +133,7 @@ class ExecutionSandbox:
         self.max_output_bytes = max_output_bytes
         self.allow_network = allow_network
         self.confine_files = confine_files
+        self.extra_read_roots = tuple(str(root) for root in extra_read_roots)
         self._explicit_workdir = Path(workdir) if workdir is not None else None
         self._workdir: Path | None = None
         self._owns_workdir = False
@@ -253,7 +259,9 @@ class ExecutionSandbox:
 
         writes = [str(workdir), str(scratch_dir), str(_MPL_CACHE_DIR)]
         installed = {sys.prefix, sys.base_prefix, sys.exec_prefix, *site.getsitepackages()}
-        reads = sorted({*installed, str(_SRC_DIR), "/dev", "/usr/share/zoneinfo"})
+        reads = sorted(
+            {*installed, str(_SRC_DIR), "/dev", "/usr/share/zoneinfo", *self.extra_read_roots}
+        )
         return reads, writes
 
     def _build_child_env(self, scratch_dir: Path) -> dict[str, str]:

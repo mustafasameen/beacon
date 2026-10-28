@@ -2108,15 +2108,19 @@ def sweep_full_rows(results: list[Any], k: int) -> list[dict[str, Any]]:
     """The rows of ``sweep.csv`` with the whole ranking in place of the top k.
 
     Row for row the same as :func:`sweep_table_rows` (same order, the same choice columns, the same
-    ``ok``, the same ``answer_value`` when there is one), with ``top_k`` replaced by ``ranking``:
-    every unit of the configuration's ranking in rank order, ``|``-joined, and empty for a replay
-    that failed.
+    ``ok``, the same ``answer_value`` when there is one), with ``top_k`` replaced by two columns.
+    ``ranking`` holds every unit of the configuration's ranking in rank order, ``|``-joined, and is
+    empty for a replay that failed. ``scores`` holds the score each of those units got in that
+    configuration, ``|``-joined in the same order, so that units tied on a score can be told from
+    units that are only adjacent; it is empty for a failed replay and for a result with no score
+    column.
     """
     rows = sweep_table_rows(results, k)
     full = []
     for row, result in zip(rows, results):
         row = {key: value for key, value in row.items() if key != "top_k"}
         row["ranking"] = "|".join(result.ranked_units())
+        row["scores"] = "|".join(result.ranked_scores())
         full.append(row)
     return full
 

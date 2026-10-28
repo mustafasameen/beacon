@@ -170,11 +170,18 @@ def rebuild(directory: str | Path) -> Rebuilt:
 
 
 def replay(rebuilt: Rebuilt, *, max_configurations: int | None = None, timeout: int = 300,
-           on_progress: Any = None) -> Sweep:
-    """Execute the recovered analysis over its recorded alternatives again."""
+           on_progress: Any = None, confine_files: bool = False) -> Sweep:
+    """Execute the recovered analysis over its recorded alternatives again.
+
+    ``confine_files`` keeps the replayed code to the rebuilt run's own workspace (read and
+    write) and to the interpreter and beacon's source (read only); see
+    :class:`~beacon.sandbox.ExecutionSandbox`. ``beacon reverify`` leaves it off, as it always was.
+    """
     from beacon.agent.replay import MAX_CONFIGURATIONS
 
-    with ExecutionSandbox(timeout=timeout, workdir=rebuilt.workspace.directory) as sandbox:
+    with ExecutionSandbox(
+        timeout=timeout, workdir=rebuilt.workspace.directory, confine_files=confine_files
+    ) as sandbox:
         return run_sweep(
             sandbox=sandbox,
             workspace=rebuilt.workspace,

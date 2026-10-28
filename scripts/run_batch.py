@@ -10,7 +10,9 @@ return only records dated strictly before it (``docs/as_of.md``). The prompt is 
 date is in ``batch_spec.json``, ``batch_run.json``, the manifest and the transcript's run event.
 A request may also carry an ``"evidence"`` path (absolute, or relative to the requests file): a
 file of held-out evidence about the analyst's judgement calls, checked against its schema when the
-requests are loaded (``docs/evidence_arm.md``). The BEACON arm and ``--arm plain_evidence`` show
+requests are loaded, and bound to the request: the request then needs a ``"county"`` and an
+``"as_of"`` equal to the file's, and a run refuses to start if the file's bytes have changed since
+(``docs/evidence_arm.md``). The BEACON arm and ``--arm plain_evidence`` show
 the rendered evidence to the agent; ``--arm plain`` does not. Each (request, model, replicate)
 runs into ``<out>/<request id>/<model>/rep<n>/`` and writes the same outputs ``beacon run``
 writes. One line per attempt goes to ``<out>/batch_log.jsonl``: the ids, the model, the attempt,
@@ -194,7 +196,7 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
     was stopped (the spend limit, or its batch gone) is ``stopped``, writes no outputs and is not
     delivered, whatever it had saved by then.
     """
-    from beacon.agent.evidence import evidence_md5 as file_md5, load_evidence, render_evidence
+    from beacon.agent.evidence import read_evidence, render_evidence
     from beacon.agent.orchestrate import (
         OutputsIncomplete,
         run_everything,
@@ -282,14 +284,25 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
         if arm == "plain_evidence" and not evidence_source:
             raise ValueError("arm plain_evidence needs an evidence file; this request has none")
         if evidence_source:
-            evidence = load_evidence(evidence_source)
-            evidence_md5 = file_md5(evidence_source)
+            # Read once: the checked content and the hash are of the same bytes. The requests
+            # were checked when they were loaded; a file that has changed since is not the
+            # evidence the batch was started with, and no model call is made for it.
+            evidence, evidence_md5 = read_evidence(evidence_source)
+            expected_md5 = spec.get("evidence_md5") or request.get("evidence_md5")
+            if expected_md5 and evidence_md5 != expected_md5:
+                raise ValueError(
+                    f"the evidence file {evidence_source} has changed since the requests were "
+                    f"loaded (md5 {evidence_md5}, was {expected_md5}); the run was not started"
+                )
             manifest.evidence_path = str(Path(evidence_source).resolve())
             manifest.evidence_md5 = evidence_md5
             # Exactly the words the agent is shown, before it starts: a run that fails still
             # leaves the block it saw.
             (run_dir / EVIDENCE_BLOCK_NAME).write_text(render_evidence(evidence), encoding="utf-8")
-        with ExecutionSandbox(timeout=300, workdir=workdir) as sandbox:
+        # Confined to its own workspace: the code a model wrote may read there, in the Python
+        # installation and in beacon's source, and write only there. A run that could read the
+        # files around it could read other runs' answers, or the evidence's own source.
+        with ExecutionSandbox(timeout=300, workdir=workdir, confine_files=True) as sandbox:
             run = run_everything(
                 prompt=request["prompt"],
                 runtime=runtime,
@@ -573,11 +586,14 @@ def load_requests(path: Path, arm: str = "beacon") -> list[dict[str, str]]:
     """The requests in ``path``, checked. Raises ``ValueError`` naming the first thing wrong.
 
     A request's ``evidence`` is a path, absolute or relative to this file's directory; it is
-    replaced by the absolute path, and the file it names is read and checked against the schema
-    (:func:`beacon.agent.evidence.load_evidence`). With ``arm="plain_evidence"`` every request
-    must have one.
+    replaced by the absolute path, and the file it names is read once and checked against the
+    schema (:func:`beacon.agent.evidence.read_evidence`); the hash of the bytes read goes in the
+    request as ``evidence_md5``, and a run refuses to start if the file no longer has it. A request
+    with evidence needs a ``county`` (a 5-digit FIPS code) and an ``as_of``, and they must be the
+    evidence file's own: it is not evidence about some other county or date. With
+    ``arm="plain_evidence"`` every request must have evidence.
     """
-    from beacon.agent.evidence import EvidenceError, load_evidence
+    from beacon.agent.evidence import EvidenceError, read_evidence
     from beacon.sources.as_of import parse_as_of
 
     requests = json.loads(path.read_text())
@@ -600,30 +616,51 @@ def load_requests(path: Path, arm: str = "beacon") -> list[dict[str, str]]:
                     f"{path}: request {index} has an 'as_of' that is not an ISO date "
                     f"such as 2024-09-20 ({exc})"
                 ) from exc
+        if request.get("county") is not None and not (
+            isinstance(request["county"], str) and re.fullmatch(r"\d{5}", request["county"])
+        ):
+            raise ValueError(
+                f"{path}: request {index} has a 'county' that is not a 5-digit FIPS code: "
+                f"{request['county']!r}"
+            )
         if request.get("evidence") is not None:
             if not isinstance(request["evidence"], str) or not request["evidence"].strip():
                 raise ValueError(
                     f"{path}: request {index} has an 'evidence' that is not a file path: "
                     f"{request['evidence']!r}"
                 )
+            who = f"{path}: request {index} ({request['id']!r})"
+            if request.get("county") is None:
+                raise ValueError(
+                    f"{who} has evidence and needs a 'county' (a 5-digit FIPS code) to check it "
+                    "against"
+                )
+            if request.get("as_of") is None:
+                raise ValueError(
+                    f"{who} has evidence and needs an 'as_of' to check it against"
+                )
             located = Path(request["evidence"]).expanduser()
             if not located.is_absolute():
                 located = path.resolve().parent / located
             located = located.resolve()
             try:
-                evidence = load_evidence(located)
+                evidence, evidence_hash = read_evidence(located)
             except EvidenceError as exc:
                 raise ValueError(
-                    f"{path}: request {index} ({request['id']!r}) has an evidence file that "
-                    f"does not fit the schema: {exc}"
+                    f"{who} has an evidence file that does not fit the schema: {exc}"
                 ) from exc
-            if request.get("as_of") and evidence["as_of"] > request["as_of"].strip():
+            if evidence["county"] != request["county"]:
                 raise ValueError(
-                    f"{path}: request {index} ({request['id']!r}) is as of {request['as_of']} "
-                    f"but its evidence file is as of {evidence['as_of']}, which is later: the "
-                    "evidence would include floods after the request"
+                    f"{who} is for county {request['county']} but its evidence file is for "
+                    f"county {evidence['county']}"
+                )
+            if evidence["as_of"] != request["as_of"].strip():
+                raise ValueError(
+                    f"{who} is as of {request['as_of']} but its evidence file is as of "
+                    f"{evidence['as_of']}; they must be the same date"
                 )
             request["evidence"] = str(located)
+            request["evidence_md5"] = evidence_hash
         elif arm == "plain_evidence":
             raise ValueError(
                 f"{path}: request {index} ({request['id']!r}) has no 'evidence' file, and the "
@@ -732,7 +769,14 @@ def run_batch(
                     "remaining_usd": None if max_usd is None else max_usd - spent,
                     **({"as_of": request["as_of"]} if request.get("as_of") else {}),
                     **(
-                        {"evidence": request["evidence"]}
+                        {
+                            "evidence": request["evidence"],
+                            **(
+                                {"evidence_md5": request["evidence_md5"]}
+                                if request.get("evidence_md5")
+                                else {}
+                            ),
+                        }
                         if request.get("evidence") and arm in EVIDENCE_ARMS
                         else {}
                     ),
