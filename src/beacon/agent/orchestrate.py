@@ -630,6 +630,7 @@ def _review(
         ranking=analyst.ranking,
         unit_word=plural,
         state=state,
+        delivered_ranking=analyst.ranking,
     )
 
     # Computed here rather than in write_outputs so an interface can show the curve without
@@ -1815,8 +1816,9 @@ def _report(run: FullRun) -> str:
         lines += [
             "",
             "Noise floor: **not measured**" + (f" ({reason})" if reason else "")
-            + ". Effects are compared against zero, so none of them is shown to exceed the "
-            "data's own uncertainty.",
+            + ". Effects are not compared with a floor, so none of them is shown to exceed the "
+            "data's own uncertainty: a technical choice that moved the priority set at all is "
+            "put to a person, and one that did not is settled as inert on this data.",
         ]
     # A priority set that holds every unit with a non-zero score, and more, cannot move when
     # a choice reorders the scored units. Observed on a hospital run: 9 exposed of 35, a set
@@ -2181,7 +2183,12 @@ def choice_effects(run: FullRun) -> list[dict[str, Any]]:
     too, because the zeros the decomposition reports for it say nothing was tried.
 
     ``floor`` and ``floor_standard_error`` repeat the run's measured floor on every entry, and are
-    ``null`` when none was measured (routing then compared against zero). ``answered_by`` is
+    ``null`` when none was measured (routing then asks for any technical choice that moved the
+    set and settles one that did not). ``converged`` and ``incomplete_design`` repeat the
+    decomposition's own flags on every entry: a design with failed or missing configurations is
+    not converged. ``replay_equality`` repeats whether the replay at the taken values reproduced
+    the delivered answer (``pass``, ``fail`` or ``not checked``) and ``replay_mismatch`` what
+    differed, ``null`` unless it failed. ``answered_by`` is
     ``human`` for a choice a person settled, the automatic answerer's label (``batch-default``)
     for one it answered, and ``null`` when nobody was asked or nothing recorded who answered.
     """
@@ -2194,6 +2201,14 @@ def choice_effects(run: FullRun) -> list[dict[str, Any]]:
     measured = bool(sensitivity.noise_floor_measured)
     floor = _finite(sensitivity.noise_floor) if measured else None
     floor_se = _finite(sensitivity.noise_floor_se) if measured else None
+    equality = run.verified.replay_equality
+    mismatch = None
+    if equality is not None and equality.failed:
+        mismatch = {
+            "reason": equality.reason,
+            "only_delivered": list(equality.only_delivered),
+            "only_replayed": list(equality.only_replayed),
+        }
 
     entries: list[dict[str, Any]] = []
     for choice in run.manifest.choices:
@@ -2223,6 +2238,10 @@ def choice_effects(run: FullRun) -> list[dict[str, Any]]:
             "floor_standard_error": floor_se,
             "floor_verdict": verdict,
             "route": decision.route if decision is not None else None,
+            "converged": bool(sensitivity.converged),
+            "incomplete_design": sensitivity.incomplete_design,
+            "replay_equality": equality.verdict if equality is not None else "not checked",
+            "replay_mismatch": mismatch,
         })
     return entries
 

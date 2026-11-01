@@ -1242,6 +1242,41 @@ def _recorded_alignments(manifest: Manifest, state: State | None) -> list[str]:
 # --------------------------------------------------------------------------------------
 
 
+def _check_replay_equality(manifest: Manifest) -> list[Check]:
+    """Whether replaying the delivered analysis at its own taken values gave back its answer.
+
+    Read from the manifest, where verification records it. Silent when nothing was recorded: a
+    review of a run that was never compared says nothing rather than passing. A mismatch fails,
+    because every movement the sweep reports is then a statement about a program that does not
+    reproduce the answer it delivered.
+    """
+    record = getattr(manifest, "replay_equality", None)
+    if not record or record.get("verdict") not in ("pass", "fail"):
+        return []
+    failed = record["verdict"] == "fail"
+    detail = ""
+    if failed and (record.get("only_delivered") or record.get("only_replayed")):
+        detail = (
+            f"only delivered: {', '.join(map(str, record.get('only_delivered', [])[:6]))}; "
+            f"only replayed: {', '.join(map(str, record.get('only_replayed', [])[:6]))}"
+        )
+    return [Check(
+        id="compute.replay_equality",
+        dimension="computational_correctness",
+        title="The replay at the taken values reproduces the delivered answer",
+        verdict="fail" if failed else "pass",
+        finding=str(record.get("reason") or ""),
+        evidence=detail,
+        remedy="Replaying the analysis with every choice at its taken value gives the delivered set.",
+        expert_action=(
+            "Do not read the sweep's movements as measurements of the delivered answer: the "
+            "analysis does not reproduce it when run again. Find what differs (randomness, a "
+            "value the code hard-codes, a choice recorded after the final cell)."
+            if failed else ""
+        ),
+    )]
+
+
 def _check_computation(result_meta: dict[str, Any], ranking: Any, top_k: list[str] | None) -> list[Check]:
     checks: list[Check] = []
     columns = _columns_of(ranking)
@@ -1574,7 +1609,8 @@ def _check_uncertainty(manifest: Manifest, sensitivity: Sensitivity | None) -> l
             title="An effect threshold was measured for this run",
             verdict="warning",
             finding=(
-                "No noise floor was measured for this run, so effects are compared against zero. "
+                "No noise floor was measured for this run, so effects are not compared with one: a "
+                "technical choice that moved the priority set is put to a person. "
                 "Nothing has been shown to exceed the data's own uncertainty."
             ),
             evidence="noise_floor=not measured",
@@ -1985,6 +2021,10 @@ def run(
     checks += _guarded(
         "compute.raised", "computational_correctness",
         lambda: _check_computation(meta, ranking, top_k),
+    )
+    checks += _guarded(
+        "compute.replay_equality_raised", "computational_correctness",
+        lambda: _check_replay_equality(manifest),
     )
     checks += _guarded(
         "uncertainty.raised", "uncertainty", lambda: _check_uncertainty(manifest, sensitivity)

@@ -198,6 +198,10 @@ class Manifest:
     #: a run that had none, which is every run outside the evidence comparison.
     evidence_path: str | None = None
     evidence_md5: str | None = None
+    #: Whether replaying the delivered analysis at its own taken values reproduced the delivered
+    #: answer (:class:`beacon.agent.replay.ReplayEquality`, as a dict), set by verification. ``None``
+    #: when it was not checked, which includes every record written before it existed.
+    replay_equality: dict[str, Any] | None = None
 
     # -- recording ---------------------------------------------------------------
 
@@ -253,18 +257,36 @@ class Manifest:
                 # default. Taking only its settlement kept the person's name on the agent's
                 # value. So the person's whole answer stands, and an attempt to change it is
                 # noted rather than applied.
-                if (
-                    existing.settled_by is Settlement.HUMAN
-                    and choice.settled_by is not Settlement.HUMAN
-                ):
+                #
+                # That holds against a second record that is itself labelled as a person's, too.
+                # The first answer a person gave to a choice is final within a run: a later
+                # record by a person is rejected and the rejection is recorded, because
+                # replacing it would leave the record saying a person chose something other than
+                # what they first answered. No path in the code revises an answer (the
+                # ``ask_person`` tool declines to ask a settled choice again, and the post-run
+                # questions only reach choices still routed to a person), so there is no
+                # exception to make here; a revision would need its own explicit path.
+                if existing.settled_by is Settlement.HUMAN:
                     attempted = choice
                     choice = replace(existing, name=choice.name)
-                    if (
+                    differs = (
                         str(attempted.taken) != str(existing.taken)
                         or {str(a) for a in attempted.alternatives}
                         != {str(a) for a in existing.alternatives}
                         or attempted.kind is not existing.kind
-                    ):
+                    )
+                    if attempted.settled_by is Settlement.HUMAN:
+                        self.notes.append(
+                            f"choice: {choice.name!r} was settled by a person as "
+                            f"{existing.taken!r}; a second record by a person "
+                            + (
+                                f"({attempted.taken!r}, {attempted.kind.value}, alternatives "
+                                f"{attempted.alternatives!r}) was rejected"
+                                if differs else "with the same answer was ignored"
+                            )
+                            + ": the first answer is final within a run"
+                        )
+                    elif differs:
                         self.notes.append(
                             f"choice: {choice.name!r} was settled by a person as "
                             f"{existing.taken!r}; recording it as {attempted.taken!r} "
@@ -385,6 +407,7 @@ class Manifest:
                 if self.evidence_path
                 else {}
             ),
+            **({"replay_equality": self.replay_equality} if self.replay_equality else {}),
         }
 
     def write(self, path: str | Path) -> Path:

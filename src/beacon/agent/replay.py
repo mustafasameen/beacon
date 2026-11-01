@@ -642,6 +642,141 @@ def sweep(
         restore_delivered_state(workspace, delivered_state)
 
 
+@dataclass
+class ReplayEquality:
+    """Whether replaying the analysis at its own taken values reproduces the delivered answer.
+
+    This is condition B2 of the decision record: every replayed movement is a statement about the
+    delivered program only if that program, run again with every choice at the value it took,
+    gives back the answer that was delivered. ``verdict`` is ``"pass"``, ``"fail"``, or
+    ``"not checked"`` (the delivered ranking was not supplied, or no replayed configuration holds
+    every choice at its taken value). A fail is recorded with what differed; nothing routes on it,
+    so it has to be read where it is written (the manifest, ``choice_effects.json``, the review).
+    """
+
+    verdict: str
+    k: int | None = None
+    #: Why, in a sentence: what was compared, or why it could not be.
+    reason: str = ""
+    #: Units in the delivered priority set and not in the replayed one, and the reverse.
+    only_delivered: list[str] = field(default_factory=list)
+    only_replayed: list[str] = field(default_factory=list)
+    #: A pass whose two priority sets differ only in which of several units tied on the score at
+    #: the cut were taken. The override check (``orchestrate.redeliver_under``) reads the same
+    #: situation the same way: the rankings are the same, in a different order among equal scores.
+    tie_order_only: bool = False
+
+    @property
+    def passed(self) -> bool:
+        return self.verdict == "pass"
+
+    @property
+    def failed(self) -> bool:
+        return self.verdict == "fail"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "k": self.k,
+            "reason": self.reason,
+            "only_delivered": list(self.only_delivered),
+            "only_replayed": list(self.only_replayed),
+            "tie_order_only": self.tie_order_only,
+        }
+
+
+def _score_signature(frame: Any) -> Any:
+    """Every unit with its score to nine decimals, order ignored.
+
+    The comparison :func:`beacon.agent.orchestrate._ranking_signature` makes for the override
+    check, so two rankings that differ only in the order of units tied on a score, or in the
+    last digits of a float, compare as the same. ``None`` for a frame it cannot read.
+    """
+    try:
+        columns = list(frame.columns)
+        unit = "unit" if "unit" in columns else columns[0]
+        rows = [
+            (str(u), round(float(v), 9) if v == v else None)
+            for u, v in zip(frame[unit], frame["score"])
+        ]
+        return tuple(sorted(rows, key=lambda row: (row[0], repr(row[1]))))
+    except Exception:  # noqa: BLE001 -- an unreadable frame compares as different
+        return None
+
+
+def check_replay_equality(
+    sweep: Sweep, taken: dict[str, Any], delivered: Any, k: int
+) -> ReplayEquality:
+    """Compare the replay at the taken configuration with the answer the run delivered.
+
+    ``taken`` maps a choice name to the value the delivered analysis took; the replayed
+    configuration compared is the one that holds every swept choice at that value. The delivered
+    answer is ``delivered``, the ranking the agent saved. For a set of units the two priority sets
+    (the first ``k`` units of each) must be the same, or the rankings the same up to the order of
+    units tied on a score (see :func:`_score_signature`); for a single number the two numbers
+    must agree to a relative 1e-9. A replay that did not run at the taken configuration is a fail:
+    the delivered program does not reproduce itself.
+    """
+    if delivered is None or len(delivered) == 0:
+        return ReplayEquality("not checked", k, "no delivered ranking was supplied to compare with")
+    position = next(
+        (
+            i for i, (row, result) in enumerate(zip(sweep.design, sweep.results))
+            if all(
+                name not in taken or row[j] == taken[name]
+                for j, name in enumerate(sweep.factor_names)
+            )
+        ),
+        None,
+    )
+    if position is None:
+        return ReplayEquality(
+            "not checked", k, "no replayed configuration holds every choice at its taken value"
+        )
+    result = sweep.results[position]
+    if not result.ok:
+        return ReplayEquality(
+            "fail", k,
+            "the analysis failed when replayed at its own taken values, so the replay cannot "
+            f"reproduce the delivered answer: {result.stderr.strip()[-300:] or 'no output'}",
+        )
+
+    if result.value is not None:
+        try:
+            wanted = float(delivered["score"].iloc[0])
+        except Exception:  # noqa: BLE001
+            return ReplayEquality("not checked", k, "the delivered number could not be read")
+        if abs(result.value - wanted) <= 1e-9 * max(1.0, abs(result.value), abs(wanted)):
+            return ReplayEquality("pass", k, "the replayed number equals the delivered number")
+        return ReplayEquality(
+            "fail", k,
+            f"the replay at the taken values gives {result.value!r} and the delivered number is "
+            f"{wanted!r}",
+        )
+
+    delivered_top = ReplayResult(assignment={}, ranking=delivered, ok=True).top_k(k)
+    replayed_top = result.top_k(k)
+    if set(delivered_top) == set(replayed_top):
+        return ReplayEquality("pass", k, f"the same {len(set(delivered_top))} units in both")
+    signature = _score_signature(delivered)
+    if signature is not None and signature == _score_signature(result.ranking):
+        return ReplayEquality(
+            "pass", k,
+            "the two rankings are the same apart from the order of units tied on a score at the "
+            "cut",
+            tie_order_only=True,
+        )
+    only_delivered = sorted(set(delivered_top) - set(replayed_top))
+    only_replayed = sorted(set(replayed_top) - set(delivered_top))
+    return ReplayEquality(
+        "fail", k,
+        f"the replay at the taken values selects a different priority set than the one "
+        f"delivered: {len(only_delivered)} unit(s) only in the delivered set, "
+        f"{len(only_replayed)} only in the replayed one",
+        only_delivered=only_delivered, only_replayed=only_replayed,
+    )
+
+
 def choices_from(manifest: Manifest, *, stage: str | None = None) -> list[Choice]:
     """The recorded choices a sweep should vary, optionally limited to one stage."""
     return [c for c in manifest.choices if stage is None or c.stage == stage]

@@ -77,7 +77,7 @@ def route_choice(choice: Choice, sensitivity: Sensitivity) -> Decision:
             ),
         )
 
-    # Technically contested. Magnitude decides, against the measured floor.
+    # Technically contested. Magnitude decides, against the measured floor -- when there is one.
     if effect is None:
         return Decision(
             choice=choice.name,
@@ -85,6 +85,34 @@ def route_choice(choice: Choice, sensitivity: Sensitivity) -> Decision:
             basis=(
                 "technically contested and its effect was never measured, so the run cannot "
                 "show that varying it is harmless"
+            ),
+        )
+
+    if not sensitivity.noise_floor_measured:
+        # No floor was measured, so ``floor`` is a placeholder zero and not a threshold the data
+        # set. Comparing against it called every movement "above the measured floor" and spanned
+        # it, which says a floor was measured. Without one, magnitude cannot decide: a choice
+        # that did not move the priority set at all is inert on this data, whatever the floor
+        # would have been, and one that moved it is asked, because nothing shows the movement
+        # is distinguishable from the data's own uncertainty.
+        if effect == 0:
+            return Decision(
+                choice=choice.name,
+                route="settle",
+                basis=(
+                    "inert on this data, no floor measured: every pair of replayed "
+                    "configurations that differs in this choice alone selects the same units "
+                    "(movement exactly 0), so there is nothing to compare with a floor. This "
+                    "says nothing about data where it does move the answer"
+                ),
+            )
+        return Decision(
+            choice=choice.name,
+            route="ask",
+            basis=(
+                f"no floor measured: varying it moved the priority set by {effect:.3f}, and "
+                "with no noise floor for this run that cannot be told apart from the input "
+                "data's own uncertainty, so it is put to a person rather than settled or spanned"
             ),
         )
 

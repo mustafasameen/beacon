@@ -534,7 +534,7 @@ def cmd_reverify(args: argparse.Namespace) -> int:
     ran = sum(1 for r in swept.results if r.ok)
     print(f"\nreplayed   {ran} of {len(swept.results)} configuration(s) ran")
 
-    # Without the floor every effect is compared against zero, which routes noise as signal. The
+    # Without the floor no effect can be compared with the data's noise, so movers are asked. The
     # floor is this run's own: its delivered analysis replayed on resampled copies of the layer it
     # staged, measured the same way the run itself measures it.
     floor, floor_se = None, 0.0
@@ -598,7 +598,7 @@ def cmd_reverify(args: argparse.Namespace) -> int:
         for effect in above:
             print(f"  {effect.movement:.3f}  {effect.choice}")
     else:
-        print("\nfloor      not measured, so every choice is routed against zero")
+        print("\nfloor      not measured, so a technical choice that moved the set is asked")
     print(f"routing    {len(verified.decisions)} decision(s)")
     if verified.findings:
         print(f"findings   {len(verified.findings)}")
@@ -934,8 +934,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-floor", action="store_true",
         help=(
             "skip measuring the noise floor. Faster, and the effects are still comparable to "
-            "the original, but every choice is then routed against zero rather than against "
-            "the data's own noise, so the routing is not"
+            "the original, but with no floor a technical choice that moved the set is asked "
+            "rather than compared with the data's own noise, so the routing is not"
         ),
     )
     p_reverify.add_argument(

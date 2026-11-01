@@ -661,8 +661,9 @@ def _check_design_completeness(sensitivity: Sensitivity) -> list[Finding]:
             severity="warning",
             stage=STAGE,
             message=(
-                "variance decomposition ran on an incomplete design, so the effect sizes are "
-                f"unbalanced estimates rather than exact: {sensitivity.design_gap}"
+                "variance decomposition ran on an incomplete design, so it is not marked converged "
+                f"and the effect sizes are unbalanced estimates rather than exact: "
+                f"{sensitivity.design_gap}"
             ),
             remedy=(
                 "read the failed configurations: each is an alternative the analysis could not "
@@ -683,6 +684,12 @@ def _check_convergence(sensitivity: Sensitivity) -> list[Finding]:
     downstream should be allowed to read them as one.
     """
     if sensitivity.converged:
+        return []
+    if not sensitivity.complete_design:
+        # Not marked converged because configurations failed. That is reported by
+        # :func:`_check_design_completeness` as a warning, with a remedy that fits; "increase
+        # the sample size" would send someone looking for draws in a decomposition that
+        # enumerates the whole product.
         return []
     return [
         Finding(

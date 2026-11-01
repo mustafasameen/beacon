@@ -196,14 +196,49 @@ def test_with_no_standard_error_the_floor_is_the_old_threshold():
     assert sensitivity.floor_verdict(0.30) == "below"
 
 
-def test_with_no_floor_measured_routing_compares_against_zero_and_the_verdict_says_so():
-    """No floor was measured: a moving technical choice is spanned, and a report says there was
-    no floor rather than calling the movement above one."""
+def test_with_no_floor_measured_a_technical_choice_that_moved_the_set_is_asked():
+    """No floor was measured, so there is nothing for a movement to be compared with.
+
+    The placeholder zero used to be compared against as if it were a measured floor: any movement
+    "exceeded the measured noise floor 0.000" and was spanned, a sentence about a measurement that
+    was never taken. A choice that moved the priority set at all is now put to a person, with the
+    basis saying no floor was measured, and the verdict a report reads still says "no floor".
+    """
     sensitivity = Sensitivity(
         noise_floor=0.0, effects=[], converged=True, noise_floor_measured=False
     )
 
-    assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.2), sensitivity).route == "span"
-    assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.0), sensitivity).route == "settle"
+    moved = route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.2), sensitivity)
+
+    assert moved.route == "ask"
+    assert "no floor measured" in moved.basis
+    assert "measured noise floor" not in moved.basis
     assert [sensitivity.floor_verdict(m) for m in (0.0, 0.2, None)] == [
         "no floor", "no floor", "not measured"]
+
+
+def test_with_no_floor_measured_a_technical_choice_that_moved_nothing_is_settled_as_inert():
+    """Exactly zero movement needs no floor: nothing moved, so nothing can be below noise.
+
+    The basis says what was established (inert on this data) and that no floor was measured, not
+    that a measured floor was not exceeded.
+    """
+    sensitivity = Sensitivity(
+        noise_floor=0.0, effects=[], converged=True, noise_floor_measured=False
+    )
+
+    inert = route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.0), sensitivity)
+    tiny = route_choice(_choice(ChoiceKind.TECHNICAL, movement=1e-12), sensitivity)
+
+    assert inert.route == "settle"
+    assert "inert on this data, no floor measured" in inert.basis
+    assert tiny.route == "ask"      # "exactly 0" means exactly: a sliver of movement is movement
+
+
+def test_a_measured_floor_of_zero_still_settles_by_the_floor():
+    """The new rule is for an unmeasured floor only. A floor that was measured and came out zero
+    is a threshold, and routes as before (equal to it settles, above it spans)."""
+    sensitivity = Sensitivity(noise_floor=0.0, effects=[], converged=True)
+
+    assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.0), sensitivity).route == "settle"
+    assert route_choice(_choice(ChoiceKind.TECHNICAL, movement=0.2), sensitivity).route == "span"

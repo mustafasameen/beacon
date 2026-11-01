@@ -738,3 +738,268 @@ def test_the_sensitivity_record_says_whether_its_floor_was_measured():
     assert measured.sensitivity.noise_floor_measured is True
     assert "no floor" in summarise(unmeasured)
     assert "no floor" not in summarise(measured)
+
+
+# --------------------------------------------------------------------------------------
+# A value question is dropped only when the choice moves nothing over the whole replayed set
+# --------------------------------------------------------------------------------------
+
+_FACTORIAL = [("i0", "j0"), ("i0", "j1"), ("i1", "j0"), ("i1", "j1")]
+
+
+def _two_choices(i_kind=ChoiceKind.VALUE, j_kind=ChoiceKind.TECHNICAL):
+    return _manifest(_choice("i", "i0", ["i1"], kind=i_kind), _choice("j", "j0", ["j1"], kind=j_kind))
+
+
+def test_a_value_choice_that_matters_only_together_with_another_is_still_asked():
+    """The referee's counterexample to dropping a question on the delivered configuration's slice.
+
+    ``i`` changes the selected set only when ``j`` is at its other value, and the agent's ``j`` is
+    ``j0``. The slice that holds ``j`` at ``j0`` shows ``i`` changing nothing, which used to settle
+    it; across the four configurations ``i`` moves the set, so it is a question for a person.
+    """
+    sweep = _sweep(
+        ["i", "j"], _FACTORIAL, [["a", "b"], ["a", "b"], ["a", "b"], ["a", "c"]]
+    )
+    sliced, _ = one_at_a_time_slice(sweep, "i", k=2)
+    assert len({tuple(units) for units in sliced.values()}) == 1   # the slice cannot see it
+
+    run = verify(sweep=sweep, manifest=_two_choices(), k=2, noise_floor=0.05)
+
+    routed = {d.choice: d for d in run.decisions}
+    effect = {e.choice: e for e in run.sensitivity.effects}["i"]
+    assert effect.movement > 0
+    assert routed["i"].route == "ask"
+    assert "across the replayed configurations" in routed["i"].basis
+    assert "still asked" in routed["i"].basis
+    assert "i" in run.consequences   # the panel is still built, from the slice a person is shown
+
+
+def test_a_value_choice_inert_in_every_pair_is_still_settled_when_others_move():
+    """Check the checker: movement exactly zero over the whole set still drops the question,
+    even though another choice in the same sweep moves the answer."""
+    sweep = _sweep(
+        ["i", "j"], _FACTORIAL, [["a", "b"], ["a", "c"], ["a", "b"], ["a", "c"]]
+    )
+
+    run = verify(sweep=sweep, manifest=_two_choices(), k=2, noise_floor=0.05)
+
+    routed = {d.choice: d for d in run.decisions}
+    assert {e.choice: e for e in run.sensitivity.effects}["i"].movement == 0
+    assert routed["i"].route == "settle"
+    assert "changes nothing" in routed["i"].basis
+    assert "movement exactly 0" in routed["i"].basis
+    assert "all 4 replayed configurations" in routed["i"].basis
+    assert routed["j"].route == "span"
+    assert "i" not in run.consequences
+
+
+def test_a_value_choice_that_moves_a_quantity_is_asked_not_settled_by_a_constant_unit_set():
+    """A quantity's priority set is always the one unit "(the answer)", so the slice always looked
+    identical and a value choice that tripled the number was settled as changing nothing."""
+    choice = _choice("threshold", 0.5, [0.2, 0.8], kind=ChoiceKind.VALUE)
+    sweep = _number_sweep(["threshold"], [[0.5], [0.2], [0.8]], [25.0, 40.0, 10.0])
+
+    run = verify(sweep=sweep, manifest=_manifest(choice), k=1, ranking=_ranking([25]))
+
+    assert {d.choice: d for d in run.decisions}["threshold"].route == "ask"
+
+
+# --------------------------------------------------------------------------------------
+# A decomposition over a design with failed configurations is not converged
+# --------------------------------------------------------------------------------------
+
+
+def test_a_failed_configuration_leaves_the_decomposition_unconverged_and_flagged():
+    sweep = _sweep(
+        ["a", "b"], [("a0", "b0"), ("a0", "b1"), ("a1", "b0"), ("a1", "b1")],
+        [["u1"], ["u2"], ["u3"], []], ok=[True, True, True, False],
+    )
+    manifest = _manifest(_choice("a", "a0", ["a1"]), _choice("b", "b0", ["b1"]))
+
+    run = verify(sweep=sweep, manifest=manifest, k=1, noise_floor=0.1)
+
+    assert run.sensitivity.converged is False
+    assert run.sensitivity.complete_design is False
+    assert run.sensitivity.incomplete_design is True
+    assert "3 of 4 configurations present" in run.sensitivity.design_gap
+    assert any("not marked converged" in n for n in manifest.notes)
+    assert "NOT marked converged" in summarise(run)
+
+
+def test_losing_every_configuration_of_one_level_is_also_an_incomplete_design():
+    """The cells that ran are a complete product of the levels that remain, so the product check
+    sees nothing missing; but a level was lost, and the product enumerated was not the one run."""
+    sweep = _sweep(
+        ["a"], [("a0",), ("a1",), ("a2",)], [["u1"], ["u2"], []], ok=[True, True, False]
+    )
+
+    run = verify(sweep=sweep, manifest=_manifest(_choice("a", "a0", ["a1", "a2"])), k=1,
+                 noise_floor=0.1)
+
+    assert run.sensitivity.converged is False and run.sensitivity.incomplete_design
+    assert "a = 'a2'" in run.sensitivity.design_gap
+
+
+def test_a_complete_design_is_still_converged():
+    sweep = _sweep(["a"], [("a0",), ("a1",)], [["u1"], ["u2"]])
+
+    run = verify(sweep=sweep, manifest=_manifest(_choice("a", "a0", ["a1"])), k=1,
+                 noise_floor=0.1)
+
+    assert run.sensitivity.converged is True
+    assert run.sensitivity.incomplete_design is False
+    assert run.sensitivity.design_gap == ""
+
+
+def test_an_incomplete_design_is_a_warning_in_the_findings_not_a_block():
+    """Not converged for want of configurations is not a reason to block the run, and the
+    sample-size remedy the convergence check gives does not apply to an enumerated product."""
+    sweep = _sweep(
+        ["a"], [("a0",), ("a1",), ("a2",)], [["u1"], ["u2"], []], ok=[True, True, False]
+    )
+
+    run = verify(sweep=sweep, manifest=_manifest(_choice("a", "a0", ["a1", "a2"])), k=1,
+                 noise_floor=0.1)
+
+    assert not [f for f in run.findings if f.code == "not_converged"]
+    quality = [f for f in run.findings if "decomposition_quality" in str(f.code)]
+    assert quality and all(f.severity == "warning" for f in quality)
+
+
+# --------------------------------------------------------------------------------------
+# With no measured floor a technical choice settles only if it moved nothing at all
+# --------------------------------------------------------------------------------------
+
+
+def test_with_no_floor_a_technical_choice_that_moved_the_set_is_asked():
+    sweep = _sweep(["w"], [(1,), (2,)], [["a", "b"], ["a", "c"]])
+    manifest = _manifest(_choice("w", 1, [2], kind=ChoiceKind.TECHNICAL))
+
+    run = verify(sweep=sweep, manifest=manifest, k=2)
+
+    routed = run.decisions[0]
+    assert run.floor_measured is False
+    assert routed.route == "ask"
+    assert "no floor measured" in routed.basis
+
+
+def test_with_no_floor_a_technical_choice_that_moved_nothing_settles_as_inert():
+    sweep = _sweep(["w"], [(1,), (2,)], [["a", "b"], ["a", "b"]])
+    manifest = _manifest(_choice("w", 1, [2], kind=ChoiceKind.TECHNICAL))
+
+    run = verify(sweep=sweep, manifest=manifest, k=2)
+
+    routed = run.decisions[0]
+    assert routed.route == "settle"
+    assert "inert on this data, no floor measured" in routed.basis
+
+
+def test_with_a_measured_floor_a_technical_choice_that_moved_the_set_is_still_spanned():
+    sweep = _sweep(["w"], [(1,), (2,)], [["a", "b"], ["a", "c"]])
+    manifest = _manifest(_choice("w", 1, [2], kind=ChoiceKind.TECHNICAL))
+
+    run = verify(sweep=sweep, manifest=manifest, k=2, noise_floor=0.05)
+
+    assert run.decisions[0].route == "span"
+
+
+# --------------------------------------------------------------------------------------
+# Replay equality (B2): the replay at the taken values must reproduce the delivered answer
+# --------------------------------------------------------------------------------------
+
+
+def _delivered(units, scores=None):
+    import pandas as pd
+
+    return pd.DataFrame({"unit": list(units),
+                         "score": list(scores) if scores is not None
+                         else list(range(len(units), 0, -1))})
+
+
+def _equality_sweep():
+    # taken configuration first (w = 1), as the replay builds it
+    return _sweep_with(["w"], [[1], [2]], [["a", "b"], ["a", "c"]])
+
+
+def _equality_manifest():
+    return _manifest(_choice("w", 1, [2], kind=ChoiceKind.TECHNICAL))
+
+
+def test_a_replay_that_reproduces_the_delivered_set_passes_and_is_recorded():
+    manifest = _equality_manifest()
+
+    run = verify(sweep=_equality_sweep(), manifest=manifest, k=2, noise_floor=0.1,
+                 delivered_ranking=_delivered(["b", "a", "c"]))   # same set, other order
+
+    assert run.replay_equality.verdict == "pass"
+    assert manifest.replay_equality["verdict"] == "pass"
+    assert not any("replay equality" in n for n in manifest.notes)
+
+
+def test_a_replay_that_differs_from_the_delivered_set_fails_loudly_with_the_mismatch():
+    manifest = _equality_manifest()
+
+    run = verify(sweep=_equality_sweep(), manifest=manifest, k=2, noise_floor=0.1,
+                 delivered_ranking=_delivered(["a", "z", "b"]))
+
+    equality = run.replay_equality
+    assert equality.verdict == "fail"
+    assert equality.only_delivered == ["z"] and equality.only_replayed == ["b"]
+    assert manifest.replay_equality["only_delivered"] == ["z"]
+    assert any(n.startswith("replay equality: FAILED") for n in manifest.notes)
+    assert "REPLAY EQUALITY FAILED" in summarise(run)
+    failed = [f for f in run.findings if f.code == "compute.replay_equality"]
+    assert failed and failed[0].severity == "blocking"
+
+
+def test_units_tied_at_the_cut_taken_in_another_order_are_the_same_answer():
+    """Handled as the override check handles them: the rankings are the same apart from the
+    order of units with equal scores, so the two sets are not a mismatch."""
+    import pandas as pd
+
+    replayed = ReplayResult(
+        assignment={"w": 1}, ok=True,
+        ranking=pd.DataFrame({"unit": ["a", "c", "b"], "score": [3.0, 2.0, 2.0]}),
+    )
+    sweep = Sweep(factor_names=["w"], design=[[1]], results=[replayed])
+
+    run = verify(sweep=sweep, manifest=_equality_manifest(), k=2, noise_floor=0.1,
+                 delivered_ranking=_delivered(["a", "b", "c"], [3.0, 2.0, 2.0 + 1e-12]))
+
+    assert run.replay_equality.verdict == "pass"
+    assert run.replay_equality.tie_order_only is True
+
+
+def test_a_replay_that_failed_at_the_taken_values_fails_the_check():
+    sweep = _sweep_with(["w"], [[1], [2]], [["a", "b"], ["a", "c"]])
+    sweep.results[0] = ReplayResult(assignment={"w": 1}, ranking=None, ok=False,
+                                    stderr="KeyError: 'svi'")
+
+    run = verify(sweep=sweep, manifest=_equality_manifest(), k=2, noise_floor=0.1,
+                 delivered_ranking=_delivered(["a", "b"]))
+
+    assert run.replay_equality.verdict == "fail"
+    assert "KeyError" in run.replay_equality.reason
+
+
+def test_a_quantity_is_compared_by_its_value_not_by_its_one_unit():
+    sweep = _number_sweep(["w"], [[1], [2]], [25.0, 40.0])
+    manifest = _manifest(_choice("w", 1, [2], kind=ChoiceKind.TECHNICAL))
+
+    same = verify(sweep=sweep, manifest=manifest, k=1, delivered_ranking=_delivered(
+        ["(the answer)"], [25.0]))
+    other = verify(sweep=sweep, manifest=_manifest(_choice("w", 1, [2])), k=1,
+                   delivered_ranking=_delivered(["(the answer)"], [26.0]))
+
+    assert same.replay_equality.verdict == "pass"
+    assert other.replay_equality.verdict == "fail"
+
+
+def test_without_a_delivered_ranking_the_check_says_it_was_not_made():
+    manifest = _equality_manifest()
+
+    run = verify(sweep=_equality_sweep(), manifest=manifest, k=2, noise_floor=0.1)
+
+    assert run.replay_equality.verdict == "not checked"
+    assert manifest.replay_equality is None

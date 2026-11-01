@@ -195,6 +195,24 @@ def test_an_incomplete_design_is_a_warning_and_not_a_block():
     assert critic._check_design_completeness(Sensitivity(noise_floor=0.1)) == []
 
 
+def test_an_incomplete_design_that_is_not_converged_warns_and_does_not_block_on_convergence():
+    """The replay path now marks an incomplete design unconverged. The convergence check says
+    "increase the sample size", which is wrong for an enumerated product, so it leaves that case
+    to the completeness warning; non-convergence from any other cause still blocks."""
+    from beacon.check import critic
+    from beacon.contracts import Sensitivity
+
+    gappy = Sensitivity(noise_floor=0.1, converged=False, complete_design=False,
+                        design_gap="3 of 4 configurations present -- factor 0 (1/2)")
+    stalled = Sensitivity(noise_floor=0.1, converged=False, complete_design=True)
+
+    assert gappy.incomplete_design is True and stalled.incomplete_design is False
+    assert critic._check_convergence(gappy) == []
+    (warning,) = critic._check_design_completeness(gappy)
+    assert warning.severity == "warning" and "not marked converged" in warning.message
+    assert [f.code for f in critic._check_convergence(stalled)] == ["not_converged"]
+
+
 def test_movement_is_measured_in_the_floors_units_not_as_a_variance_share():
     """A Sobol index is a share of this sweep's variance; the floor is a distance.
 

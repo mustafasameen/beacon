@@ -273,3 +273,92 @@ def test_a_person_settling_a_choice_does_not_inherit_an_automatic_label():
 
     only = manifest.choices[0]
     assert only.settled_by is Settlement.HUMAN and only.answered_by == ""
+
+
+# -- a person's first answer is final within a run -----------------------------------------------
+
+
+def _answered(name, taken, alternatives, *, question="", stage="analyst"):
+    return Choice(
+        stage=stage, name=name, taken=taken, alternatives=list(alternatives),
+        kind=ChoiceKind.VALUE, settled_by=Settlement.HUMAN, rationale="a person chose",
+        question=question,
+    )
+
+
+def test_a_second_record_by_a_person_cannot_replace_the_first_answer():
+    """Protected against a later non-human record already; a second human-labelled one replaced it.
+
+    The record then said a person chose the second value, though what the person chose first was
+    the answer the analysis was given. The first answer is final and the attempt is recorded.
+    """
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(_answered("risk_metric", "ERQK_EALT", ["ERQK_EALB"], question="Which?"))
+
+    stored = manifest.record_choice(_answered("risk_metric", "ERQK_EALB", ["ERQK_EALT"]))
+
+    only = manifest.choices[0]
+    assert len(manifest.choices) == 1
+    assert (only.taken, only.alternatives, only.question) == ("ERQK_EALT", ["ERQK_EALB"], "Which?")
+    assert only.settled_by is Settlement.HUMAN
+    assert stored.taken == "ERQK_EALT", "the caller is handed the answer that stands"
+    rejection = [n for n in manifest.notes if "second record by a person" in n]
+    assert len(rejection) == 1
+    assert "'ERQK_EALT'" in rejection[0] and "'ERQK_EALB'" in rejection[0]
+    assert "rejected" in rejection[0] and "final within a run" in rejection[0]
+
+
+def test_a_second_person_record_under_the_name_the_code_binds_keeps_the_first_answer_and_that_name():
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(_answered("asked_which_measure", "A", ["B"], question="Which measure?"))
+
+    manifest.record_choice(_answered("risk_metric", "A", ["B"]))
+
+    (only,) = manifest.choices
+    assert only.name == "risk_metric" and only.taken == "A"
+    assert only.question == "Which measure?", "the words the person saw are not overwritten"
+    assert any("second record by a person" in n for n in manifest.notes)
+
+
+def test_a_second_person_record_with_the_same_answer_is_ignored_and_noted():
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(_answered("w", "a", ["b"]))
+    manifest.record_choice(_answered("w", "a", ["b"]))
+
+    assert len(manifest.choices) == 1
+    assert any("same answer was ignored" in n for n in manifest.notes)
+
+
+def test_a_person_answering_over_a_default_is_still_accepted():
+    """Check the checker: the first answer a person gives lands, over the agent's own default."""
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(Choice(
+        stage="analyst", name="w", taken="a", alternatives=["b"], kind=ChoiceKind.VALUE,
+        settled_by=Settlement.DEFAULT, rationale="my own pick"))
+
+    manifest.record_choice(_answered("w", "b", ["a"]))
+
+    (only,) = manifest.choices
+    assert (only.taken, only.settled_by) == ("b", Settlement.HUMAN)
+    assert not [n for n in manifest.notes if "second record" in n]
+
+
+def test_a_later_non_human_record_still_leaves_the_person_answer_with_its_note():
+    manifest = Manifest(run_id="t", prompt="rank hospitals")
+    manifest.record_choice(_answered("w", "a", ["b"]))
+    manifest.record_choice(Choice(
+        stage="analyst", name="w", taken="b", alternatives=["a"], kind=ChoiceKind.VALUE,
+        settled_by=Settlement.DEFAULT, rationale="my own pick"))
+
+    assert manifest.choices[0].taken == "a" and manifest.choices[0].settled_by is Settlement.HUMAN
+    assert any("was not applied, and the person's answer stands" in n for n in manifest.notes)
+
+
+def test_the_replay_equality_record_is_written_only_when_there_is_one(tmp_path):
+    manifest = Manifest(run_id="t", prompt="p")
+    assert "replay_equality" not in manifest.to_dict()
+
+    manifest.replay_equality = {"verdict": "fail", "reason": "differs"}
+
+    assert json.loads(manifest.write(tmp_path / "m.json").read_text())["replay_equality"][
+        "verdict"] == "fail"

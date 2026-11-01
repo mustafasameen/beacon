@@ -23,7 +23,8 @@ from tests.test_run_everything import QUANTITY, RANKING, _run
 
 ENTRY_KEYS = [
     "name", "kind", "settled_by", "answered_by", "movement", "first_order", "total", "floor",
-    "floor_standard_error", "floor_verdict", "route",
+    "floor_standard_error", "floor_verdict", "route", "converged", "incomplete_design",
+    "replay_equality", "replay_mismatch",
 ]
 
 
@@ -114,6 +115,8 @@ def test_a_technical_choice_above_the_floor_is_spanned_and_says_so():
         "name": "join", "kind": "technical", "settled_by": "measurement", "answered_by": None,
         "movement": 0.30, "first_order": 0.40, "total": 0.55, "floor": 0.10,
         "floor_standard_error": 0.01, "floor_verdict": "above", "route": "span",
+        "converged": True, "incomplete_design": False, "replay_equality": "not checked",
+        "replay_mismatch": None,
     }
 
 
@@ -177,8 +180,8 @@ def test_a_run_with_no_measured_floor_writes_no_floor_and_says_so():
     for name in ("join", "buffer", "edge"):
         assert entries[name]["floor"] is None and entries[name]["floor_standard_error"] is None
         assert entries[name]["floor_verdict"] == "no floor"
-    # The gate compared with zero, so its routes are still the ones it decided.
-    assert entries["join"]["route"] == "span"
+    # With no floor the gate asks about a technical choice that moved the set, and says why.
+    assert entries["join"]["route"] == "ask"
 
 
 # -- no movement ------------------------------------------------------------------------------
@@ -260,6 +263,8 @@ def test_write_outputs_writes_the_file_with_the_runs_own_decisions(tmp_path):
     assert written["choice_effects"] == path
     assert [e["name"] for e in entries] == [c.name for c in run.manifest.choices]
     assert all(list(e) == ENTRY_KEYS for e in entries)
+    # An ordinary run compares its replay at the taken values with what it delivered.
+    assert all(e["replay_equality"] == "pass" and e["replay_mismatch"] is None for e in entries)
     decided = {d.choice: d.route for d in run.verified.decisions}
     assert {e["name"]: e["route"] for e in entries} == decided
     weighting = entries[0]
@@ -309,3 +314,60 @@ def test_a_failure_to_build_the_entries_is_noted_and_loses_nothing(tmp_path, mon
     assert "ValueError: made up" in failed.value.failures[0]["traceback"]
     assert any(n.startswith("outputs: choice_effects could not be written")
                for n in run.manifest.notes)
+
+
+# -- the decomposition and the replay check ---------------------------------------------------
+
+
+def test_an_incomplete_design_is_not_converged_and_the_entries_say_so():
+    sensitivity = _sensitivity(complete_design=False, design_gap="3 of 4 configurations present")
+    sensitivity.converged = False
+
+    entries = choice_effects(_run_of(sensitivity))
+
+    assert all(e["converged"] is False and e["incomplete_design"] is True for e in entries)
+
+
+def test_a_failed_replay_equality_is_on_every_entry_with_what_differed():
+    from beacon.agent.replay import ReplayEquality
+
+    run = _run_of(_sensitivity())
+    run.verified.replay_equality = ReplayEquality(
+        "fail", 3, "the replay at the taken values selects a different priority set",
+        only_delivered=["t1"], only_replayed=["t9"],
+    )
+
+    entries = choice_effects(run)
+
+    assert all(e["replay_equality"] == "fail" for e in entries)
+    assert all(e["replay_mismatch"]["only_delivered"] == ["t1"] for e in entries)
+    assert all(e["replay_mismatch"]["only_replayed"] == ["t9"] for e in entries)
+
+
+def test_a_run_whose_replay_differs_from_what_it_delivered_says_so_in_every_record(tmp_path):
+    """End to end: the delivered ranking is altered after the agent loop, so the replay of the
+    same code at the taken values cannot reproduce it. The mismatch is on the manifest, in the
+    notes, in choice_effects.json and as a failed check in the review."""
+    run = _run(tmp_path, RANKING)
+    assert run.verified.replay_equality.passed
+    # Re-verify against a delivered ranking that is not what the code computes.
+    from beacon.agent.verify import verify
+
+    altered = run.analyst.ranking.copy()
+    altered["unit"] = ["not-" + str(u) for u in altered["unit"]]
+    run.verified = verify(
+        sweep=run.sweep, manifest=run.manifest, k=run.verified.k, delivered_ranking=altered,
+        analysis_code=run.analysis_code,
+    )
+    write_outputs(run, tmp_path / "out", model="a-model")
+
+    entries = json.loads((tmp_path / "out" / "choice_effects.json").read_text())
+    manifest = json.loads(next((tmp_path / "out").glob("manifest-*.json")).read_text())
+    review = json.loads((tmp_path / "out" / "review.json").read_text())
+
+    assert all(e["replay_equality"] == "fail" for e in entries)
+    assert all(e["replay_mismatch"]["only_delivered"] for e in entries)
+    assert manifest["replay_equality"]["verdict"] == "fail"
+    assert any(n.startswith("replay equality: FAILED") for n in manifest["notes"])
+    checks = {c["id"]: c for c in review["checks"]}
+    assert checks["compute.replay_equality"]["verdict"] == "fail"

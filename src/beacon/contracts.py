@@ -229,20 +229,32 @@ class Sensitivity:
     #: The floor's Monte Carlo standard error. A movement within two of them of the floor cannot be
     #: told apart from it; zero when the floor was not measured by resampling.
     noise_floor_se: float = 0.0
-    #: False when no floor was measured for this run, and ``noise_floor`` is only the zero that
-    #: movements are compared against. Routing still uses that zero; reports say "no floor" rather
-    #: than "above" a floor nobody measured.
+    #: False when no floor was measured for this run, and ``noise_floor`` is only a placeholder
+    #: zero. Routing does not compare a movement with it (see :func:`beacon.check.gate.route_choice`):
+    #: a technical choice that did not move the priority set settles as inert on this data, and
+    #: one that did is asked. Reports say "no floor" rather than "above" a floor nobody measured.
     noise_floor_measured: bool = True
-    #: Whether the variance decomposition converged well enough to be reported.
+    #: Whether the variance decomposition converged well enough to be reported. The replay path
+    #: sets it only when every configuration of the design was computed: the indices are exact
+    #: over a complete product and an unbalanced estimate over anything less, and calling an
+    #: estimate over a gappy design converged claimed an exactness it did not have.
     converged: bool = False
     #: Whether every configuration in the product was actually computed. The decomposition is
     #: exact over a complete product and an unbalanced estimate over anything less, so this is
-    #: what entitles a report to the word "exact". It is separate from ``converged`` because the
-    #: two fail differently: an unconverged decomposition should not be read at all, while an
-    #: incomplete one is a real measurement over fewer universes than were enumerated.
+    #: what entitles a report to the word "exact". It is the distinct flag behind ``converged``
+    #: on the replay path, kept separate because the two fail differently: an unconverged
+    #: decomposition from a sampler has not finished, while an incomplete one is a real
+    #: measurement over fewer universes than were enumerated. The critic therefore warns about
+    #: an incomplete design and blocks only on non-convergence that incompleteness does not
+    #: explain.
     complete_design: bool = True
     #: When the design is incomplete, which factors carry the imbalance.
     design_gap: str = ""
+
+    @property
+    def incomplete_design(self) -> bool:
+        """True when configurations of the design failed or are missing (``not complete_design``)."""
+        return not self.complete_design
 
     def clears_floor(self, movement: float) -> bool:
         """The movement is larger than the floor by more than the floor's own uncertainty."""

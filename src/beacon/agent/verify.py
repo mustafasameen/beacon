@@ -33,9 +33,9 @@ import numpy as np
 from dataclasses import dataclass, field
 from typing import Any
 
-from beacon.agent.replay import Sweep
+from beacon.agent.replay import ReplayEquality, Sweep, check_replay_equality
 from beacon.hitl.model import Consequence, option_key
-from beacon.manifest import Choice, Manifest
+from beacon.manifest import Choice, ChoiceKind, Manifest
 from beacon.contracts import Finding
 from beacon.check import gate, review
 from beacon.measure.sensitivity import (
@@ -77,6 +77,10 @@ class VerifiedRun:
     #: Unit identifier to the share of successful configurations that selected it, descending.
     selection_frequency: dict[str, float] = field(default_factory=dict)
     configurations: int = 0
+    #: Whether the replay at the taken configuration reproduced the delivered answer (condition B2).
+    #: ``None`` only for a record built by hand; :func:`verify` always sets it, to "not checked"
+    #: when it was given no delivered ranking to compare with.
+    replay_equality: ReplayEquality | None = None
 
     def selected_at_least(self, share: float) -> list[str]:
         """Units selected in at least ``share`` of configurations.
@@ -134,6 +138,16 @@ def one_at_a_time_slice(
         else:
             failed.append(_key(combo[position]))
     return out, failed
+
+
+def _levels_of(design: list[list[Any]]) -> list[list[Any]]:
+    """The levels each column of ``design`` takes, in order of first appearance."""
+    levels: list[list[Any]] = [[] for _ in (design[0] if design else [])]
+    for combo in design:
+        for i, value in enumerate(combo):
+            if value not in levels[i]:
+                levels[i].append(value)
+    return levels
 
 
 def _levels_by_factor(sweep: Sweep) -> list[list[Any]]:
@@ -535,13 +549,20 @@ def verify(
     ranking: Any = None,
     unit_word: str = "units",
     state: Any = None,
+    delivered_ranking: Any = None,
 ) -> VerifiedRun:
     """Decompose the sweep, route every choice, and build the consequence of each question.
 
     ``noise_floor`` should be a measured value (see :mod:`beacon.measure.noise_floor`). When it
-    is ``None`` the decomposition still runs and the routing still happens, but every effect is
-    compared against zero, and :attr:`VerifiedRun.floor_measured` is ``False`` so a report can
-    say which threshold it used rather than implying one it does not have.
+    is ``None`` the decomposition still runs and the routing still happens, but with no floor to
+    compare against a technical choice settles only if it did not move the priority set at all
+    and is otherwise asked, and :attr:`VerifiedRun.floor_measured` is ``False`` so a report can
+    say so rather than implying a threshold it does not have.
+
+    ``delivered_ranking`` is the ranking the run delivered. With it the replay at the taken
+    configuration is compared with that answer (:func:`~beacon.agent.replay.check_replay_equality`)
+    and the verdict is recorded on the manifest and in :attr:`VerifiedRun.replay_equality`; a
+    mismatch is also a failed check in the review. Without it the verdict is "not checked".
 
     Failed configurations are counted and excluded rather than silently treated as empty
     priority sets. An empty set is a real answer -- it means the analysis selected nothing --
@@ -596,15 +617,35 @@ def verify(
     # be allowed to settle a technical choice is a question about autonomy, not about
     # arithmetic, and it is not a checker's to answer.
     complete, imbalance = design_is_complete(design, sweep.factor_names)
+    if failed and complete:
+        # Every cell of one level failed, so what ran is a complete product of the levels that
+        # remain and ``design_is_complete`` sees nothing missing. The product that was enumerated
+        # is still not the one decomposed.
+        lost = [
+            f"{name} = {value!r}"
+            for name, recorded, ran in zip(
+                sweep.factor_names, _levels_by_factor(sweep), _levels_of(design)
+            )
+            for value in recorded
+            if value not in ran
+        ]
+        complete = False
+        imbalance = (
+            f"{failed} of {len(sweep.results)} configurations failed and were excluded"
+            + (f", losing every configuration with {'; '.join(lost[:4])}" if lost else "")
+        )
     if not complete:
         manifest.note(
             f"variance decomposition ran on an incomplete design: {imbalance}. The indices are "
             f"unbalanced estimates rather than exact, because {failed} configuration(s) could "
-            f"not be computed and were excluded."[:400]
+            f"not be computed and were excluded, so it is not marked converged."[:400]
         )
 
     floor = ASSUMED_FLOOR if noise_floor is None else noise_floor
-    sensitivity = Sensitivity(noise_floor=floor, effects=effects, converged=True,
+    # Converged only over a design in which nothing failed or is missing. ``complete_design`` is
+    # the distinct flag (``Sensitivity.incomplete_design`` reads it the other way round) and it
+    # is what says why: the critic warns about an incomplete design rather than blocking on it.
+    sensitivity = Sensitivity(noise_floor=floor, effects=effects, converged=complete,
                               complete_design=complete, design_gap=imbalance,
                               noise_floor_se=noise_floor_se if noise_floor is not None else 0.0,
                               noise_floor_measured=noise_floor is not None)
@@ -620,21 +661,64 @@ def verify(
             continue
         per_alternative, uncomputable = one_at_a_time_slice(sweep, decision.choice, k)
         if _changes_nothing(per_alternative, uncomputable):
-            # Every alternative selects the same units, so there is nothing here for a person to
-            # decide about *this* run. Asking anyway spends the attention we need for the choices
-            # that do move the answer -- and the panel would print its own table showing 0 new
-            # and 0 dropped on every row, directly beside the question. Observed live.
-            decision.route = "settle"
-            decision.basis = (
-                f"value-laden, and on this data it changes nothing: every alternative selects "
-                f"the same {len(next(iter(per_alternative.values())))} units. Taken as "
-                f"{choice.taken!r}. Worth revisiting on data where it does move the answer"
-            )
-            continue
+            # The slice holds every other choice at the agent's own value, so it cannot see a
+            # choice that matters only together with another one: with ``i`` mattering only when
+            # ``j`` takes its other value, the slice at the agent's ``j`` is identical and ``i``
+            # still moves the set across the replayed configurations. A question is therefore
+            # dropped only when the choice's movement over the whole replayed set is exactly
+            # zero -- every pair of configurations differing in it alone selects the same units.
+            movement = gate.effect_for(choice, sensitivity)
+            if choice.kind is ChoiceKind.VALUE and movement == 0:
+                # Every alternative selects the same units, so there is nothing here for a person
+                # to decide about *this* run. Asking anyway spends the attention we need for the
+                # choices that do move the answer -- and the panel would print its own table
+                # showing 0 new and 0 dropped on every row, directly beside the question.
+                # Observed live.
+                decision.route = "settle"
+                decision.basis = (
+                    f"value-laden, and on this data it changes nothing: across all "
+                    f"{len(usable)} replayed configurations, every pair that differs in this "
+                    f"choice alone selects the same units (movement exactly 0; "
+                    f"{len(next(iter(per_alternative.values())))} units at the delivered "
+                    f"configuration). Taken as {choice.taken!r}. Worth revisiting on data where "
+                    "it does move the answer"
+                )
+                continue
+            if movement:
+                # Kept, and said why the panel's table will show no change: at the agent's own
+                # values the alternatives agree, and the choice moves the set in combination.
+                decision.basis += (
+                    f"; at the agent's own values every alternative selects the same units, but "
+                    f"the choice moves the priority set by {movement:.3f} across the replayed "
+                    "configurations (it matters in combination with another choice), so it is "
+                    "still asked"
+                )
         if _covers_every_option(choice, per_alternative, uncomputable):
             consequences[decision.choice] = Consequence(
                 per_alternative=per_alternative, uncomputable=uncomputable
             )
+
+    # Condition B2: the replay is evidence about the delivered program only if the program, run
+    # again with every choice at the value it took, gives back the answer delivered. The sweep
+    # ran it at that configuration already, so this is a comparison and costs no execution. It is
+    # put on the manifest before the review below runs, because the review reads it from there; a
+    # mismatch leaves the routes as they are and is a failed check in the review, so it cannot
+    # be passed over without being read.
+    if delivered_ranking is None:
+        equality = ReplayEquality(
+            "not checked", k, "no delivered ranking was supplied to compare the replay with"
+        )
+    else:
+        equality = check_replay_equality(
+            sweep,
+            {c.name: c.taken for c in manifest.choices if c.name in sweep.factor_names},
+            delivered_ranking,
+            k,
+        )
+        if equality.verdict != "not checked":
+            manifest.replay_equality = equality.to_dict()
+        if equality.failed:
+            manifest.note(f"replay equality: FAILED -- {equality.reason}"[:400])
 
     # The reliability review supersedes a bare critic call here. It runs the existing
     # critic internally, so every finding reported before is still reported, and adds
@@ -675,6 +759,7 @@ def verify(
         units_seen=seen,
         selection_frequency=frequency,
         configurations=len(sets),
+        replay_equality=equality,
     )
 
 
@@ -719,6 +804,14 @@ def summarise(run: VerifiedRun) -> str:
     ]
     if run.failed_configurations:
         lines.append(f"{run.failed_configurations} configuration(s) failed and were excluded")
+    if run.sensitivity.incomplete_design:
+        lines.append(
+            "incomplete design, so the decomposition is NOT marked converged and its indices are "
+            f"estimates, not exact: {run.sensitivity.design_gap}"
+        )
+    equality = run.replay_equality
+    if equality is not None and equality.failed:
+        lines.append(f"REPLAY EQUALITY FAILED: {equality.reason}")
     if run.screened_out:
         lines.append(
             f"{len(run.screened_out)} choice(s) were screened out before the product was built "
