@@ -84,6 +84,14 @@ class Recall:
             note += f" You have also hit {len(others)} other distinct failure(s) with {tool}."
         return message + note + "]"
 
+    def to_dict(self) -> dict[str, object]:
+        """The counts, for a snapshot a run is continued from."""
+        return {"seen": dict(self._seen), "order": list(self._order)}
+
+    def restore(self, data: dict[str, object]) -> None:
+        self._seen = Counter({str(k): int(v) for k, v in dict(data.get("seen") or {}).items()})
+        self._order = [str(k) for k in (data.get("order") or [])]
+
     @property
     def repeated(self) -> dict[str, int]:
         """Failure shapes seen more than once, for the run record."""

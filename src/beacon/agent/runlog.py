@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 #: Per-field character cap. Chosen to hold a full Python traceback and a wide frame's column
@@ -41,6 +42,10 @@ def plain(value: Any) -> Any:
     """
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json", exclude_none=True)
+    if isinstance(value, SimpleNamespace):
+        # A scripted stand-in for a block, as the tests' fake clients build them. Written as its
+        # repr it looked complete and held nothing a reader could use.
+        return {key: plain(item) for key, item in vars(value).items()}
     if isinstance(value, dict):
         return {key: plain(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -168,6 +173,9 @@ def events_for(run: Any, model: str | None = None) -> list[dict[str, Any]]:
                 # Present only when a person answered in words the run could not bind. A sweep
                 # over many runs counting these is counting the times the options were wrong.
                 "said": _clip(getattr(choice, "said", "")),
+                # Present only on an answer given in a person's own words: how it was bound
+                # (``option``, ``new``) or ``pending`` when it never was.
+                **({"binding": choice.binding} if getattr(choice, "binding", "") else {}),
                 # Present only on a choice the agent tagged with a family of the evidence.
                 **(
                     {
@@ -204,3 +212,51 @@ def write_run_log(run: Any, directory: str | Path, model: str | None = None) -> 
         for event in events_for(run, model=model):
             handle.write(json.dumps(event, default=str) + "\n")
     return path
+
+
+#: The live record's name, beside ``transcript.jsonl`` in the run directory.
+LIVE_NAME = "transcript_live.jsonl"
+
+
+class LiveTranscript:
+    """The run's transcript, written one event at a time and flushed as each is written.
+
+    ``transcript.jsonl`` is written when a run ends, so a run that is killed -- the batch's time
+    limit, the spend limit, a machine going to sleep -- leaves nothing of its conversation, and it
+    is that run whose conversation is most worth reading. This is the same record kept as it
+    happens: one JSON object per line, a flush after each, so the file holds every turn up to the
+    last one finished when the process died. A kill takes the Python buffer with it, which is why
+    each line is flushed to the operating system and not left to the buffer.
+
+    **Nothing is clipped.** ``transcript.jsonl`` shortens a string over :data:`MAX_FIELD_CHARS`
+    for a reader skimming many runs; this file is the full record, and a tool result that was
+    cut there is whole here.
+
+    **Never raises.** A full disk costs the record, not the run: after the first failed write the
+    file is left as it is and the rest is dropped.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._handle: Any = None
+        self._broken = False
+
+    def write(self, event: dict[str, Any]) -> None:
+        if self._broken:
+            return
+        try:
+            if self._handle is None:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._handle = self.path.open("a", encoding="utf-8")
+            self._handle.write(json.dumps(plain(event), default=str) + "\n")
+            self._handle.flush()
+        except (OSError, TypeError, ValueError):
+            self._broken = True
+
+    def close(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass

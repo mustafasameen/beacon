@@ -444,8 +444,14 @@ def run_everything(
     on_phase: Any = None,
     arm: str = "beacon",
     evidence: dict[str, Any] | None = None,
+    ask_user: bool = False,
+    statement: Any = None,
 ) -> FullRun:
     """Run the agent, replay it under its own alternatives, grade the result.
+
+    ``ask_user`` gives a plain arm its free-text question tool, and ``statement`` is put to the
+    agent when it first tries to run a cell having asked nothing; both are passed to
+    :func:`~beacon.agent.analyst.run_analyst`, which says what they do. Both are off by default.
 
     ``arm="plain"`` runs the agent phase alone, with the plain analyst (see
     :data:`~beacon.agent.analyst.PLAIN_SYSTEM`): no sweep, no noise floor, no review, no equity
@@ -486,6 +492,8 @@ def run_everything(
             answerer=answerer,
             arm=arm,
             evidence=evidence,
+            ask_user=ask_user,
+            statement=statement,
         )
 
     # The answer exists now. Hand it over before the sweep runs: the sweep is the slow part
@@ -1937,7 +1945,21 @@ def _report(run: FullRun) -> str:
         for choice in answered:
             asked = choice.question or choice.name.replace("_", " ")
             lines.append(f"- **{asked}**")
-            lines.append(f"  - they chose **{choice.taken}**")
+            if choice.said:
+                # Their own words, beside the value the agent bound them to. The words are what
+                # they said; the value is the agent's reading of them, and a reader needs both
+                # to judge whether the analysis did what the person asked.
+                lines.append(f'  - they said: "{choice.said}"')
+                lines.append(
+                    f"  - the analysis used **{choice.taken}**, which the agent bound their words "
+                    + (
+                        "to, one of the options it had offered"
+                        if choice.binding == "option"
+                        else "to as a new alternative"
+                    )
+                )
+            else:
+                lines.append(f"  - they chose **{choice.taken}**")
             others = [a for a in choice.alternatives if a != choice.taken]
             if others:
                 lines.append(f"  - over: {', '.join(str(o) for o in others)}")
@@ -1967,12 +1989,16 @@ def _report(run: FullRun) -> str:
     # ones: a person did answer these, and the run did not act on what they said. Leaving that
     # out of the section titled "what they said" would be the one omission this section exists
     # to prevent.
-    unmatched = [c for c in run.manifest.choices if getattr(c, "said", "")]
+    unmatched = [
+        c for c in run.manifest.choices
+        if getattr(c, "said", "") and c.settled_by is not Settlement.HUMAN
+    ]
     if unmatched:
         lines.append("")
         lines.append(
-            f"{len(unmatched)} answer(s) were given in a person's own words and could not be "
-            "used as a value, so the analysis ran on the recommendation instead:"
+            f"{len(unmatched)} answer(s) were given in a person's own words and were never bound "
+            "to an alternative, so the analysis did not use them and ran on the recommendation "
+            "instead:"
         )
         lines.append("")
         for choice in unmatched:

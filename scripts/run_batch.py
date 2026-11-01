@@ -86,6 +86,8 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
+from beacon.agent.asking import ScriptedPerson
+from beacon.agent.runlog import LIVE_NAME
 from beacon.pricing import load_prices, run_cost, token_totals, unpriced_calls
 from beacon.routing import (  # noqa: F401
     ANTHROPIC_API,
@@ -217,7 +219,11 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
     price = spec.get("price")
     remaining = spec.get("remaining_usd")
     parent = spec.get("parent_pid")
-    answerer = BatchAnswerer()
+    # Nobody can answer a batch, unless the spec scripts a person: a case's priority text, said
+    # verbatim to the first question (``beacon.agent.asking.ScriptedPerson``). Its replies are
+    # recorded as a person's, not as a default.
+    person = spec.get("person")
+    answerer = ScriptedPerson(**person) if person else BatchAnswerer()
     as_of = spec.get("as_of") or request.get("as_of") or None
     manifest = Manifest(prompt=request["prompt"], as_of=as_of)
     #: The evidence file this run is shown, when it is. The plain arm is shown none, whatever its
@@ -273,6 +279,8 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
         state_dir=workdir,
         on_tool_call=save_progress,
         should_stop=should_stop,
+        # The transcript as the run goes, unclipped: a run killed at its time limit keeps it.
+        transcript_path=run_dir / LIVE_NAME,
         **({"max_steps": int(spec["max_steps"])} if spec.get("max_steps") else {}),
     )
 
@@ -315,6 +323,12 @@ def run_one(spec: dict[str, Any], *, client_factory: Callable[[Route], Any] = ma
                 on_phase=on_phase,
                 arm=arm,
                 evidence=evidence,
+                # Off unless the spec asks: the plain arm's question tool, and the person's
+                # priority said before the agent's first cell when it asked nothing first.
+                ask_user=bool(spec.get("ask_user")),
+                statement=(
+                    answerer.statement if person and spec.get("inject_statement") else None
+                ),
             )
         if getattr(run.analyst.result, "stopped", False):
             status = "stopped"

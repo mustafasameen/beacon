@@ -810,12 +810,13 @@ def test_a_typed_answer_that_names_an_option_is_recorded_as_the_person_s():
     assert manifest.choices[-1].said == ""
 
 
-def test_words_that_match_no_option_are_kept_rather_than_discarded():
+def test_words_that_match_no_option_are_kept_and_the_recommendation_does_not_stand_in():
     """A person answered. Dropping what they said would leave the run with no record of it.
 
-    The value falls back to the recommendation because a sentence is not something the analysis
-    can bind or the sweep can vary -- but the sentence is kept on the choice, and the agent is
-    told what it was so it can offer options that cover it.
+    A sentence is not something the analysis can bind or the sweep can vary, so the agent must
+    bind it (tests/test_unmatched_answer.py). Until it does the choice is recorded as waiting, and
+    the recommendation is held in the record only because a choice must hold something: the result
+    does not offer it as the answer.
     """
     from beacon.agent.toolbelt import make_ask_person_tool
     from beacon.manifest import Settlement
@@ -830,19 +831,20 @@ def test_words_that_match_no_option_are_kept_rather_than_discarded():
         "recommended": "weight them equally", "gap_kind": "ambiguous",
     })
 
-    assert result["answer"] == "weight them equally"
+    assert result["answer"] is None and result["needs_binding"] is True
     assert result["answered_by"] == "unmatched"
     assert result["said"] == "whatever protects the hospitals nearest the coast"
 
     recorded = manifest.choices[-1]
     assert recorded.said == "whatever protects the hospitals nearest the coast"
+    assert recorded.binding == "pending"
     # Not HUMAN: their view has not been applied, so the gate is right to raise this again.
     assert recorded.settled_by is Settlement.DEFAULT
     assert any("not one of the options" in n for n in manifest.notes)
 
 
-def test_the_agent_is_told_to_re_ask_with_options_that_cover_what_was_said():
-    """The person's words are the requirement; the original list is what needs to change."""
+def test_the_agent_is_told_to_bind_what_was_said_not_to_ask_again():
+    """The person's words are the requirement; the agent's job is to say what they mean."""
     from beacon.agent.toolbelt import make_ask_person_tool
 
     tool = make_ask_person_tool(_manifest(), answerer=lambda payload: "only the coastal ones")
@@ -853,7 +855,8 @@ def test_the_agent_is_told_to_re_ask_with_options_that_cover_what_was_said():
     })
 
     assert "only the coastal ones" in result["note"]
-    assert "ask again with options that cover it" in result["note"]
+    assert "bind_answer_to" in result["note"]
+    assert "does NOT stand" in result["note"]
 
 
 def test_nobody_answering_is_still_distinct_from_answering_something_unmatched():

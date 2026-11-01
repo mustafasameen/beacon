@@ -39,6 +39,27 @@ class Preflight:
     #: Declared questions ask_person refused to put to a person because they are about a
     #: technical or rule choice. They no longer block the analysis.
     refused: set[str] = field(default_factory=set)
+    #: Choices a person answered in their own words that the agent has not yet bound to an
+    #: alternative, as choice name -> their words. Nothing computes while one is waiting: the
+    #: recommendation is not the answer, and a cell run now would be built on it.
+    unbound: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "declared": self.declared,
+            "open_questions": list(self.open_questions),
+            "asked": sorted(self.asked),
+            "refused": sorted(self.refused),
+            "unbound": dict(self.unbound),
+        }
+
+    def restore(self, data: dict[str, Any]) -> None:
+        """Put a saved state back in place. The same object, so tools holding it see it."""
+        self.declared = bool(data.get("declared"))
+        self.open_questions = [str(q) for q in data.get("open_questions") or []]
+        self.asked = {str(q) for q in data.get("asked") or []}
+        self.refused = {str(q) for q in data.get("refused") or []}
+        self.unbound = {str(k): str(v) for k, v in dict(data.get("unbound") or {}).items()}
 
     @property
     def outstanding(self) -> list[str]:
@@ -47,6 +68,15 @@ class Preflight:
 
     def require_ready(self) -> None:
         """Raise unless the agent has declared, and asked about anything it declared."""
+        if self.unbound:
+            waiting = "; ".join(f"{name!r}: {words!r}" for name, words in self.unbound.items())
+            raise ToolError(
+                "A person answered in their own words, and you have not yet said what those "
+                f"words mean for the analysis. Waiting: {waiting}. Call ask_person again with the "
+                "same 'name' and 'bind_answer_to' set to the offered option their words mean, or "
+                "to a new alternative that carries what they said. Nobody is asked again. Until "
+                "you do, the recommendation is not the answer, and no code runs on it."
+            )
         if not self.declared:
             raise ToolError(
                 "Before running any analysis, call declare_open_questions. Say whether this "

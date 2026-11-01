@@ -28,15 +28,21 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pandas as pd
 
 from beacon.agent import data_handling
 from beacon.agent import evidence as evidence_module
 from beacon.agent.preflight import Preflight, make_declare_tool
-from beacon.agent.runtime import AgentResult, AgentRuntime
-from beacon.agent.toolbelt import make_ask_person_tool, make_fetch_tool, make_inspect_tool
+from beacon.agent.runtime import AgentResult, AgentRuntime, Inject, RunControl
+from beacon.agent.toolbelt import (
+    AskState,
+    make_ask_person_tool,
+    make_ask_user_tool,
+    make_fetch_tool,
+    make_inspect_tool,
+)
 from beacon.agent.tools import (
     ToolError,
     ToolSpec,
@@ -499,6 +505,37 @@ def removed_spans(system: str = SYSTEM) -> list[str]:
 #: competent analyst needs to do the task well is word for word the same.
 PLAIN_SYSTEM = _derive_plain(SYSTEM)
 
+#: The bullet the clarification arm adds to ``PLAIN_SYSTEM``, in the place BEACON's own ask bullet
+#: was cut from. It keeps the trigger BEACON's bullet gives (what kind of gap is worth a
+#: question) and drops everything about its procedures: options, a recommendation, a name to bind,
+#: a recorded choice.
+ASK_USER_BULLET = (
+    "- If the request contradicts itself, or supports two readings that give different answers, "
+    "or turns on what matters rather than what is true, call ask_user BEFORE you commit to a "
+    "reading. Ask because of the kind of gap it is, not because you feel unsure. Put the "
+    "question in plain words, as you would to a colleague who knows the place; their reply "
+    "comes back as they wrote it. Do not use it for anything a lookup settles. If nobody "
+    "answers, say which reading you took.\n"
+)
+
+#: Where the bullet goes: before the rule about writing to the person, as BEACON's ask bullet is.
+_ASK_USER_ANCHOR = "- Write every explanation to the person"
+
+
+def _derive_plain_ask(plain_system: str) -> str:
+    """``plain_system`` with :data:`ASK_USER_BULLET` added, the anchor found exactly once."""
+    if plain_system.count(_ASK_USER_ANCHOR) != 1:
+        raise ValueError(
+            f"PLAIN_ASK_SYSTEM: {_ASK_USER_ANCHOR!r} is found "
+            f"{plain_system.count(_ASK_USER_ANCHOR)} times"
+        )
+    at = plain_system.index(_ASK_USER_ANCHOR)
+    return plain_system[:at] + ASK_USER_BULLET + plain_system[at:]
+
+
+#: The clarification arm's system prompt: the plain prompt, and one bullet about ``ask_user``.
+PLAIN_ASK_SYSTEM = _derive_plain_ask(PLAIN_SYSTEM)
+
 
 class AnalysisFailed(BeaconError):
     """The agent loop ended without a result the run can verify.
@@ -540,6 +577,45 @@ class AnalystRun:
     @property
     def steps(self) -> int:
         return self.result.steps
+
+
+@dataclass
+class AnalystState:
+    """The live state of one analyst run that is not in the conversation.
+
+    What has been declared and asked, what a person answered (and what is still waiting to be
+    bound), the last cell that saved a result, the data-handling notes already written and which
+    reminders were given. The tools hold these objects, so a run continued from a saved point
+    (:meth:`restore`) puts the contents back in place rather than building new ones.
+    """
+
+    preflight: Preflight = field(default_factory=Preflight)
+    asked: AskState = field(default_factory=AskState)
+    #: ``saved_code`` and ``unsaved``: see :func:`build_tools`.
+    saved: dict[str, str] = field(default_factory=dict)
+    noted: set[tuple[str, ...]] = field(default_factory=set)
+    reminded: list[bool] = field(default_factory=list)
+    tag_reminded: list[bool] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "preflight": self.preflight.to_dict(),
+            "asked": self.asked.to_dict(),
+            "saved": dict(self.saved),
+            "noted": sorted([list(entry) for entry in self.noted]),
+            "reminded": list(self.reminded),
+            "tag_reminded": list(self.tag_reminded),
+        }
+
+    def restore(self, data: dict[str, Any]) -> None:
+        self.preflight.restore(dict(data.get("preflight") or {}))
+        self.asked.restore(dict(data.get("asked") or {}))
+        self.saved.clear()
+        self.saved.update({str(k): str(v) for k, v in dict(data.get("saved") or {}).items()})
+        self.noted.clear()
+        self.noted.update(tuple(str(x) for x in entry) for entry in data.get("noted") or [])
+        self.reminded[:] = [bool(x) for x in data.get("reminded") or []]
+        self.tag_reminded[:] = [bool(x) for x in data.get("tag_reminded") or []]
 
 
 _BOUND_CHOICE = re.compile(r"""choice\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']""")
@@ -706,6 +782,8 @@ def build_tools(
     state: dict[str, str] | None = None,
     arm: str = "beacon",
     evidence: dict[str, Any] | None = None,
+    ask_user: bool = False,
+    context: AnalystState | None = None,
 ) -> list[ToolSpec]:
     """Assemble the analyst's tool belt.
 
@@ -733,16 +811,33 @@ def build_tools(
     ``evidence`` is a run's checked evidence file. In the BEACON arm it gives ``record_choice``
     its two tagging fields; without it the belt is as it always was. The plain belt has no
     ``record_choice`` to give them to, and ignores it.
+
+    ``ask_user=True`` adds the one tool the clarification arm has over the plain belt: a question
+    to a person in free text, answered by ``answerer``. It is for the plain arms only; BEACON's
+    way to ask is ``ask_person``.
+
+    ``context`` supplies the state the tools share (:class:`AnalystState`) in place of
+    ``preflight`` and ``state``, so that a caller holding it can save it and put it back.
     """
     if arm not in ARMS:
         raise ValueError(f"arm must be one of {', '.join(ARMS)}; got {arm!r}")
-    preflight = preflight if preflight is not None else Preflight()
+    if ask_user and arm not in PLAIN_ARMS:
+        raise ValueError("ask_user is the plain arm's way to ask; the BEACON arm has ask_person")
+    if context is not None:
+        if preflight is not None or state is not None:
+            raise ValueError("pass a context, or preflight and state, not both")
+        preflight, state = context.preflight, context.saved
+    context = context if context is not None else AnalystState(
+        preflight=preflight if preflight is not None else Preflight(),
+        saved=state if state is not None else {},
+    )
+    preflight = context.preflight
     #: The last code that saved a result, so record_choice can check a late choice
     #: against it. Shared between the two tools rather than recomputed.
-    state = state if state is not None else {}
+    state = context.saved
     #: The data-handling notes already written, so a cell run several times does not repeat
     #: itself in the record.
-    noted: set[tuple[str, ...]] = set()
+    noted = context.noted
     run_code = make_run_code_tool(
         sandbox=sandbox,
         manifest=manifest,
@@ -894,6 +989,7 @@ def build_tools(
                 input_schema=run_code.input_schema,
                 handler=_run_plain,
             ),
+            *([make_ask_user_tool(manifest, answerer=answerer)] if ask_user else []),
         ]
 
     return [
@@ -911,14 +1007,48 @@ def build_tools(
             ),
             state,
         ),
-        make_ask_person_tool(manifest, answerer=answerer, preflight=preflight),
+        make_ask_person_tool(
+            manifest, answerer=answerer, preflight=preflight, ask_state=context.asked
+        ),
         make_declare_tool(preflight, manifest),
     ]
 
 
-def run_analyst(
+@dataclass
+class PreparedAnalyst:
+    """Everything an analyst loop needs before the runtime is started, and after it ends.
+
+    Split from :func:`run_analyst` so that a harness which runs the loop in pieces -- to a point
+    and no further, or on from a saved point -- builds the belt, the prompt and the state exactly
+    as a whole run does (:mod:`beacon.agent.fork`).
+    """
+
+    system: str
+    tools: list[ToolSpec]
+    before_end: Callable[[], str | None]
+    context: AnalystState
+    arm: str
+    evidence: dict[str, Any] | None
+    tagging: bool
+
+    def control(
+        self,
+        *,
+        code_point: bool = False,
+        on_point: Callable[[Any], Any] | None = None,
+    ) -> RunControl:
+        """The runtime's hooks for this belt: its question tools, and its state to keep."""
+        return RunControl(
+            question_tools=frozenset({"ask_person", "ask_user"}),
+            code_point=code_point,
+            on_point=on_point,
+            save_state=self.context.to_dict,
+            restore_state=self.context.restore,
+        )
+
+
+def prepare_analyst(
     *,
-    prompt: str,
     runtime: AgentRuntime,
     manifest: Manifest,
     workspace: Workspace,
@@ -928,38 +1058,21 @@ def run_analyst(
     preflight: Preflight | None = None,
     arm: str = "beacon",
     evidence: dict[str, Any] | None = None,
-) -> AnalystRun:
-    """Run the analyst loop against ``prompt`` and return the ranking it produced, or raise.
-
-    ``arm="plain"`` runs the plain-agent arm: ``PLAIN_SYSTEM`` and the belt ``build_tools``
-    builds for it. The runtime, the sandbox, the workspace, the step cap and the reminder before
-    a run ends with no answer are the same in both arms.
-
-    ``evidence`` is the run's evidence file, read and checked
-    (:func:`beacon.agent.evidence.load_evidence`). ``arm="plain_evidence"`` requires it: it runs
-    the plain agent with ``PLAIN_SYSTEM`` followed by the rendered block. The BEACON arm given it
-    appends the same block and then the decision checklist to ``SYSTEM``, tags choices with
-    families, and is reminded once, before it ends, of any family no choice is tagged with. The
-    plain arm refuses it, since it would be shown nothing. Without ``evidence`` the prompt, the
-    belt and the reminders are exactly what they were.
-
-    ``workspace`` and ``sandbox`` must share a working directory: the workspace stages layers
-    into it and the sandbox executes generated code inside it, and if they diverge the agent's
-    code finds no data while every tool reports success. The caller owns both, so that the
-    directory's lifetime is visible at the call site rather than hidden here.
-
-    Raises :class:`AnalysisFailed` when the loop ends without a saved ranking, including when
-    it ends by hitting the step cap or by refusing. Each of those is a different failure and the
-    message says which, because "no ranking" alone does not tell a reader whether the agent ran
-    out of room, declined, or simply forgot to save.
-    """
+    ask_user: bool = False,
+    context: AnalystState | None = None,
+) -> PreparedAnalyst:
+    """Validate the arm, build the belt and the system prompt, and the reminder before a run ends."""
     if arm not in ARMS:
         raise ValueError(f"arm must be one of {', '.join(ARMS)}; got {arm!r}")
     if arm == "plain_evidence" and not evidence:
         raise ValueError("arm plain_evidence needs an evidence file; none was given")
     if arm == "plain" and evidence:
         raise ValueError("arm plain is shown no evidence; use plain_evidence or beacon")
-    state: dict[str, str] = {}
+    if context is None:
+        context = AnalystState(preflight=preflight if preflight is not None else Preflight())
+    elif preflight is not None:
+        raise ValueError("pass a context, or a preflight, not both")
+    state = context.saved
     tools = build_tools(
         workspace=workspace,
         manifest=manifest,
@@ -967,14 +1080,14 @@ def run_analyst(
         runtime=runtime,
         repair=repair,
         answerer=answerer,
-        preflight=preflight,
-        state=state,
         arm=arm,
         evidence=evidence,
+        ask_user=ask_user,
+        context=context,
     )
-    reminded: list[bool] = []
+    reminded = context.reminded
     #: The families the agent was reminded of, once. Only the BEACON arm tags choices.
-    tag_reminded: list[bool] = []
+    tag_reminded = context.tag_reminded
     tagging = bool(evidence) and arm == "beacon"
 
     def before_end() -> str | None:
@@ -1009,22 +1122,44 @@ def run_analyst(
         return None
 
     if arm in PLAIN_ARMS:
-        system = PLAIN_SYSTEM
+        system = PLAIN_ASK_SYSTEM if ask_user else PLAIN_SYSTEM
     else:
         system = SYSTEM
     if evidence:
         system = evidence_module.compose_system(
             system, evidence_module.render_evidence(evidence), checklist=arm == "beacon"
         )
-    result = runtime.run(system=system, prompt=prompt, tools=tools, before_end=before_end)
-    if tagging:
+    return PreparedAnalyst(
+        system=system, tools=tools, before_end=before_end, context=context, arm=arm,
+        evidence=evidence, tagging=tagging,
+    )
+
+
+def conclude_analyst(
+    prepared: PreparedAnalyst,
+    result: AgentResult,
+    *,
+    manifest: Manifest,
+    workspace: Workspace,
+) -> AnalystRun:
+    """Turn the loop's result into a ranking, or raise :class:`AnalysisFailed` saying why not."""
+    evidence = prepared.evidence
+    if prepared.tagging:
         left = evidence_module.untagged_families(evidence, manifest.choices)
         if left:
             manifest.note(
                 "evidence: no recorded choice is tagged with "
                 f"{', '.join(left)}"
-                + ("; the agent was reminded once" if tag_reminded else "")
+                + ("; the agent was reminded once" if prepared.context.tag_reminded else "")
             )
+    # A person's words that were never bound are said so in the record, not left as a choice
+    # that looks settled. The analysis cannot have read them.
+    for name, waiting in prepared.context.asked.pending.items():
+        manifest.note(
+            f"ask_person: {name!r} -- a person answered {waiting['said']!r} and the agent never "
+            "bound it to an alternative, so the analysis did not use it; the recommendation "
+            f"{waiting['recommended']!r} is only what the record holds."
+        )
 
     if result.refused:
         raise AnalysisFailed(
@@ -1057,3 +1192,75 @@ def run_analyst(
         manifest=manifest,
         result_meta=dict(workspace.result_meta()),
     )
+
+
+def run_analyst(
+    *,
+    prompt: str,
+    runtime: AgentRuntime,
+    manifest: Manifest,
+    workspace: Workspace,
+    sandbox: ExecutionSandbox,
+    repair: bool = True,
+    answerer: Any = None,
+    preflight: Preflight | None = None,
+    arm: str = "beacon",
+    evidence: dict[str, Any] | None = None,
+    ask_user: bool = False,
+    statement: str | Callable[[], str] | None = None,
+    context: AnalystState | None = None,
+) -> AnalystRun:
+    """Run the analyst loop against ``prompt`` and return the ranking it produced, or raise.
+
+    ``arm="plain"`` runs the plain-agent arm: ``PLAIN_SYSTEM`` and the belt ``build_tools``
+    builds for it. The runtime, the sandbox, the workspace, the step cap and the reminder before
+    a run ends with no answer are the same in both arms.
+
+    ``ask_user=True`` (plain arms) is the clarification arm: the plain belt with one more tool, a
+    free-text question to a person answered by ``answerer``, and ``PLAIN_ASK_SYSTEM`` in place of
+    ``PLAIN_SYSTEM``.
+
+    ``statement`` is off by default. Given, it is put to the agent as a message from the person
+    it works for when the agent first tries to run a cell having asked nothing: the cell is held,
+    not run, and the statement arrives in the same user turn as the notice that it was held. A
+    callable is asked for the text when that happens.
+
+    ``evidence`` is the run's evidence file, read and checked
+    (:func:`beacon.agent.evidence.load_evidence`). ``arm="plain_evidence"`` requires it: it runs
+    the plain agent with ``PLAIN_SYSTEM`` followed by the rendered block. The BEACON arm given it
+    appends the same block and then the decision checklist to ``SYSTEM``, tags choices with
+    families, and is reminded once, before it ends, of any family no choice is tagged with. The
+    plain arm refuses it, since it would be shown nothing. Without ``evidence`` the prompt, the
+    belt and the reminders are exactly what they were.
+
+    ``workspace`` and ``sandbox`` must share a working directory: the workspace stages layers
+    into it and the sandbox executes generated code inside it, and if they diverge the agent's
+    code finds no data while every tool reports success. The caller owns both, so that the
+    directory's lifetime is visible at the call site rather than hidden here.
+
+    Raises :class:`AnalysisFailed` when the loop ends without a saved ranking, including when
+    it ends by hitting the step cap or by refusing. Each of those is a different failure and the
+    message says which, because "no ranking" alone does not tell a reader whether the agent ran
+    out of room, declined, or simply forgot to save.
+    """
+    prepared = prepare_analyst(
+        runtime=runtime, manifest=manifest, workspace=workspace, sandbox=sandbox, repair=repair,
+        answerer=answerer, preflight=preflight, arm=arm, evidence=evidence, ask_user=ask_user,
+        context=context,
+    )
+    on_point = None
+    if statement is not None:
+
+        def on_point(point: Any) -> Any:
+            if point.kind != "code":
+                return None
+            return Inject(statement() if callable(statement) else statement)
+
+    result = runtime.run(
+        system=prepared.system,
+        prompt=prompt,
+        tools=prepared.tools,
+        before_end=prepared.before_end,
+        control=prepared.control(code_point=statement is not None, on_point=on_point),
+    )
+    return conclude_analyst(prepared, result, manifest=manifest, workspace=workspace)

@@ -26,16 +26,19 @@ network call: inject anything exposing the same ``messages.stream(...)`` shape a
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from types import SimpleNamespace
+from typing import Any, Callable, ClassVar
 
 import anthropic
 
 from beacon import config
 from beacon.agent import checkpoint
 from beacon.agent.recall import Recall
+from beacon.agent.runlog import LiveTranscript, plain
 from beacon.agent.tools import ToolError, ToolSpec, unfence
 from beacon.manifest import Manifest
 
@@ -295,6 +298,85 @@ class AgentResult:
     #: otherwise invisible: the endpoint reports it on every response and nothing kept it. An
     #: empty entry is a call whose response reported no usage, which is unknown, not free.
     usage: list[dict[str, int]] = field(default_factory=list)
+    #: Set when a harness hook ended the run at a scripted point (``question`` or ``code``),
+    #: before that turn's tools ran. ``stopped`` is true too; this says it was on purpose.
+    stopped_at: str | None = None
+
+
+@dataclass
+class TurnPoint:
+    """An assistant turn a harness may look at before any of its tools run.
+
+    ``kind`` is ``question`` when the turn calls a question tool, and ``code`` when it calls a
+    code tool before anything has been asked. ``messages`` is the run's own list, ending with
+    this turn: a hook that keeps it copies it, because the loop keeps appending to it.
+    """
+
+    kind: str
+    blocks: list[Any]
+    messages: list[dict[str, Any]]
+    steps_used: int
+    spent_on_failure: int
+    granted: int
+    tool_calls: list[ToolCallRecord]
+    usage: list[dict[str, int]]
+    recall: Recall
+    prompt: str
+    model: str
+    system_md5: str
+    tools_md5: str
+
+
+@dataclass(frozen=True)
+class Stop:
+    """What a point hook returns to end the run at the point, before the turn's tools run.
+
+    The loop reads ``action``, not the class: a module reloaded in a long-lived process (the
+    suite does it to read an environment variable) leaves hooks holding the class it had before.
+    """
+
+    action: ClassVar[str] = "stop"
+
+
+@dataclass(frozen=True)
+class Inject:
+    """What a point hook returns at a ``code`` point: hold the turn, and say this first.
+
+    The cell is not run. The model is told it has not run and is given ``text`` as a message from
+    the person it works for, in the same user turn, and goes on from there.
+    """
+
+    action: ClassVar[str] = "inject"
+    text: str
+
+
+@dataclass
+class RunControl:
+    """The hooks a harness puts on the loop. Each is off unless it is set.
+
+    A run given none is the run it always was. The scripted point is the first assistant turn that
+    calls a tool in ``question_tools`` or, with ``code_point`` set and nothing asked yet, one in
+    ``code_tools``; ``on_point`` is told of it before any tool in that turn runs, and may stop the
+    run there or, at a ``code`` point, hold the cell and inject a statement.
+
+    ``save_state`` and ``restore_state`` carry what the loop cannot see (what the agent has
+    declared and asked, what a person answered) in every checkpoint and back out of one.
+    """
+
+    question_tools: frozenset[str] = frozenset()
+    code_tools: frozenset[str] = frozenset({"run_code"})
+    code_point: bool = False
+    on_point: Callable[[TurnPoint], Stop | Inject | None] | None = None
+    save_state: Callable[[], dict[str, Any]] | None = None
+    restore_state: Callable[[dict[str, Any]], None] | None = None
+
+
+#: What a held cell's result says. The statement itself follows it in the same user turn.
+HELD_CELL = (
+    "Not run yet. Before this runs, the person you are working for has sent you a message, "
+    "which follows. Read it, then send the cell again, changed if the message changes what it "
+    "should do."
+)
 
 
 class AgentRuntime:
@@ -323,6 +405,7 @@ class AgentRuntime:
         base_url: str | None = None,
         api_key: str | None = None,
         state_dir: Any = None,
+        transcript_path: Any = None,
     ) -> None:
         """Configure a runtime. ``max_steps`` is a hard cap, not a suggestion: it is
         validated eagerly, not on first use, because a bound that cannot be honoured as
@@ -357,6 +440,9 @@ class AgentRuntime:
         #: Where to save the loop's state after each step, and where to look for one to resume.
         #: ``None`` disables both, which is what every test and every short run wants.
         self.state_dir = state_dir
+        #: Where to keep the transcript as the run goes (one JSON line per event, flushed as it is
+        #: written, nothing clipped). ``None`` keeps none; see :class:`~beacon.agent.runlog.LiveTranscript`.
+        self.transcript_path = transcript_path
         #: How many wholly-failed steps may be handed back. Half the budget by default: enough
         #: to survive a service being down through several retries, not enough for a run that
         #: is failing at everything to keep going indefinitely.
@@ -402,6 +488,7 @@ class AgentRuntime:
         tools: list[ToolSpec],
         *,
         before_end: Callable[[], str | None] | None = None,
+        control: RunControl | None = None,
     ) -> AgentResult:
         """Run the loop from a fresh user turn to a terminal turn, a refusal, or the cap.
 
@@ -409,6 +496,9 @@ class AgentRuntime:
         it returns goes to the model as a user turn and the loop continues, with one step added
         to the cap so the turn is had even when the budget is spent; ``None`` lets the loop end.
         It decides itself how often it speaks.
+
+        ``control`` carries a harness's hooks (:class:`RunControl`); without it the loop is as it
+        always was. With a ``transcript_path`` the run's events are written as they happen.
 
         A terminal turn is any ``stop_reason`` other than ``tool_use`` (which triggers
         another iteration after executing the calls) and ``refusal`` (which returns
@@ -423,6 +513,33 @@ class AgentRuntime:
         ``content`` is never passed to text extraction for a refused turn -- a refusal is not
         a normal answer with less content, it is a different kind of response.
         """
+        sink = LiveTranscript(self.transcript_path) if self.transcript_path else None
+        try:
+            result = self._run(system, prompt, tools, before_end, control, sink)
+            if sink is not None:
+                sink.write({
+                    "event": "run_end", "steps": result.steps, "stopped": result.stopped,
+                    "stopped_at": result.stopped_at, "hit_step_cap": result.hit_step_cap,
+                    "refused": result.refused,
+                })
+        except BaseException as exc:
+            if sink is not None:
+                sink.write({"event": "run_error", "error": f"{type(exc).__name__}: {exc}"[:2000]})
+            raise
+        finally:
+            if sink is not None:
+                sink.close()
+        return result
+
+    def _run(
+        self,
+        system: str,
+        prompt: str,
+        tools: list[ToolSpec],
+        before_end: Callable[[], str | None] | None,
+        control: RunControl | None,
+        sink: LiveTranscript | None,
+    ) -> AgentResult:
         tool_by_name = {tool.name: tool for tool in tools}
         api_tools = [_to_api_tool(tool) for tool in tools]
         recall = Recall()
@@ -439,7 +556,17 @@ class AgentRuntime:
         spent_on_failure = 0
         #: Steps added for turns ``before_end`` asked for.
         granted = 0
+        #: Whether the scripted point has been passed, so only the first turn is one.
+        point_done = False
+        #: The turn a checkpoint was taken at, whose tools this run is to carry out first.
+        pending: dict[str, Any] | None = None
+        system_md5, tools_md5 = _md5(system), _md5(api_tools)
 
+        def emit(event: str, **fields: Any) -> None:
+            if sink is not None:
+                sink.write({"event": event, "step": steps_used, **fields})
+
+        resumed_steps = None
         if self.state_dir is not None:
             resumed = checkpoint.load(self.state_dir, prompt=prompt, model=self.model)
             if resumed is not None:
@@ -447,7 +574,17 @@ class AgentRuntime:
                 # the conversation about them. Steps already spent count against the cap: a
                 # resumed run gets the rest of the budget, not a fresh one.
                 messages = resumed.messages
-                steps_used = resumed.steps
+                steps_used = resumed_steps = resumed.steps
+                if resumed.records is not None:
+                    tool_calls = [_record_from_dict(entry) for entry in resumed.records]
+                counters = resumed.counters or {}
+                spent_on_failure = int(counters.get("spent_on_failure") or 0)
+                granted = int(counters.get("granted") or 0)
+                point_done = bool(counters.get("point_done"))
+                if resumed.recall:
+                    recall.restore(resumed.recall)
+                if control is not None and control.restore_state and resumed.analyst is not None:
+                    control.restore_state(resumed.analyst)
                 if self.manifest is not None and resumed.manifest:
                     checkpoint.restore_manifest(self.manifest, resumed.manifest)
                 if self.manifest is not None:
@@ -455,6 +592,113 @@ class AgentRuntime:
                         f"runtime: resumed after {resumed.steps} step(s) and "
                         f"{resumed.tool_calls_before} tool call(s) from a previous process"
                     )
+                pending = resumed.pending
+                if pending is not None:
+                    # The prefix must be what this run would have sent itself: the same system
+                    # prompt and the same tools. A different belt (an ask tool added, a prompt
+                    # changed) makes the two members of a pair differ before the answer.
+                    if pending.get("system_md5") != system_md5 or pending.get("tools_md5") != tools_md5:
+                        raise AgentRuntimeError(
+                            "the checkpoint was taken under a different system prompt or tool "
+                            "list than this run has, so its prefix is not this run's prefix"
+                        )
+                    point_done = True
+                    if self.manifest is not None:
+                        self.manifest.note(
+                            f"runtime: continued from a fork point ({pending.get('kind')}); "
+                            "the turn's tools had not run"
+                        )
+        emit(
+            "run_start", prompt=prompt, model=self.model, system_md5=system_md5,
+            tools_md5=tools_md5, resumed_at_step=resumed_steps,
+            pending=None if pending is None else pending.get("kind"),
+        )
+
+        def execute_turn(blocks: list[Any]) -> None:
+            """Carry out one assistant turn's tool calls and answer them in one user message."""
+            nonlocal spent_on_failure
+            results = []
+            failures_this_step = 0
+            for block in blocks:
+                record = _execute_tool(block, tool_by_name)
+                tool_calls.append(record)
+                # The note goes to the model, not into the record. An audit reading the
+                # trail afterwards needs what the tool actually said; folding our own
+                # commentary into it would make the record a paraphrase.
+                shown = (
+                    recall.note(record.name, str(record.output))
+                    if record.is_error
+                    else record.output
+                )
+                failures_this_step += bool(record.is_error)
+                emit(
+                    "tool_call", name=record.name, tool_use_id=record.tool_use_id,
+                    input=record.input, output=record.output, is_error=record.is_error,
+                    ran=record.ran,
+                )
+                if self.on_tool_call is not None:
+                    # Progress is only observable from inside this loop: a caller holding
+                    # the AgentResult sees the whole trace at once, after the run is over,
+                    # which is no use to anyone watching a run that takes minutes or
+                    # deciding whether to stop one that has gone wrong. Failures here are
+                    # swallowed deliberately -- an observer is for watching the run, and
+                    # letting a broken progress display abort a working analysis would make
+                    # the watching more dangerous than not watching.
+                    try:
+                        self.on_tool_call(record)
+                    except Exception:  # noqa: BLE001 -- see above
+                        pass
+                results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": record.tool_use_id,
+                        "content": _stringify(shown),
+                        "is_error": record.is_error,
+                    }
+                )
+            # Every result from one assistant turn goes back in a single user message.
+            # Splitting them across separate messages is what silently trains a model
+            # out of making parallel tool calls.
+            # Handed back only when the step achieved nothing at all. A step that fetched
+            # two sources and failed on a third made progress and is not refunded, or a run
+            # could extend itself indefinitely by pairing one failure with each success.
+            if blocks and failures_this_step == len(blocks):
+                spent_on_failure += 1
+            messages.append({"role": "user", "content": results})
+            emit("user", content=results)
+
+        def hold_turn(blocks: list[Any], text: str) -> None:
+            """Do not run this turn's tools; say so, and put ``text`` before the model.
+
+            Every call in the turn is answered, as the API requires, and the statement follows
+            the results in the same user turn. Nothing ran, so no tool call is recorded.
+            """
+            results = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": getattr(block, "id", ""),
+                    "content": HELD_CELL,
+                    "is_error": False,
+                }
+                for block in blocks
+            ]
+            messages.append({"role": "user", "content": [*results, {"type": "text", "text": text}]})
+            emit("injected", text=text, held=[getattr(b, "name", "") for b in blocks])
+            if self.manifest is not None:
+                self.manifest.note(
+                    "runtime: a statement was put to the agent before its first cell ran; the "
+                    "cell was held, not run"
+                )
+
+        if pending is not None:
+            blocks = _tool_blocks(messages[-1])
+            if pending.get("kind") == "code":
+                statement = str(pending.get("statement") or "")
+                if not statement:
+                    raise AgentRuntimeError("a fork point at a cell needs a statement to inject")
+                hold_turn(blocks, statement)
+            else:
+                execute_turn(blocks)
 
         while steps_used < self.max_steps + min(spent_on_failure, self.recovery_steps) + granted:
             if self.should_stop is not None and self.should_stop():
@@ -470,6 +714,12 @@ class AgentRuntime:
                 checkpoint.save(
                     self.state_dir, prompt=prompt, model=self.model, messages=messages,
                     steps=steps_used - 1, tool_calls=len(tool_calls), manifest=self.manifest,
+                    analyst=_state_of(control), records=[_record_dict(r) for r in tool_calls],
+                    counters={
+                        "spent_on_failure": spent_on_failure, "granted": granted,
+                        "point_done": point_done,
+                    },
+                    recall=recall.to_dict(),
                 )
             response = self._send(system=system, messages=messages, api_tools=api_tools)
 
@@ -480,6 +730,8 @@ class AgentRuntime:
                 )
                 if self.manifest is not None:
                     self.manifest.note(f"agent runtime: refused (category={category!r})")
+                emit("assistant", stop_reason="refusal", category=category,
+                     usage=(self._usage or [{}])[-1])
                 self._done()
                 return self._result(
                     text="",
@@ -492,6 +744,8 @@ class AgentRuntime:
                 )
 
             messages.append({"role": "assistant", "content": response.content})
+            emit("assistant", stop_reason=response.stop_reason, content=response.content,
+                 usage=(self._usage or [{}])[-1])
 
             if self.on_say is not None:
                 # What the model says between tool calls is the only part of a run written in
@@ -516,49 +770,44 @@ class AgentRuntime:
                     for block in response.content
                     if getattr(block, "type", None) == "tool_use"
                 ]
-                results = []
-                failures_this_step = 0
-                for block in tool_use_blocks:
-                    record = _execute_tool(block, tool_by_name)
-                    tool_calls.append(record)
-                    # The note goes to the model, not into the record. An audit reading the
-                    # trail afterwards needs what the tool actually said; folding our own
-                    # commentary into it would make the record a paraphrase.
-                    shown = (
-                        recall.note(record.name, str(record.output))
-                        if record.is_error
-                        else record.output
-                    )
-                    failures_this_step += bool(record.is_error)
-                    if self.on_tool_call is not None:
-                        # Progress is only observable from inside this loop: a caller holding
-                        # the AgentResult sees the whole trace at once, after the run is over,
-                        # which is no use to anyone watching a run that takes minutes or
-                        # deciding whether to stop one that has gone wrong. Failures here are
-                        # swallowed deliberately -- an observer is for watching the run, and
-                        # letting a broken progress display abort a working analysis would make
-                        # the watching more dangerous than not watching.
-                        try:
-                            self.on_tool_call(record)
-                        except Exception:  # noqa: BLE001 -- see above
-                            pass
-                    results.append(
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": record.tool_use_id,
-                            "content": _stringify(shown),
-                            "is_error": record.is_error,
-                        }
-                    )
-                # Every result from one assistant turn goes back in a single user message.
-                # Splitting them across separate messages is what silently trains a model
-                # out of making parallel tool calls.
-                # Handed back only when the step achieved nothing at all. A step that fetched
-                # two sources and failed on a third made progress and is not refunded, or a run
-                # could extend itself indefinitely by pairing one failure with each success.
-                if tool_use_blocks and failures_this_step == len(tool_use_blocks):
-                    spent_on_failure += 1
-                messages.append({"role": "user", "content": results})
+                if control is not None and not point_done:
+                    names = {getattr(block, "name", "") for block in tool_use_blocks}
+                    kind = None
+                    if names & control.question_tools:
+                        kind = "question"
+                    elif control.code_point and names & control.code_tools:
+                        kind = "code"
+                    if kind is not None:
+                        point_done = True
+                        action = None
+                        if control.on_point is not None:
+                            action = control.on_point(
+                                TurnPoint(
+                                    kind=kind, blocks=tool_use_blocks, messages=messages,
+                                    steps_used=steps_used, spent_on_failure=spent_on_failure,
+                                    granted=granted, tool_calls=tool_calls, usage=self._usage,
+                                    recall=recall, prompt=prompt, model=self.model,
+                                    system_md5=system_md5, tools_md5=tools_md5,
+                                )
+                            )
+                        if getattr(action, "action", None) == "stop":
+                            emit("point", kind=kind, action="stop")
+                            return self._result(
+                                text="", messages=messages, steps=steps_used,
+                                hit_step_cap=False, refused=False, refusal_category=None,
+                                tool_calls=tool_calls, stopped=True, stopped_at=kind,
+                            )
+                        if getattr(action, "action", None) == "inject":
+                            if kind != "code":
+                                raise AgentRuntimeError(
+                                    "a statement can be injected before a cell, not before a "
+                                    "question: the question's own answer is where it goes"
+                                )
+                            emit("point", kind=kind, action="inject")
+                            hold_turn(tool_use_blocks, action.text)
+                            continue
+                        emit("point", kind=kind, action="go")
+                execute_turn(tool_use_blocks)
                 continue
 
             # end_turn, max_tokens, stop_sequence, or anything else this runtime does not
@@ -567,6 +816,7 @@ class AgentRuntime:
             reminder = before_end() if before_end is not None else None
             if reminder:
                 messages.append({"role": "user", "content": reminder})
+                emit("user", content=reminder)
                 granted += 1
                 continue
             if response.stop_reason == "max_tokens" and self.manifest is not None:
@@ -736,6 +986,51 @@ class AgentRuntime:
         peers.
         """
         return self.client.with_options(timeout=_NON_STREAM_TIMEOUT_S).messages.create(**kwargs)
+
+
+def _md5(value: Any) -> str:
+    """A short, stable hash of a system prompt or a tool list, as it would be sent."""
+    text = value if isinstance(value, str) else json.dumps(plain(value), sort_keys=True, default=str)
+    return hashlib.md5(text.encode("utf-8")).hexdigest()
+
+
+def _state_of(control: RunControl | None) -> dict[str, Any] | None:
+    """What the harness wants kept beside the conversation, or ``None``. Never raises."""
+    if control is None or control.save_state is None:
+        return None
+    try:
+        return control.save_state()
+    except Exception:  # noqa: BLE001 -- a checkpoint must not be able to end the run
+        return None
+
+
+def _record_dict(record: ToolCallRecord) -> dict[str, Any]:
+    """A tool call as plain data, for a checkpoint. What the tool returned may be anything."""
+    return {
+        "tool_use_id": record.tool_use_id, "name": record.name, "input": record.input,
+        "output": record.output, "is_error": record.is_error, "ran": record.ran,
+    }
+
+
+def _record_from_dict(entry: dict[str, Any]) -> ToolCallRecord:
+    return ToolCallRecord(
+        tool_use_id=str(entry.get("tool_use_id") or ""),
+        name=str(entry.get("name") or ""),
+        input=entry.get("input") if isinstance(entry.get("input"), dict) else {},
+        output=entry.get("output"),
+        is_error=bool(entry.get("is_error")),
+        ran=entry.get("ran"),
+    )
+
+
+def _tool_blocks(message: dict[str, Any]) -> list[Any]:
+    """The tool calls in a saved assistant turn, as the objects :func:`_execute_tool` reads."""
+    content = message.get("content")
+    return [
+        SimpleNamespace(**block)
+        for block in (content if isinstance(content, list) else [])
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+    ]
 
 
 def _to_api_tool(tool: ToolSpec) -> dict[str, Any]:

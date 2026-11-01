@@ -115,7 +115,9 @@ CHECKLIST = (
 #: What the prompts, the belts and the choice tool were at 1162738, as hashes computed there.
 SYSTEM_SHA = "7352dc0abb78c54c330023947517e739a438f65e5d9c7d27b36a11ef1feb5c96"
 PLAIN_SYSTEM_SHA = "f9f1b9c2867f75396739147916bc7261d57124fad363030a2a69b00a380b83f8"
-BEACON_BELT_SHA = "b40cee277a50c7b89012454e5154dd61132c056915d98ecc9a9b47822eda84d5"
+# x3-control: ask_person gained bind_answer_to (B5), so this belt differs from the E8 belt's
+# b40cee277a50c7b8...; the plain belt and every prompt below are unchanged.
+BEACON_BELT_SHA = "9f7630966c619b9c438390c0461707c9aa32f23b5022984c8614ee99cb142651"
 PLAIN_BELT_SHA = "3914513b7a4f9189fd2c8feb0b4f9475b8ac3c75dd51603881be286cbe6f10be"
 RECORD_CHOICE_SHA = "4a90725db8b1c72b680ada594c0a9b076db39842fff986d0884535e9767f1cf1"
 BEACON_TOOLS = [

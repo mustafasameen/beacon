@@ -17,6 +17,7 @@ Design lineage: Realises the Data Acquisition roster (stage 3) and the Spatial P
 
 from __future__ import annotations
 
+import dataclasses
 import keyword
 import re
 from typing import Any
@@ -522,8 +523,36 @@ GAP_KINDS: dict[str, str] = {
 }
 
 
+@dataclasses.dataclass
+class AskState:
+    """What ``ask_person`` remembers between calls: what a person has been asked and answered,
+    and the answers in their own words that are still waiting to be bound.
+
+    Held outside the tool so a run that is continued from a saved point (see
+    :mod:`beacon.agent.fork`) can put it back: a tool that forgot would ask a person the same
+    decision twice, and would not know an answer was waiting.
+    """
+
+    answered: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    #: Choice name -> the question as asked, its options, and the person's words.
+    pending: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"answered": list(self.answered), "pending": dict(self.pending)}
+
+    def restore(self, data: dict[str, Any]) -> None:
+        """Replace the contents in place, so the tool holding this object sees them."""
+        self.answered[:] = [dict(entry) for entry in data.get("answered") or []]
+        self.pending.clear()
+        self.pending.update({str(k): dict(v) for k, v in dict(data.get("pending") or {}).items()})
+
+
 def make_ask_person_tool(
-    manifest: Manifest, *, answerer: Any = None, preflight: Any = None
+    manifest: Manifest,
+    *,
+    answerer: Any = None,
+    preflight: Any = None,
+    ask_state: AskState | None = None,
 ) -> ToolSpec:
     """Build the ``ask_person`` tool: stop and put a question to a human, mid-run.
 
@@ -553,11 +582,91 @@ def make_ask_person_tool(
     and says plainly that it was never asked. An answerer that is not a person carries an
     ``answered_by`` label (a batch run's answerer is ``batch-default``); what it picks is bound
     like any answer but recorded as a default under that label, never as a person's choice.
+
+    **A person's own words are never left behind the recommendation.** An answer that is not one
+    of the options is kept as they said it and handed to the agent, which must bind it: ask again
+    with the same name and ``bind_answer_to``, naming the offered option their words mean or a new
+    alternative that carries them. Until it does, the choice is recorded as waiting, no code runs
+    (the preflight refuses), and the recommendation is not what the analysis may use. Once bound,
+    the person's words stay on the choice beside the value, and the report shows both.
     """
 
     # What has already been put to a person on this run, so the same decision is not asked
     # twice. A person who is asked a question they have answered stops reading the next one.
-    answered: list[dict[str, Any]] = []
+    state = ask_state if ask_state is not None else AskState()
+    answered = state.answered
+
+    def bind_words(tool_input: dict[str, Any], bind_to: Any) -> dict[str, Any]:
+        """Bind a person's own words, already recorded, to an alternative. Nobody is asked."""
+        requested = str(tool_input.get("name") or "").strip()
+        cleaned = _clean_name(requested)
+        recorded = _recorded_choice(manifest, requested, cleaned)
+        key = next((k for k in (recorded.name if recorded else None, cleaned) if k in state.pending), None)
+        if key is None:
+            waiting_names = ", ".join(repr(k) for k in state.pending) or "none"
+            raise ToolError(
+                f"no answer is waiting to be bound under {requested!r} (waiting: {waiting_names}). "
+                "'bind_answer_to' binds what a person said in their own words after ask_person "
+                "reported it could not be used as an option; it is not a way to answer for them."
+            )
+        waiting = state.pending[key]
+        options = list(waiting["options"])
+        if isinstance(bind_to, str):
+            bind_to = bind_to.strip()
+        if bind_to is None or bind_to == "":
+            raise ToolError("'bind_answer_to' must name an offered option or give a new alternative.")
+        resolved = _named_option(bind_to, options)
+        value, how = (resolved, "option") if resolved is not None else (bind_to, "new")
+        before = recorded or next((c for c in manifest.choices if c.name == key), None)
+        manifest.record_choice(
+            Choice(
+                stage=before.stage if before is not None else STAGE_ASK,
+                name=key,
+                taken=value,
+                alternatives=[o for o in options if o != value],
+                kind=ChoiceKind.VALUE,
+                settled_by=Settlement.HUMAN,
+                rationale=waiting["rationale"],
+                question=waiting["question"],
+                said=waiting["said"],
+                binding=how,
+            )
+        )
+        state.pending.pop(key)
+        if preflight is not None:
+            getattr(preflight, "unbound", {}).pop(key, None)
+        manifest.note(
+            f"ask_person: {waiting['said']!r} was bound to "
+            + (f"the offered option {value!r}" if how == "option" else f"a new alternative, {value!r}")
+            + f" for {key!r}; the person's words stay beside it."
+        )
+        bind_line = f"{key} = beacon_ws.choice({key!r}, {value!r})"
+        result = {
+            "answer": value,
+            "answered_by": "human",
+            "said": waiting["said"],
+            "bound_as": how,
+            "choice_name": key,
+            "bind_with": bind_line,
+            "asked_again": False,
+            "note": (
+                f"Bound. The person said {waiting['said']!r}; it is recorded beside "
+                f"{value!r}, as "
+                + ("one of the options you offered" if how == "option" else "a new alternative")
+                + f". Read it in your code with: {bind_line}. "
+                + (
+                    "Your code must branch on this exact value and do what the person said; "
+                    "every alternative will be run."
+                    if how == "new"
+                    else "Compare the whole value, never a substring."
+                )
+            ),
+        }
+        answered.append(
+            {"question": waiting["question"], "options": [*options, *([value] if how == "new" else [])],
+             "result": result}
+        )
+        return result
 
     def tick(question: str, also_settles: Any) -> None:
         """Mark the declared questions this ask answers, so run_code stops waiting for them."""
@@ -630,6 +739,9 @@ def make_ask_person_tool(
         return ToolError(_not_asked(choice, asked_as=asked_as, declared=declared))
 
     def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
+        bind_to = tool_input.get("bind_answer_to")
+        if bind_to is not None:
+            return bind_words(tool_input, bind_to)
         question = tool_input.get("question")
         if not isinstance(question, str) or not question.strip():
             raise ToolError("ask_person requires a non-empty 'question' in plain language.")
@@ -664,6 +776,15 @@ def make_ask_person_tool(
             choice_name = recorded.name
             if recorded.kind is not ChoiceKind.VALUE:
                 raise refuse(question, recorded, choice_name)
+        if choice_name in state.pending:
+            # Asking again would replace their words with an answer to a question they have
+            # already answered, and the first answer is the one that is waiting.
+            raise ToolError(
+                f"A person already answered {choice_name!r} in their own words: "
+                f"{state.pending[choice_name]['said']!r}. Nobody is asked again. Bind it: call "
+                f"ask_person with name {choice_name!r} and 'bind_answer_to' set to the offered "
+                "option their words mean, or to a new alternative that carries what they said."
+            )
         # The same decision under another name: options that are exactly a technical or rule
         # choice's values ask a person to settle what the run measures or a standard settles.
         clash = _same_options(manifest, options, choice_name)
@@ -764,7 +885,8 @@ def make_ask_person_tool(
                 said = str(answer).strip()
                 manifest.note(
                     f"ask_person: a person answered {said!r}, which is not one of the options "
-                    f"offered, so it could not be used as a value. {taken!r} stands for now."
+                    f"offered, so it could not be used as a value. The agent is to bind it; "
+                    f"{taken!r}, the recommendation, is held in its place until it does."
                 )
         chose_for_nobody = bool(automatic) and resolved is not None
         # What a recorded value choice held before the person's options replace it, so the
@@ -798,12 +920,15 @@ def make_ask_person_tool(
                 question=question,
                 said=said,
                 answered_by=automatic if chose_for_nobody else "",
+                binding="pending" if said else "",
             )
         )
         if settled_by is Settlement.HUMAN:
             how = "a person chose this"
         elif chose_for_nobody:
             how = f"answered by {automatic}; nobody was asked"
+        elif said:
+            how = "a person answered in their own words; waiting to be bound"
         else:
             how = "nobody was asked; the agent proposed it"
         manifest.note(f"ask_person [{gap_kind}] {choice_name}: {question} -> {taken!r} ({how})")
@@ -816,15 +941,38 @@ def make_ask_person_tool(
             )
         elif said:
             who = (
-                f"A person answered {said!r}, which is not one of the options you offered, so it "
-                "is not a value the analysis can bind. Your recommendation stands for now. If "
-                "their answer changes what should be computed, ask again with options that "
-                "cover it -- their words are the requirement, not your original list."
+                f"A person answered in their own words: {said!r}. That is not one of the options "
+                "you offered, so it is not yet a value your analysis can read, and your "
+                "recommendation does NOT stand in its place. No code runs until you bind their "
+                "words: call ask_person again with the same 'name' and 'bind_answer_to' set to "
+                "the offered option their words mean (exactly as offered) or, if none of them "
+                "says what they said, to a new alternative -- a value your code can branch on "
+                "that carries what they asked for. Nobody is asked again. Their words are the "
+                "requirement, not your original list."
             )
         else:
             who = (
                 "No person was reachable, so your own recommendation stands and the run says so."
             )
+        if said:
+            # Not an answer yet. The recommendation is held in the record only because a choice
+            # must hold some value; the result does not offer it, and nothing may compute on it.
+            state.pending[choice_name] = {
+                "question": question, "options": list(options), "recommended": recommended,
+                "gap_kind": gap_kind, "why": why, "said": said,
+                "stage": recorded.stage if recorded is not None else STAGE_ASK,
+                "rationale": f"{question} [{gap_kind}] {why}".strip(),
+            }
+            if preflight is not None and hasattr(preflight, "unbound"):
+                preflight.unbound[choice_name] = said
+            return {
+                "answer": None,
+                "answered_by": "unmatched",
+                "said": said,
+                "choice_name": choice_name,
+                "needs_binding": True,
+                "note": who,
+            }
         result = {
             "answer": taken,
             "answered_by": (
@@ -899,6 +1047,14 @@ def make_ask_person_tool(
                     "type": "string",
                     "description": "One sentence on what turns on the answer.",
                 },
+                "bind_answer_to": {
+                    "description": (
+                        "Only after the result said a person answered in their own words: the "
+                        "offered option, exactly as offered, that their words mean, or a new "
+                        "alternative -- a value your code can branch on -- that carries what "
+                        "they said. Nobody is asked; their words stay on the record beside it."
+                    ),
+                },
                 "also_settles": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -912,6 +1068,79 @@ def make_ask_person_tool(
                 },
             },
             "required": ["question", "name", "options", "recommended", "gap_kind"],
+        },
+        handler=handler,
+    )
+
+
+def make_ask_user_tool(manifest: Manifest, *, answerer: Any = None) -> ToolSpec:
+    """Build ``ask_user``: the plain agent's way to put a question to a person, in free text.
+
+    The plain agent has no ``ask_person`` and a turn of text ends its run, so before this it could
+    not ask at all. This is the smallest tool that lets it: a question in plain words, and the
+    reply as the person typed it. It has none of what ``ask_person`` carries -- no options to
+    choose between, no recommendation, no recorded choice, no binding a code cell can read -- so
+    what the agent does with the reply is its own work, which is the point of the comparison.
+
+    ``answerer`` is the same callable ``ask_person`` takes, handed a payload with an empty option
+    list, and returns the reply text or ``None`` when nobody is reachable. The question and the
+    reply are noted in the manifest and nothing else is recorded.
+    """
+
+    def handler(tool_input: dict[str, Any]) -> dict[str, Any]:
+        question = tool_input.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise ToolError("ask_user requires a non-empty 'question' in plain language.")
+        payload = {
+            "tool": "ask_user", "name": "", "question": question.strip(), "options": [],
+            "recommended": None, "gap_kind": "", "why": str(tool_input.get("why") or ""),
+        }
+        reply = None
+        automatic = str(getattr(answerer, "answered_by", "") or "").strip()
+        if answerer is not None:
+            try:
+                reply = answerer(payload)
+            except Exception as exc:  # noqa: BLE001 -- an unreachable person is not a crash
+                manifest.note(f"ask_user: could not reach a person: {exc}"[:300])
+        text = "" if reply is None else str(reply).strip()
+        if not text:
+            manifest.note(f"ask_user: {question.strip()!r} -> nobody answered")
+            return {
+                "answer": None,
+                "answered_by": "nobody",
+                "note": (
+                    "Nobody answered. Carry on with your best judgement, and say in your answer "
+                    "which reading you took and that you could not ask."
+                ),
+            }
+        manifest.note(
+            f"ask_user: {question.strip()!r} -> {text!r}"
+            + (f" (answered by {automatic}; nobody was asked)" if automatic else "")
+        )
+        return {"answer": text, "answered_by": automatic or "person"}
+
+    return ToolSpec(
+        name="ask_user",
+        description=(
+            "Put one question to the person who made the request, in plain words, and get their "
+            "reply as they wrote it. Use it when the request contradicts itself, when it supports "
+            "two readings that give different answers, or when the choice is about what matters "
+            "rather than what is true. Do NOT use it because you feel uncertain, or for anything "
+            "a lookup settles. If nobody is reachable the result says so and you carry on."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "The question, in plain language a non-specialist reads.",
+                },
+                "why": {
+                    "type": "string",
+                    "description": "One sentence on what turns on the answer.",
+                },
+            },
+            "required": ["question"],
         },
         handler=handler,
     )
@@ -960,6 +1189,20 @@ def resolve_answer(given: Any, options: list[Any]) -> Any | None:
         return containing[0]
 
     return None
+
+
+def _named_option(given: Any, options: list[Any]) -> Any | None:
+    """The offered option the agent names, by its own text, or ``None`` if it names none.
+
+    Narrower than :func:`resolve_answer` on purpose. That reads what a person typed, and "2" there
+    means the second option; here the agent is naming a value, and 2 may be the new alternative it
+    is adding.
+    """
+    if given in options:
+        return given
+    text = str(given).strip().casefold()
+    matches = [o for o in options if str(o).strip().casefold() == text]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _looks_like(declared: str, asked: str) -> bool:

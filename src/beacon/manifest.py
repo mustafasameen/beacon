@@ -124,6 +124,12 @@ class Choice:
     #: ``batch-default``. Empty when a person settled it (``settled_by`` says so), when nobody
     #: was asked, and when nothing recorded who answered.
     answered_by: str = ""
+    #: What became of an answer given in a person's own words (``said``): ``pending`` while it
+    #: waits for the agent to bind it to an alternative, ``option`` once the agent named one of
+    #: the options offered, ``new`` once it added an alternative of its own for it. Empty for
+    #: every other choice. ``pending`` at the end of a run is a person's answer the analysis
+    #: never read.
+    binding: str = ""
     #: Populated by the measurement stage: how far the priority set moves when this
     #: choice alone is varied, and how far it moves including its interactions.
     first_order: float | None = None
@@ -161,6 +167,8 @@ def _choice_record(choice: Choice) -> dict[str, Any]:
         record.pop("evidence_family", None)
     if record.get("library_alternatives") is None:
         record.pop("library_alternatives", None)
+    if not record.get("binding"):
+        record.pop("binding", None)
     return record
 
 
@@ -271,6 +279,11 @@ class Manifest:
                             f"({attempted.kind.value}, alternatives {attempted.alternatives!r}) "
                             "was not applied, and the person's answer stands"
                         )
+                # A person's own words are kept the same way. The agent recording the choice
+                # again, with a value of its own, would otherwise drop them and leave the answer
+                # looking as though nobody had given one.
+                if existing.said and not choice.said and choice.settled_by is not Settlement.HUMAN:
+                    choice = replace(choice, said=existing.said, binding=existing.binding)
                 # An automatic answer is kept the same way when the same value is recorded again
                 # without it, so the record still says who picked the value.
                 if (
